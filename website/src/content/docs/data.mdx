@@ -2327,8 +2327,11 @@ replica can hydrate from its page's seed without waiting for the worker.
 If you just opened a tab, the server may have sent you a more recent copy of
 the shelf than the other tabs have. If the HTML came from a cache, your copy
 might be older. After hydration, the tab shares its seeded values along with
-the time each one was loaded. All the tabs can use the newer value without
-another request. The tab also compares the feed position in the page with the
+the time each one was loaded. Other tabs can use the newer value without
+another request. When the worker admits a tab, it tells the tab which tags
+the host has changed. The tab reloads affected seeds. If the worker has
+dropped older tags, the tab checks all its seeds again. The tab also
+compares the feed position in the page with the
 worker's position. If they differ, it reloads the reads that feed covers to
 account for any events it might have missed.
 
@@ -2348,6 +2351,21 @@ function connectReplica(port: MessagePort) {
 	return () => owner.disconnect(port);
 }
 ```
+
+If your host changes the shelf outside a store, call
+`owner.invalidate(['shelf'])` once the change is visible to reads. Use the
+tags your reads declare. A newly opened tab can then load the changed data
+even if another tab is still waiting for an older copy. Tabs that reload the
+same read at the same time share the new request. Another invalidation
+starts that process again. The call returns before the tabs finish loading.
+A fenced owner throws if it has no account. Wait for `activate(account)` to
+finish in explicit mode. With the legacy fence, wait for the owner to handle
+a request from the signed-in account.
+
+Include tags for every view a change can affect. A book can move outside
+a page or stop matching a filter while it still belongs in another view.
+When a newer page leaves the book out, the tab may need to recheck the
+other view separately.
 
 <h3 id="own-worker">Write your own data worker</h3>
 

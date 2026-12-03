@@ -20,9 +20,9 @@
  *   owner aborts its own transport's once the last replica waiting has. Each
  *   preview the transport sends reaches every replica waiting, and one that
  *   joins later starts from the newest.
- * - Equal reads in flight at once are one request, except that a replica
- *   asking again for a read it asked for before, to reload it, never joins a
- *   request that may predate the change it reloads for. The newest read
+ * - Equal reads in flight share a request. An independent reload starts a
+ *   new one. An owner invalidation stops sharing older matching requests
+ *   before any replica can ask for a replacement. The newest read
  *   started for a key replaces the value of each replica that holds it and is
  *   not loading it itself; an older one finishing later does not, and its value
  *   is never saved over the newer one's.
@@ -42,6 +42,8 @@
  */
 import {
 	parse,
+	FEED_HISTORY,
+	TagChanges,
 	type Feed,
 	type FeedFrame,
 	type FeedRequest,
@@ -63,6 +65,7 @@ import {
 	finished,
 	internals,
 	requestTimes,
+	sharedFrames,
 	ownerValidated,
 	validatedReplies,
 	type DataStore,
@@ -70,10 +73,12 @@ import {
 	type Entry,
 	scopeKey,
 	type ReadScope,
+	type RequestOrder,
 	type PersistenceFactory,
 } from './store.js';
 import {
 	createPersistence,
+	RECENT_EDITS,
 	done,
 	request as settled,
 	schemaShape,
@@ -82,7 +87,6 @@ import {
 	type PersistOptions,
 	type Journaled,
 	type Saving,
-	type Stored,
 } from './persist.js';
 import { DATA_WORKER_PATH } from './worker-path.js';
 import { jsonExact } from './codec.js';
@@ -111,7 +115,7 @@ interface Connection {
 	receive: PortListener | null;
 	retryStart: boolean;
 	greeted: boolean;
-	/** Only messages received during the account check wait to be handled. */
+	/** Messages already delivered while checking the account or sending missed changes. */
 	pending: ToOwner[] | null;
 	next: number;
 	/** The grant for queued changes after close and for a silent tab that speaks again. */
@@ -121,6 +125,50 @@ interface Connection {
 // Even if the host keeps a closed port, its listener must release the owner.
 function listenerFor(connection: Connection): PortListener {
 	return (event) => connection.receive?.(event);
+}
+
+/** A local edit ends sharing only for matching requests. A selector whose
+ * tags depend on the reply is indexed under null until the reply arrives. */
+function byTag<T extends { readonly tags: readonly string[] | null }>() {
+	const index = new Map<string | null, Set<T>>();
+	const unknown = [null];
+	function remove(item: T) {
+		for (const tag of item.tags ?? unknown) {
+			const matches = index.get(tag);
+			if (matches?.delete(item) && !matches.size) index.delete(tag);
+		}
+	}
+	return {
+		add(item: T) {
+			for (const tag of item.tags ?? unknown) {
+				let matches = index.get(tag);
+				if (!matches) index.set(tag, (matches = new Set()));
+				matches.add(item);
+			}
+		},
+		remove,
+		matching: (tag: string | null) => index.get(tag),
+		clear: () => index.clear(),
+	};
+}
+
+/** Retain the last value’s coverage and any request still owed across eviction. */
+interface Repeat {
+	readonly key: string;
+	readonly after: number;
+	readonly tags: readonly string[];
+	reload: true | number | undefined;
+}
+function requestKey(kind: string, key: string) {
+	return kind + '\n' + key;
+}
+// Equal wire requests compete for one shared reply. Local intent and
+// queued waiters still belong to the specific set of tags they requested.
+function scoped(scope: string, key: string) {
+	return scope + '\n' + key;
+}
+function repeatKey(entry: Entry) {
+	return scoped(scopeKey(entry.owner!.scope), requestKey('read', entryWireKey(entry)));
 }
 
 /** What a replica sends its owner. */
@@ -154,8 +202,8 @@ type ToOwner =
 			readonly t: 'request';
 			readonly id: number;
 			readonly request: DataRequest;
-			/** A reload: it must not join a request already in flight. */
-			readonly fresh: boolean;
+			/** True requires a new request. A number identifies the shared change still awaiting a replacement. */
+			readonly fresh: boolean | number;
 			/** This reader cannot join a load already this old. */
 			readonly expire?: number | undefined;
 			/** Tags and entity names this read can select. Older replicas omit them. */
@@ -165,6 +213,8 @@ type ToOwner =
 			/** This tab saves the read's value, so the owner keeps its reply to save for it. */
 			readonly keep?: boolean;
 	  }
+	/** An evicted read still owes this tab a result newer than the pending request. */
+	| { readonly t: 'exclude'; readonly key: string; readonly scope: string }
 	| { readonly t: 'unused'; readonly at: number }
 	/** This tab no longer waits on the request it sent as `id`. */
 	| { readonly t: 'cancel'; readonly id: number }
@@ -187,6 +237,7 @@ type ToOwner =
  */
 interface Offer {
 	readonly t: 'offer';
+	readonly tags?: readonly string[] | null;
 	readonly scope?: string | undefined;
 	readonly name: string;
 	readonly input: unknown;
@@ -201,8 +252,17 @@ interface Offer {
 
 /** What an owner sends a replica. */
 type ToReplica =
+	| {
+			readonly t: 'invalidate';
+			readonly tags: readonly string[] | ReadonlyMap<string, number> | null;
+			readonly at: number;
+	  }
 	/** The account is signed in; this replica may show what it holds. */
-	| { readonly t: 'live' }
+	| {
+			readonly t: 'live';
+			readonly at?: number;
+			readonly missed?: ReadonlyMap<string, number> | null | undefined;
+	  }
 	/** The account was signed out, or another signed in: show nothing more. */
 	| { readonly t: 'retired' }
 	/** This tab cannot share the owner: its build's contracts differ, or the account cannot be recorded. */
@@ -214,18 +274,15 @@ type ToReplica =
 			readonly value: unknown;
 			readonly validated?: boolean;
 	  }
-	| {
+	| (RequestOrder & {
 			readonly t: 'reply';
 			readonly id: number;
 			readonly reply: DataReply;
-			readonly loadedAt?: number;
-			/** When a read's request started; a write's reply and an owner from an older build leave it out. */
-			readonly at?: number;
 			/** The owner kept the value: a tab that validates it unchanged saves it without sending it back. */
 			readonly kept?: boolean;
 			/** The owner validated the value with the tab's own output schema. */
 			readonly validated?: boolean;
-	  }
+	  })
 	| { readonly t: 'failed'; readonly id: number; readonly error: unknown }
 	/** A provisional value of the read asked for as `id`, ahead of its reply. */
 	| {
@@ -238,6 +295,7 @@ type ToReplica =
 			readonly t: 'frame';
 			readonly id: number;
 			readonly frame: FeedFrame;
+			readonly at?: number;
 			readonly validated?: boolean;
 	  }
 	| { readonly t: 'end'; readonly id: number; readonly error?: unknown }
@@ -260,12 +318,12 @@ type ToReplica =
 	/** Another replica sent a write. */
 	| { readonly t: 'write'; readonly op: string; readonly name: string; readonly raw: unknown }
 	/** How a write another replica sent ended: its reply, or uncertain. */
-	| {
+	| (RequestOrder & {
 			readonly t: 'outcome';
 			readonly op: string;
 			readonly reply: DataReply | null;
 			readonly validated?: boolean;
-	  }
+	  })
 	| {
 			readonly t: 'settle';
 			readonly op: string;
@@ -274,6 +332,8 @@ type ToReplica =
 	  };
 
 export interface DataOwner {
+	/** Mark matching reads stale in every replica. A fenced owner needs an account first. */
+	invalidate(tags: readonly string[]): void;
 	/** Serve a replica connected through `port`. */
 	connect(port: OwnerPort): void;
 	/** Permanently release a closed port and its share of pending reads and feeds. */
@@ -291,7 +351,10 @@ interface Copy {
 interface Asking {
 	readonly scope: string;
 	readonly key: string;
-	/** When it started. */
+	excluded: WeakSet<OwnerPort> | undefined;
+	/** A custom selector can depend on the reply, so any tag could match. */
+	readonly tags: readonly string[] | null;
+	/** Order and wall time at dispatch. Only wall time measures age. */
 	readonly at: number;
 	readonly loadedAt: number;
 	/** Each replica still waiting on it, with the ID it asked under; the rest are told a read's value. */
@@ -313,16 +376,39 @@ interface Upstream {
 	cursor: string | null;
 }
 
-function requestKey(kind: string, key: string) {
-	return kind + '\n' + key;
+/** Tabs may save the same shared edits in different batches. Keep only
+ * enough recent steps to recognize a second copy. A missed or independent
+ * edit makes two copies different even if their latest event is the same. */
+interface Revision {
+	readonly edit: number | string | undefined;
+	revision: string | undefined;
+	copies: WeakMap<Connection, string> | undefined;
 }
-// Equal wire requests compete for one shared reply. Local intent and
-// queued waiters still belong to the specific set of tags they requested.
-function scoped(scope: string, key: string) {
-	return scope + '\n' + key;
-}
-function repeatKey(entry: Entry) {
-	return scoped(scopeKey(entry.owner!.scope), requestKey('read', entryWireKey(entry)));
+
+/** Count the edits this tab has already saved through another tab. */
+function appliedEdits(
+	recent: Revision[] | undefined,
+	connection: Connection,
+	saving: Saving,
+): number | 'duplicate' | 'conflict' {
+	if (!recent) return 'conflict';
+	let index = recent.findIndex(
+		(r) => r.revision === saving.previous || r.copies?.get(connection) === saving.previous,
+	);
+	if (index < 0) return 'conflict';
+	let count = 0;
+	const edits = saving.edit;
+	if (edits) {
+		while (count < edits.length && recent[index + 1]?.edit === edits[count]) {
+			index++;
+			count++;
+		}
+		if (count === edits.length) {
+			(recent[index]!.copies ??= new WeakMap()).set(connection, saving.revision!);
+			if (index + 1 < recent.length) return 'duplicate';
+		}
+	}
+	return index + 1 === recent.length ? count : 'conflict';
 }
 
 interface Interests {
@@ -342,12 +428,12 @@ function indexInterest(index: Interests, message: ToOwner, at: number): void {
 	} else if (
 		message.t === 'request' &&
 		message.request.kind !== 'write' &&
-		(message.receipt || !message.fresh)
+		(message.receipt || message.fresh !== true)
 	) {
 		const key = entryKey(message.request.name, message.request.input);
 		index.keys[at] = key;
 		const read = scoped(scopeKey(message.scope), requestKey(message.request.kind, key));
-		if (!message.receipt && message.expire !== undefined)
+		if (!message.receipt && (typeof message.fresh === 'number' || message.expire !== undefined))
 			index.previous[at] = index.latest.get(read);
 		index.latest.set(message.receipt ? `receipt\n${read}` : read, at);
 	}
@@ -483,18 +569,6 @@ export function createDataOwner(options: {
 		validated.add(checked);
 		return checked;
 	};
-	/** A value restored from the cache for `key`, with its value validated here, or as it came. */
-	const checkRestored = async (
-		key: string,
-		stored: Stored | undefined,
-	): Promise<[Stored | undefined, boolean]> => {
-		// An entry key is the read's name, then its encoded input, which holds no newline.
-		const read =
-			validating && stored ? outputs.get(key.slice(0, key.lastIndexOf('\nwire:'))) : undefined;
-		const value = read ? await parsed(read.output, stored!.value) : NOT;
-		const checked = value === NOT ? null : survives({ ...stored!, value }, [value]);
-		return checked ? [checked, true] : [stored, false];
-	};
 	/**
 	 * The writes a previous session journaled, each whose input validates here
 	 * carrying it as `input`; whether any does.
@@ -541,14 +615,20 @@ export function createDataOwner(options: {
 	}
 	/** Reads in flight, by wire key, so equal reads share one request. */
 	const reading = new Map<string, Promise<DataReply>>();
+	const pendingTags = options.persist ? byTag<Asking>() : undefined;
 	const upstreams = new Map<string, Upstream>();
 	const asked = new WeakMap<Promise<DataReply>, Asking>();
+	// A reconnect may replay an event with the same ID. Keep its original change
+	// for a new listener, without invalidating the cache or a replacement twice.
+	const history = new Map<string, Map<string, number>>();
 	/** The requests that have not ended, where a replica letting go of one finds it. */
 	const flying = new Set<Asking>();
-	/** When the last read started: each starts later than every read before it, so they have an order. */
-	let lastStart = 0;
-	/** The newest read started for each wire key: only its value is told to the others. */
-	const newest = new Map<string, Promise<DataReply>>();
+	// Reserve zero for seeds and offers. A local publication starts at least
+	// here, even if the tab has not yet heard about any owner changes.
+	const initialPosition = 1;
+	/** Order changes, read starts and bundled replies before asynchronous validation. */
+	let lastTime = initialPosition;
+	const stamp = () => (lastTime = Math.max(lastTime + 1, hostDateNow()));
 	/** Receipts looked up, by wire key, so every tab settles a write by the same answer. */
 	const receipts = new Map<string, Promise<DataReply>>();
 
@@ -624,6 +704,9 @@ export function createDataOwner(options: {
 	/** When each replica was last heard from; one silent too long has gone, and is dropped. */
 	const heard = new Map<OwnerPort, number>();
 	let sweeping: unknown;
+
+	let changes = new TagChanges();
+	let sleeping = new WeakMap<OwnerPort, number>();
 	function watch(port: OwnerPort): void {
 		heard.set(port, hostDateNow());
 		sweeping ??= setHostTimeout(sweep, HEARTBEAT_MS);
@@ -643,6 +726,7 @@ export function createDataOwner(options: {
 	}
 	function release(port: OwnerPort): void {
 		replicas.delete(port);
+		sleeping.delete(port);
 		heard.delete(port);
 		cancel(port);
 		for (const upstream of upstreams.values()) {
@@ -658,6 +742,7 @@ export function createDataOwner(options: {
 		sweeping = undefined;
 		for (const [port, at] of heard) {
 			if (replicas.has(port) && hostDateNow() - at <= HEARTBEAT_MS * 3) continue;
+			sleeping.set(port, lastTime);
 			heard.delete(port);
 			replicas.delete(port);
 			// Its writes keep going; what it listened to stops, and connects again if it wakes.
@@ -687,10 +772,47 @@ export function createDataOwner(options: {
 	}
 
 	/** The account's persistence, opened on first use; what each tab last asked to save. */
-	let persistence: Persistence | null = null;
+	let persistence: ReturnType<typeof createPersistence> | null = null;
 	const saves = new Map<string, Saving | null>();
-	/** When the newest request whose value was saved for each key started. */
-	const newestSaved = new Map<string, number>();
+	/** A partial edit advances the saved version without making its base any fresher. */
+	const newestSaved = new Map<
+		string,
+		{
+			// A publish can replace a newer request without having seen its
+			// changes. Keep excluding older requests, but restore only the
+			// position the saved value itself can account for.
+			floor: number;
+			base: number;
+			savedAt: number;
+			revision: string;
+			recent: Revision[] | undefined;
+			stale: boolean;
+		}
+	>();
+	// Limit earlier revisions across the account too. The last revision
+	// stays with its key so an up-to-date tab can still save the next edit.
+	const earlier = new Map<Revision, Revision[]>();
+	function trim(recent: Revision[], keep: number) {
+		while (recent.length > keep) earlier.delete(recent.shift()!);
+	}
+	function append(recent: Revision[], edit: string | number) {
+		earlier.set(recent[recent.length - 1]!, recent);
+		recent.push({ edit, revision: undefined, copies: undefined });
+		trim(recent, RECENT_EDITS + 1);
+		if (earlier.size > EARLIER_REVISIONS) {
+			// Prune in batches to avoid restarting the iterator on every edit.
+			for (const steps of earlier.values()) {
+				earlier.delete(steps.shift()!);
+				if (earlier.size <= (EARLIER_REVISIONS * 7) / 8) break;
+			}
+		}
+	}
+	function possiblyStale(saving: Saving): boolean {
+		return changes.changed(
+			saving.dynamic ? null : saving.stored.tags,
+			saving.requestedAt ?? saving.after ?? 0,
+		);
+	}
 	/** A tab can save an unchanged reply without copying it back. Keep up to
 	 * KEPT replies per read until a tab saves one or all recipients let go.
 	 * An older reply can be the only one any tab accepts. */
@@ -737,7 +859,7 @@ export function createDataOwner(options: {
 	let recovering = false;
 	/** Writes journaled through this owner and not yet settled, which are no tab's to recover. */
 	const journaled = new Set<string>();
-	function persistenceFor(): Persistence | null {
+	function persistenceFor() {
 		if (!persistence && serving && options.persist) {
 			persistence = createPersistence(
 				persistOptions(serving.account ?? '', generation),
@@ -748,6 +870,7 @@ export function createDataOwner(options: {
 					return saving;
 				},
 				(key) => shown.has(key),
+				(saving, key) => !!newestSaved.get(key)?.stale || possiblyStale(saving),
 			);
 		}
 		return persistence;
@@ -785,11 +908,78 @@ export function createDataOwner(options: {
 					for (const waiting of held.keys()) if (waiting <= at) held.delete(waiting);
 					if (held.size === 0) kept.delete(key);
 				}
-				// A reply to an older request can land after a newer one's value was saved.
-				if (at < (newestSaved.get(key) ?? 0)) return;
-				newestSaved.set(key, at);
+			}
+			if (saving) {
+				// Keep a replacement already saved, even if an older tab publishes or hydrates late.
+				const newest = newestSaved.get(key);
+				const base = at ?? saving.after ?? initialPosition;
+				// A seed or offer has a load time but no owner position.
+				// A matching change still takes priority over that clock.
+				const { previous, edit } = saving;
+				const savedAt = saving.stored.stale ? 0 : saving.stored.savedAt;
+				const older =
+					newest &&
+					((base !== 0 && base < newest.floor) ||
+						(!(base && newest.base) &&
+							savedAt < newest.savedAt &&
+							!changes.changed(saving.dynamic ? null : saving.stored.tags, 0)));
+				if (newest && !base && previous === undefined && saving.stored.stale) return;
+				// An older reply can carry a later edit. Check its predecessor
+				// before deciding whether the saved copy is still fresh.
+				if (older && !edit && (at !== undefined || !base)) return;
+				const follows = newest && (base <= newest.floor || older) && previous !== undefined;
+				let recent = follows ? newest.recent : undefined;
+				let applied = 0;
+				if (follows && previous !== newest.revision) {
+					const match = appliedEdits(recent, connection, saving);
+					if (match === 'duplicate') return;
+					if (match === 'conflict') {
+						// Keep the saved copy. If both changed independently,
+						// the next reader must check before trusting it.
+						if (edit) {
+							p.invalidateKey(key, newest.stale);
+							newest.stale = true;
+						}
+						return;
+					}
+					applied = match;
+					// A later listener also marked this copy stale before applying
+					// the same edits. Save it fresh under the existing revision.
+					if (!edit || applied === edit.length) saving = { ...saving, revision: newest.revision };
+				}
+				if (newest && possiblyStale(saving) && !follows) {
+					// Before admission, a publish on either side of the change can arrive
+					// here last. Keep the confirmed value but require another read.
+					if (at === undefined && saving.after === undefined) notifyChange(saving.stored.tags);
+					// A newer custom selection can drop the changed name. Keep the result
+					// for offline use, but the flush will mark it stale for the next reader.
+					if (base <= newest.floor || changes.changed(saving.stored.tags, base)) return;
+				}
+				if (edit && previous && edit[edit.length - 1] !== 0) {
+					recent ??= [{ edit: undefined, revision: previous, copies: undefined }];
+					for (; applied < edit.length; applied++) append(recent, edit[applied]!);
+					recent[recent.length - 1]!.revision = saving.revision!;
+				} else if (edit) recent = undefined;
+				if (newest?.recent && newest.recent !== recent) trim(newest.recent, 1);
+				newestSaved.set(key, {
+					floor: Math.max(newest?.floor ?? 0, base),
+					base,
+					savedAt,
+					revision: saving.revision!,
+					recent,
+					stale: !!(follows && newest.stale),
+				});
 			}
 			return (saves.set(key, saving), p.mark(key));
+		}
+		// A new tab restoring a value marked stale by a local change cannot join
+		// a request that was already running when this mark arrived.
+		if (op === 'invalidated')
+			stopSharing(args[0] as readonly (string | null)[], args[1] as number | undefined);
+		if (op === 'forget') {
+			// Still reject late saves and recognize a tab holding the latest copy.
+			const recent = newestSaved.get(key)?.recent;
+			if (recent) trim(recent, 1);
 		}
 		if (op === 'journal') journaled.add((args[0] as { id: string }).id);
 		if (op === 'unjournal') journaled.delete(key);
@@ -798,11 +988,32 @@ export function createDataOwner(options: {
 			recovering = true;
 		}
 		// Each operation is the persistence method of the same name.
+		if (
+			op === 'discard' &&
+			typeof args[2] === 'number' &&
+			(newestSaved.get(key)?.floor ?? 0) > args[2]
+		)
+			return;
 		const result = (p as any)[op](...args) as Promise<unknown> | undefined;
 		result?.then(
 			async (value) => {
-				if (op === 'restore')
-					return answer(...(await checkRestored(key, value as Stored | undefined)));
+				if (op === 'restore') {
+					let stored = value as Awaited<ReturnType<Persistence['restore']>>;
+					if (!stored) return answer(undefined);
+					const read = validating && outputs.get(key.slice(0, key.lastIndexOf('\nwire:')));
+					const parsedValue = read ? await parsed(read.output, stored.value) : NOT;
+					// Check the revision after validation. A newer save may still be queued.
+					// Attach its order before checking the exact object we send.
+					const saved = newestSaved.get(key);
+					if (saved)
+						stored =
+							saved.revision === stored.revision
+								? { ...stored, after: saved.base, stale: stored.stale || saved.stale }
+								: { ...stored, after: 0, stale: true };
+					const checked =
+						parsedValue === NOT ? null : survives({ ...stored, value: parsedValue }, [parsedValue]);
+					return answer(checked ?? stored, !!checked);
+				}
 				// A write in flight through this owner is its tab's to settle; only an earlier
 				// owner's, such as a crashed worker's, are left for the recovering tab.
 				if (op === 'recover')
@@ -827,6 +1038,10 @@ export function createDataOwner(options: {
 		persistence = null;
 		saves.clear();
 		newestSaved.clear();
+		earlier.clear();
+		changes = new TagChanges();
+		sleeping = new WeakMap();
+		history.clear();
 		kept.clear();
 		shown.clear();
 		journaled.clear();
@@ -837,7 +1052,7 @@ export function createDataOwner(options: {
 		for (const upstream of upstreams.values()) upstream.abort.abort();
 		upstreams.clear();
 		reading.clear();
-		newest.clear();
+		pendingTags?.clear();
 		for (const port of replicas) sendTo(port, RETIRED);
 		replicas.clear();
 		for (const port of heard.keys()) release(port);
@@ -903,7 +1118,7 @@ export function createDataOwner(options: {
 			() => {
 				// The account could not be recorded: this tab keeps its own store, and the next tab
 				// to connect tries again.
-				if (serving === current) serving = null;
+				if (serving === current) void retireAll();
 				refuse(connection);
 			},
 		);
@@ -976,19 +1191,31 @@ export function createDataOwner(options: {
 		}
 	}
 
+	// A window joining later may never hear the change. Check it before
+	// joining a request and again before offering its reply to other windows.
+	function changed(asking: Asking) {
+		return changes.changed(asking.tags, asking.at);
+	}
+
 	function sharedRead(
 		key: string,
 		scope: string,
 		{ receipt, fresh, expire }: Extract<ToOwner, { t: 'request' }>,
+		port: OwnerPort | null,
 	) {
 		if (receipt) return receipts.get(key);
 		if (fresh === true) return;
 		const shared = reading.get(key);
 		if (!shared) return;
 		const pending = asked.get(shared)!;
-		if (pending.scope !== scope) return;
+		if (pending.scope !== scope || changed(pending) || (port && pending.excluded?.has(port)))
+			return;
 		// Only this reader needs newer work. An earlier queued reader can still join.
-		if (expire !== undefined && hostDateNow() - pending.loadedAt >= expire) return null;
+		if (
+			(expire !== undefined && hostDateNow() - pending.loadedAt >= expire) ||
+			(typeof fresh === 'number' && pending.at < fresh)
+		)
+			return null;
 		return shared;
 	}
 
@@ -1003,6 +1230,7 @@ export function createDataOwner(options: {
 			// A departed writer’s outcome still belongs to the replicas of its original account.
 			const grant = serving;
 			const op = payload.operationId!;
+			const started = lastTime;
 			inOrder(() => {
 				let sent: Promise<DataReply>;
 				try {
@@ -1016,11 +1244,19 @@ export function createDataOwner(options: {
 				}
 				sent.then(
 					async (raw) => {
+						// Stamp before validation, which can finish after a later change.
+						const received = raw.ok ? stamp() : undefined;
 						const reply = await checkWrite(payload.name, raw);
-						const checked = validated.has(reply);
-						post(from.port, { t: 'reply', id, reply, validated: checked });
-						if (serving === grant)
-							others(from.port, { t: 'outcome', op, reply, validated: checked });
+						if (serving !== grant) return;
+						const result = {
+							reply,
+							validated: validated.has(reply),
+							...(received === undefined ? {} : { started, at: received }),
+						};
+						inOrder(() => {
+							post(from.port, { t: 'reply', id, ...result });
+							if (serving === grant) notifyPeers(from.port, { t: 'outcome', op, ...result });
+						});
 					},
 					(error) => {
 						fail(error);
@@ -1034,13 +1270,15 @@ export function createDataOwner(options: {
 		const cacheKey = indexedKey ?? entryKey(payload.name, payload.input);
 		const key = requestKey(payload.kind, cacheKey);
 		const selection = scopeKey(scope);
-		let shared = sharedRead(key, selection, message);
+		let shared = sharedRead(key, selection, message, from.port);
 		if (!shared) {
 			const loadedAt = hostDateNow();
-			const at = (lastStart = Math.max(lastStart + 1, loadedAt));
+			const at = stamp();
 			const asking: Asking = {
 				key,
 				scope: selection,
+				excluded: undefined,
+				tags: receipt || payload.kind !== 'read' ? [] : scope && !scope.dynamic ? scope.tags : null,
 				at,
 				loadedAt,
 				waiting: [],
@@ -1074,12 +1312,16 @@ export function createDataOwner(options: {
 				.then((reply) => check(payload.name, reply, payload.input)));
 			asked.set(started, asking);
 			flying.add(asking);
+			const previous = reading.get(key);
+			if (previous) pendingTags?.remove(asked.get(previous)!);
 			reading.set(key, started);
-			newest.set(key, started);
+			pendingTags?.add(asking);
 			const done = () => {
 				flying.delete(asking);
-				if (reading.get(key) === started) reading.delete(key);
-				if (newest.get(key) === started) newest.delete(key);
+				if (reading.get(key) === started) {
+					reading.delete(key);
+					pendingTags?.remove(asking);
+				}
 			};
 			// A request no replica waits on is no longer one to join.
 			asking.abort.signal.addEventListener('abort', done, { once: true });
@@ -1099,7 +1341,8 @@ export function createDataOwner(options: {
 				started.then(
 					(reply) => {
 						if (!reply.ok || asking.abort.signal.aborted) return;
-						// One tab can still accept a reply another has rejected.
+						// A change can rule out a broadcast before a reader knows which
+						// records the reply selects. Let that reader save or release it.
 						if (
 							asking.keep &&
 							!receipt &&
@@ -1107,10 +1350,10 @@ export function createDataOwner(options: {
 							typeof reply.value === 'object' &&
 							reply.value !== null &&
 							(kept.get(cacheKey)?.size ?? 0) < KEPT &&
-							(newestSaved.get(cacheKey) ?? 0) < at
+							(newestSaved.get(cacheKey)?.floor ?? 0) < at
 						)
 							asking.copy = { value: reply.value, users: 0 };
-						if (newest.get(key) !== started) return;
+						if (reading.get(key) !== started || changed(asking)) return;
 						// Every replica holding this read takes the value; the ones that asked already have it.
 						const value: ToReplica = {
 							t: 'value',
@@ -1126,7 +1369,10 @@ export function createDataOwner(options: {
 						// Written once for them all; `exactBeside` holds a reply this owner proved with the input.
 						const send = sender(value, exactBeside.has(reply));
 						for (const port of replicas)
-							if (!asking.waiting.some(([asker]) => asker.port === port)) {
+							if (
+								!asking.excluded?.has(port) &&
+								!asking.waiting.some(([asker]) => asker.port === port)
+							) {
 								if (asking.copy) offerCopy(connections.get(port)!, cacheKey, asking);
 								send(port);
 							}
@@ -1178,7 +1424,7 @@ export function createDataOwner(options: {
 				if (asking) {
 					const message = queue[at]!;
 					if (message.t !== 'request') break;
-					const shared = sharedRead(asking.key, asking.scope, message);
+					const shared = sharedRead(asking.key, asking.scope, message, peer.port);
 					if (shared === null) continue;
 					if (!shared || asked.get(shared) !== asking) break;
 				}
@@ -1210,6 +1456,60 @@ export function createDataOwner(options: {
 			stopRead(asking);
 			if (id !== undefined) return;
 		}
+	}
+
+	function stopSharing(tags: readonly (string | null)[], at?: number): void {
+		if (!pendingTags || !reading.size || !tags.length) return;
+		if (tags.includes(null)) {
+			reading.clear();
+			pendingTags.clear();
+			return;
+		}
+		// An edit can finish validation after a newer read has already started.
+		const stop = (tag: string | null) => {
+			const matches = pendingTags.matching(tag);
+			if (!matches) return;
+			for (const asking of matches) {
+				if (at !== undefined && asking.at > at) continue;
+				reading.delete(asking.key);
+				pendingTags.remove(asking);
+			}
+		};
+		stop(null);
+		for (const tag of tags) stop(tag);
+	}
+
+	function invalidate(tags: readonly string[]): number {
+		const at = stamp();
+		changes.record(tags, at);
+		const current = serving;
+		const mark = () => {
+			if (current !== serving) return;
+			const cache = persistenceFor();
+			if (!cache) return;
+			cache.invalidated(tags);
+		};
+		// A legacy account can still fail admission. Never open its partition
+		// before it is recorded, or the next account could inherit it.
+		if (fence && !generation && current) void current.ready.then(mark, () => {});
+		else mark();
+		return at;
+	}
+
+	function feedOrder(key: string, frame: FeedFrame, received: number) {
+		if (!('event' in frame)) return;
+		const seen = history.get(key);
+		const previous = frame.id === undefined ? undefined : seen?.get(frame.id);
+		if (previous !== undefined) return previous;
+		const at = received;
+		if (frame.id !== undefined) {
+			const ids = seen ?? new Map<string, number>();
+			ids.set(frame.id, at);
+			if (ids.size > FEED_HISTORY) ids.delete(ids.keys().next().value!);
+			if (!seen) history.set(key, ids);
+			if (history.size > FEED_HISTORY) history.delete(history.keys().next().value!);
+		}
+		return at;
 	}
 
 	function subscribe(from: OwnerPort, id: number, payload: FeedRequest, indexedKey?: string): void {
@@ -1250,12 +1550,32 @@ export function createDataOwner(options: {
 				for await (const raw of listen(payload, current.abort.signal)) {
 					if (current.abort.signal.aborted) return;
 					// Validated in order: the next frame waits for this one.
+					const received = 'event' in raw ? stamp() : lastTime;
 					const frame = await checkFrame(payload.name, raw);
 					if (current.abort.signal.aborted) return;
 					if (frame.cursor !== undefined) current.cursor = frame.cursor;
-					const checked = validated.has(frame);
-					for (const [port, member] of current.members)
-						post(port, { t: 'frame', id: member, frame, validated: checked });
+					const at = feedOrder(key, frame, received);
+					const fields = {
+						t: 'frame' as const,
+						frame,
+						validated: validated.has(frame),
+						...(at === undefined ? {} : { at }),
+					};
+					// Every window gets the same frame beside its own numeric subscription ID.
+					let prefix: string | false | undefined;
+					const encode = (id: number) => {
+						if (!Number.isSafeInteger(id) || Object.is(id, -0)) return false;
+						if (prefix === undefined) {
+							const known = exact.has(frame);
+							prefix =
+								(known || jsonExact(fields, new Set())) && JSON.stringify(fields).slice(0, -1);
+						}
+						return prefix && prefix + ',"id":' + id + '}';
+					};
+					for (const [port, id] of current.members) {
+						if (replicas.has(port))
+							sendTo(port, (readsText.has(port) && encode(id)) || { ...fields, id });
+					}
 				}
 			} catch (cause) {
 				error = cause;
@@ -1292,11 +1612,7 @@ export function createDataOwner(options: {
 		const port = connection.port;
 		if (port && refused.has(port)) return sendTo(port, REFUSED);
 		if (!serving || connection.grant !== serving) return sendTo(port, RETIRED);
-		if (port && replicas.has(port)) heard.set(port, hostDateNow());
-		else if (port) {
-			replicas.add(port);
-			watch(port);
-		}
+		if (port) heard.set(port, hostDateNow());
 		if (message.t === 'request') request(connection, message, indexedKey);
 		else if (message.t === 'persist') persist(connection, message);
 		else if (message.t === 'retire') {
@@ -1306,10 +1622,17 @@ export function createDataOwner(options: {
 				if (port) release(port);
 				sendTo(port, RETIRED);
 			} else signOut();
-		} else if (message.t === 'settle' || message.t === 'offer') others(port, message);
-		else if (!port) return;
+		} else if (message.t === 'settle' || message.t === 'offer') {
+			// A seed has no owner order. Never offer it over a known change.
+			if (message.t === 'offer' && changes.changed(message.tags ?? null, 0)) return;
+			others(port, message);
+		} else if (!port) return;
 		else if (message.t === 'unused') releaseCopy(connection, message.at);
-		else if (message.t === 'cancel') cancel(port, message.id);
+		else if (message.t === 'exclude') {
+			const pending = reading.get(message.key);
+			const asking = pending && asked.get(pending);
+			if (asking?.scope === message.scope) (asking.excluded ??= new WeakSet()).add(port);
+		} else if (message.t === 'cancel') cancel(port, message.id);
 		else if (message.t === 'listen') subscribe(port, message.id, message.request, indexedKey);
 		else if (message.t === 'unlisten') unsubscribe(port, message.id);
 		else if (message.t === 'ping') sendTo(port, { t: 'live' });
@@ -1341,7 +1664,12 @@ export function createDataOwner(options: {
 	function ready(connection: Connection): void {
 		try {
 			if (connection.grant)
-				sendTo(connection.port, connection.grant === serving ? { t: 'live' } : RETIRED);
+				sendTo(
+					connection.port,
+					connection.grant === serving
+						? { t: 'live', at: lastTime, missed: changes.hostSince(0) }
+						: RETIRED,
+				);
 		} finally {
 			drain(connection);
 		}
@@ -1375,7 +1703,27 @@ export function createDataOwner(options: {
 		if (message.t === 'disconnect') return disconnect(connection.port);
 		if (message.t === 'hello') return greet(connection, message);
 		// Admitted requests must join shared work before another port can leave in the same turn.
-		if (!connection.pending) return handle(connection, message);
+		if (!connection.pending) {
+			const port = connection.port;
+			const since = sleeping.get(port);
+			if (since === undefined) return handle(connection, message);
+			sleeping.delete(port);
+			replicas.add(port);
+			watch(port);
+			// A subscriber can close the port while hearing what it missed.
+			// Queue the delivered message so closure keeps the same operations
+			// and drain checks the current port and account before dispatch.
+			connection.pending = [message];
+			connection.next = 0;
+			try {
+				const tags = changes.hostSince(since);
+				if (!tags || tags.size)
+					sendTo(port, { t: 'invalidate', tags, at: lastTime } satisfies ToReplica);
+			} finally {
+				drain(connection);
+			}
+			return;
+		}
 		const at = connection.pending.push(message) - 1;
 		if (connection.grant) {
 			const index = joining.get(connection);
@@ -1384,8 +1732,29 @@ export function createDataOwner(options: {
 		}
 	}
 
+	function notifyChange(tags: readonly string[]) {
+		if (!tags.length) return;
+		if (!serving)
+			throw new Error(
+				'octane/data: invalidate needs an account. Wait for a replica to join or activate the account first.',
+			);
+		const at = invalidate(tags);
+		const send = sender({ t: 'invalidate', tags, at });
+		// A broken adapter must not leave the remaining replicas unaware of the change.
+		let failure: { error: unknown } | undefined;
+		for (const port of replicas) {
+			try {
+				send(port);
+			} catch (error) {
+				failure ??= { error };
+			}
+		}
+		if (failure) throw failure.error;
+	}
+
 	let activating: Promise<void> = Promise.resolve();
 	return {
+		invalidate: (tags) => notifyChange([...tags]),
 		activate(account) {
 			if (fence !== 'explicit')
 				return Promise.reject(new Error('octane/data: activate requires an explicit fence'));
@@ -1499,7 +1868,7 @@ export function createReplica(
 		number,
 		{
 			readonly request: DataRequest;
-			readonly fresh: boolean;
+			readonly fresh: boolean | number;
 			readonly entry: Entry | undefined;
 			readonly signal: AbortSignal;
 			readonly preview: ((value: unknown) => void) | undefined;
@@ -1511,13 +1880,43 @@ export function createReplica(
 	/** Other tabs' writes this tab shows and has not seen settle. */
 	const followed = new Set<string>();
 	const send = (message: ToOwner) => port?.postMessage(message);
-	/**
-	 * The reads this replica asked for most recently, by wire key: asking again
-	 * is a reload. Bounded, so a long session paging through views keeps only
-	 * the recent ones; a forgotten key's reload may share an in-flight request.
-	 */
-	const askedFor = new Set<string>();
-
+	let position: number | undefined;
+	// After eviction a repeat still needs its own request, unless the tab
+	// is waiting for a replacement after a shared change.
+	const askedFor = new Map<string, Repeat>();
+	// A record edit should visit only repeats that still need this tag.
+	const repeatTags = byTag<Repeat>();
+	function dropRepeat(key: string, previous: Repeat) {
+		askedFor.delete(key);
+		repeatTags.remove(previous);
+	}
+	// A first attempt has satisfied no change yet. Keep the last confirmed
+	// position through cancellation, including when the entry never held a value.
+	function remember(entry: Entry, key: string, independent = false) {
+		if (!port) return;
+		const state = entry.owner!;
+		const previous = askedFor.get(key);
+		let after = previous?.after ?? 0;
+		if (entry.hasBase) after = Math.max(after, entry.requestedAt ?? state.after ?? 0);
+		if (independent) after = position ?? 0;
+		const tags =
+			!entry.hasBase && previous
+				? previous.tags
+				: entry.names.size
+					? [...state.scope.tags, ...entry.names]
+					: state.scope.tags;
+		if (previous) dropRepeat(key, previous);
+		else if (askedFor.size === 512) {
+			const oldest = askedFor.keys().next().value!;
+			dropRepeat(oldest, askedFor.get(oldest)!);
+		}
+		const repeat = { key: entry.key, after, tags, reload: state.reload };
+		askedFor.set(key, repeat);
+		if (repeat.reload !== true) repeatTags.add(repeat);
+	}
+	function due(previous: Repeat | undefined) {
+		return previous && (previous.reload ?? inner.required(previous.tags, previous.after));
+	}
 	const receiptName = local.persist?.journal?.receipt.name;
 	/** The reads whose values this tab saves as loaded; a view saves its rows, not its reply. */
 	const saved = new Set<string>();
@@ -1549,7 +1948,7 @@ export function createReplica(
 	/** Ask the owner to make `request`, and let go of it when `signal` aborts. */
 	const ask = (
 		request: DataRequest,
-		fresh: boolean,
+		fresh: boolean | number,
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
 		entry?: Entry,
@@ -1601,21 +2000,28 @@ export function createReplica(
 		request: DataRequest,
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
-		replacement = false,
 		entry?: Entry,
 	) => {
 		if (!port) {
 			if (request.kind === 'read' && signal.aborted) throw signal.reason;
 			return local.transport(request, signal, preview);
 		}
-		// Invalidation can replace a cache restore before this tab has asked the owner.
-		let fresh = replacement;
-		if (entry) {
-			const key = repeatKey(entry);
-			fresh = askedFor.delete(key) || fresh;
-			askedFor.add(key);
-			if (askedFor.size > 512) askedFor.delete(askedFor.values().next().value!);
+		if (!entry) return ask(request, false, signal, preview);
+		const state = entry.owner!;
+		const key = repeatKey(entry);
+		const previous = askedFor.get(key);
+		if (signal.aborted) {
+			if (!previous) remember(entry, key);
+			throw signal.reason;
 		}
+		if (!entry.hasBase && !state.reload) state.reload = due(previous);
+		const independent = inner.needsOwnRead(entry);
+		const fresh =
+			independent || (state.reload ?? (!!previous || (entry.hasBase && entry.baseSeq !== 0)));
+		// A local request is independent until dispatch. Only a complete
+		// replacement satisfies a shared change.
+		if (independent) state.reload = undefined;
+		remember(entry, key, independent);
 		return ask(request, fresh, signal, preview, entry);
 	};
 
@@ -1759,11 +2165,11 @@ export function createReplica(
 			release(key) {
 				if (marked.has(key)) released.set(key, collectSaving(key));
 			},
-			discard: (key, revision) => persistTell('discard', [key, revision]),
+			discard: (key, revision, before) => persistTell('discard', [key, revision, before]),
 			journal: (write) => persistAsk('journal', [write]),
 			unjournal: (id) => persistTell('unjournal', [id]),
 			recover: () => persistAsk('recover', []),
-			invalidated: (tags) => persistTell('invalidated', [tags]),
+			invalidated: (tags, at) => persistTell('invalidated', [tags, at]),
 			cursor: (key) => persistAsk('cursor', [key]),
 			keepCursor(key, cursor) {
 				if (disposed) return;
@@ -1782,7 +2188,49 @@ export function createReplica(
 			...local,
 			listen: listen && ((request, signal) => (port ? viaOwner : listen)(request, signal)),
 		},
-		{ persist: forwarded, transport },
+		{
+			TagChanges,
+			persist: forwarded,
+			transport,
+			reopen(entry) {
+				if (askedFor.size) entry.owner!.reload = due(askedFor.get(repeatKey(entry)));
+			},
+			invalidate(tags, at) {
+				if (!tags) {
+					for (const previous of askedFor.values()) previous.reload = true;
+					repeatTags.clear();
+					return;
+				}
+				for (const tag of tags) {
+					const matches = repeatTags.matching(tag);
+					if (!matches) continue;
+					for (const previous of matches) {
+						if (at !== undefined) {
+							const change = due(previous);
+							if (previous.after > at || (typeof change === 'number' && change > at)) continue;
+						}
+						previous.reload = true;
+						repeatTags.remove(previous);
+					}
+				}
+			},
+			forget(key) {
+				for (const previous of askedFor.values()) if (previous.key === key) previous.reload = true;
+			},
+			evict(entry) {
+				if (!port || (!entry.owner!.reload && !entry.hasBase)) return;
+				const key = repeatKey(entry);
+				if (inner.needsOwnRead(entry)) entry.owner!.reload = true;
+				remember(entry, key);
+				if (entry.owner!.reload === true)
+					send({
+						t: 'exclude',
+						key: requestKey('read', entryWireKey(entry)),
+						scope: scopeKey(entry.owner!.scope),
+					});
+			},
+			position: () => position,
+		},
 	);
 	const inner = internals.get(store)!;
 	inner.onSettle((op, confirmed, value) => send({ t: 'settle', op, confirmed, value }));
@@ -1884,6 +2332,10 @@ export function createReplica(
 
 	/** Carry on as a local store: the owner refused this build, or is gone for good. */
 	function becomeLocal(refused: boolean) {
+		position = undefined;
+		inner.resetOwner();
+		askedFor.clear();
+		repeatTags.clear();
 		port = null;
 		decide(false);
 		clearHostTimeout(beat);
@@ -1919,6 +2371,9 @@ export function createReplica(
 		if (!reopened) return becomeLocal(false);
 		inner.fence(true);
 		reconnecting = true;
+		inner.resetOwner();
+		askedFor.clear();
+		repeatTags.clear();
 		connect(reopened);
 		abandon(ask, false);
 	}
@@ -2012,12 +2467,13 @@ export function createReplica(
 			send({
 				t: 'offer',
 				scope: scopeKey(entry.owner?.scope),
+				tags: entry.owner!.scope.dynamic ? null : entry.owner!.scope.tags,
 				...held,
 				validated: cloneable(held.value),
 			});
 	};
 	inner.onSeed((entry) => {
-		askedFor.add(repeatKey(entry));
+		remember(entry, repeatKey(entry));
 		offer(entry);
 	});
 
@@ -2036,7 +2492,7 @@ export function createReplica(
 				await finished(entry.inflight);
 				continue;
 			}
-			if (!entry.hasBase && !entry.inflight) return;
+			if (entry.stale || (!entry.hasBase && !entry.inflight)) return;
 			if (at < entry.fetchedAt) return offer(entry);
 			if (at === entry.fetchedAt) return;
 			if (validated) break;
@@ -2047,6 +2503,7 @@ export function createReplica(
 			}
 			validated = true;
 		}
+		if (inner.changedAt(entry, value, 0)) return;
 		const reload = new Set<Entry>();
 		inner.rebase(entry, value, false, reload, Math.max(0, hostDateNow() - at));
 		inner.finish(reload, [entry], entry.names);
@@ -2070,6 +2527,7 @@ export function createReplica(
 		const entry = inner.wireEntry(entryKey(name, input), scope);
 		if (!entry || !canReceiveValue(entry, at) || store.retired) return;
 		const older = () =>
+			inner.needsOwnRead(entry) ||
 			(entry.read.expire !== Infinity && hostDateNow() - at >= entry.read.expire) ||
 			(entry.hasBase &&
 				(requestedAt !== undefined && entry.requestedAt !== undefined
@@ -2077,6 +2535,7 @@ export function createReplica(
 					: at < entry.fetchedAt));
 		if (older()) return;
 		let parsed: unknown = raw;
+		const since = requestedAt ?? position ?? 0;
 		if (!validated) {
 			try {
 				parsed = await parse(entry.read.output, raw);
@@ -2090,7 +2549,8 @@ export function createReplica(
 			source !== port ||
 			!canReceiveValue(entry, at) ||
 			inner.entries.get(entry.key) !== entry ||
-			older()
+			older() ||
+			inner.changedAt(entry, parsed, since)
 		)
 			return;
 		const reload = new Set<Entry>();
@@ -2100,7 +2560,12 @@ export function createReplica(
 
 	/** Use `next` as this tab's owner: introduce the tab, and hear only that owner from now on. */
 	function connect(next: OwnerPort) {
+		function rememberOrder(message: Extract<ToReplica, { t: 'reply' | 'outcome' }>) {
+			if (!message.reply || message.at === undefined) return;
+			requestTimes.set(message.reply, message);
+		}
 		port = next;
+		position = undefined;
 		unanswered = 0;
 		opened.get(next)?.failed(() => port === next && becomeLocal(true));
 		// What an earlier owner kept went with it.
@@ -2110,8 +2575,15 @@ export function createReplica(
 			if (port !== next) return;
 			unanswered = 0;
 			const message = (typeof data === 'string' ? JSON.parse(data) : data) as ToReplica;
+			const at = message.t !== 'offer' && 'at' in message ? message.at : undefined;
+			if (at !== undefined) position = Math.max(position ?? 0, at);
 			switch (message.t) {
+				case 'invalidate':
+					if (!store.retired) inner.invalidateFromOwner(message.tags, message.at);
+					break;
 				case 'live':
+					if (message.missed !== undefined && !store.retired)
+						inner.invalidateFromOwner(message.missed, message.at ?? 0, !reconnecting);
 					decide(true);
 					inner.fence(false);
 					if (reconnecting) {
@@ -2146,7 +2618,7 @@ export function createReplica(
 							requestTimes.set(message.reply, { ...message, release });
 						} else {
 							release?.();
-							if (message.at !== undefined) requestTimes.set(message.reply, message);
+							rememberOrder(message);
 						}
 						pending?.resolve(message.reply);
 					} else pending?.reject(message.error);
@@ -2157,6 +2629,7 @@ export function createReplica(
 					replies.get(message.id)?.preview?.(message.value);
 					break;
 				case 'frame':
+					if (message.at !== undefined) sharedFrames.set(message.frame, message.at);
 					if (message.validated) trust(message.frame);
 					feeds.get(message.id)?.push(message.frame);
 					break;
@@ -2187,6 +2660,7 @@ export function createReplica(
 					break;
 				case 'outcome': {
 					const receivedAt = hostDateNow();
+					rememberOrder(message);
 					if (message.validated) trust(message.reply);
 					inOrder(() => outcome(message.op, message.reply, receivedAt));
 					break;
@@ -2225,7 +2699,7 @@ export function createReplica(
  * sharedOwner includes this version in the worker name. Bump it whenever
  * either side needs a message or field that an older peer can omit or ignore.
  */
-const PROTOCOL = 10;
+const PROTOCOL = 11;
 const RETIRED: ToReplica = { t: 'retired' };
 /** What a persistence call answers when there is nothing: no entries to recover, no cursor, no value. */
 const nothing = (op: PersistOp) => (op === 'recover' ? [] : op === 'cursor' ? null : undefined);
@@ -2324,6 +2798,7 @@ const NOT: unique symbol = Symbol('not validated');
  * save: an older one, and the newer one a refresh brings before the older is saved.
  */
 const KEPT = 2;
+const EARLIER_REVISIONS = 1024;
 /** Adopt `value`, which the owner validated with this build's schemas, as it came. */
 const trust = (value: unknown) => {
 	if (typeof value === 'object' && value !== null) validatedReplies.add(value);

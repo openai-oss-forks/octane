@@ -442,6 +442,9 @@ interface ViewOptions<T, P, W> {
 	version?: string;
 }
 
+/** @internal A complete view with this predicate can establish that a row was deleted. */
+export const allRows = () => true;
+
 export function view<T, P = void, const W extends ViewRelations<T> = {}>(
 	options: ViewOptions<T, P, W>,
 ): View<P, T, ViewRow<T, W>>;
@@ -510,7 +513,7 @@ export function view<T, P, W extends ViewRelations<T>>(
 				...joins.map(([name, entity]) => entity.from(rows.flatMap((row) => row[name] ?? []))),
 			],
 		}),
-		view: { of, where: rule ?? (() => true), compare, limit, max, joins },
+		view: { of, where: rule ?? allRows, compare, limit, max, joins },
 	});
 }
 
@@ -656,6 +659,72 @@ export type FeedChange =
 	| { readonly remove: Entity<any>; readonly id: string }
 	| { readonly read: Read<any, any>; readonly input?: unknown; readonly value: unknown }
 	| { readonly invalidates: readonly string[] };
+
+/** @internal Bound the tags retained for pending reads and unused seeds. */
+export const MAX_CHANGED_TAGS = 16_384;
+
+/** @internal Keep the latest change per tag. A missing history requires a reload. */
+export class TagChanges {
+	private marks = new Map<string, number>();
+	private forgotten = 0;
+	latest = 0;
+
+	record(tags: Iterable<string> | ReadonlyMap<string, number> | null, at: number) {
+		this.latest = Math.max(this.latest, at);
+		if (!tags) {
+			this.marks.clear();
+			this.forgotten = at;
+			return;
+		}
+		// Admission and catch-up carry the actual order of each earlier change.
+		for (const item of tags) {
+			const tag = typeof item === 'string' ? item : item[0];
+			const order = typeof item === 'string' ? at : item[1];
+			if (order > (this.marks.get(tag) ?? 0)) this.marks.set(tag, order);
+		}
+		// Prune in batches. Reopening a Map iterator for every removal scans its deleted slots again.
+		if (this.marks.size <= MAX_CHANGED_TAGS) return;
+		for (const [tag, oldest] of this.marks) {
+			this.marks.delete(tag);
+			this.forgotten = Math.max(this.forgotten, oldest);
+			if (this.marks.size <= MAX_CHANGED_TAGS * 0.875) break;
+		}
+	}
+
+	/** A matching change gives its order. Lost history requires an independent reload. */
+	required(tags: Iterable<string>, since: number): true | number | undefined {
+		if (this.latest <= since) return;
+		let latest = 0;
+		for (const tag of tags) {
+			if (this.forgotten > since) return true;
+			const at = this.marks.get(tag) ?? 0;
+			if (at > latest && at > since) latest = at;
+		}
+		return latest || undefined;
+	}
+
+	changed(tags: readonly string[] | null, since: number) {
+		return tags ? !!this.required(tags, since) : this.latest > since;
+	}
+
+	hostSince(since: number): ReadonlyMap<string, number> | null {
+		if (since < this.forgotten) return null;
+		const tags = new Map<string, number>();
+		for (const [tag, mark] of this.marks) if (mark > since) tags.set(tag, mark);
+		return tags;
+	}
+}
+
+/** @internal The recent event IDs each side of a shared feed remembers. */
+export const FEED_HISTORY = 256;
+
+/** @internal A tag set can arrive in a different order or contain repeats. */
+export function sameTags(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length === b.length && a.every((tag, i) => tag === b[i])) return true;
+	const left = new Set(a);
+	const right = new Set(b);
+	return left.size === right.size && [...left].every((tag) => right.has(tag));
+}
 
 export interface Feed<Params, Event> {
 	readonly kind: 'feed';

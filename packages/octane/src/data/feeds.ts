@@ -15,12 +15,20 @@
  *   retires. A failed connection retries with growing, jittered delays.
  */
 import { clearHostTimeout, setHostTimeout } from '../host-task.js';
-import { parse, type Entity, type Feed, type FeedChange, type FeedFrame } from './contracts.js';
+import {
+	FEED_HISTORY,
+	parse,
+	type Entity,
+	type Feed,
+	type FeedChange,
+	type FeedFrame,
+} from './contracts.js';
 import {
 	DataRetiredError,
 	entryKey,
 	internals,
 	ownerValidated,
+	sharedFrames,
 	rewrite,
 	seedCursorKey,
 	selections,
@@ -45,8 +53,6 @@ export interface FeedHandle {
 	subscribe(notify: () => void): () => void;
 }
 
-/** Event IDs remembered per feed, for dropping a duplicate. */
-const SEEN = 256;
 /** The longest wait between attempts to connect. */
 const MAX_DELAY = 30_000;
 
@@ -106,7 +112,11 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 				const changes = feed.changes(event, params);
 				// The connection signal also aborts synchronously when the store retires.
 				if (signal.aborted) return;
-				receive(store, Array.isArray(changes) ? changes : [changes as never]);
+				applyChanges(
+					store,
+					Array.isArray(changes) ? changes : [changes as never],
+					sharedFrames.get(frame),
+				);
 			} catch {
 				if (signal.aborted) return;
 				// An event the store cannot read or apply is one it missed.
@@ -115,7 +125,7 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 			if (signal.aborted) return;
 			if (frame.id !== undefined) {
 				seen.add(frame.id);
-				if (seen.size > SEEN) seen.delete(seen.values().next().value!);
+				if (seen.size > FEED_HISTORY) seen.delete(seen.values().next().value!);
 			}
 		}
 		if (!signal.aborted && frame.cursor !== undefined && frame.cursor !== cursor) {
@@ -206,17 +216,19 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
  * not validated, so pass only what a schema has already checked.
  */
 export function receive(store: DataStore, changes: readonly FeedChange[]): void {
+	applyChanges(store, changes);
+}
+
+function applyChanges(store: DataStore, changes: readonly FeedChange[], at?: number): void {
 	if (store.retired) throw new DataRetiredError();
 	const {
 		entries,
+		changedAt,
 		reloadPending,
-		holding,
-		editable,
 		persisted,
-		invalidate,
-		invalidateSeeds,
+		editable,
 		discardSeed,
-		viewed,
+		later,
 		record,
 		rebase,
 		finish,
@@ -229,13 +241,7 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 		for (const change of changes) apply(change);
 	} finally {
 		// A later malformed change must still release the reads displaced by earlier ones.
-		if (tags.length > 0) invalidate(tags, reload);
-		// A saved value of these records that is not in memory, and so not saved again now, is restored stale.
-		if (names.size > 0) {
-			invalidateSeeds(names);
-			persisted?.invalidated([...names]);
-		}
-		finish(reload, changed, names);
+		finish(reload, changed, names, tags, at);
 	}
 
 	function apply(change: FeedChange): void {
@@ -253,11 +259,13 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 			const key = entryKey(change.read.name, change.input);
 			const entry = entries.get(key);
 			if (entry) {
+				// Validation can delay one frame past a change to just one of its reads.
+				if (at !== undefined && changedAt(entry, change.value, at)) return;
 				changed.push(entry);
-				rebase(entry, change.value, false, reload);
+				rebase(entry, change.value, false, reload, 0, at, true);
 			} else {
 				discardSeed(key);
-				persisted?.discard(key);
+				persisted?.discard(key, undefined, at);
 			}
 			return;
 		}
@@ -265,20 +273,33 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 		const entity = 'put' in change ? change.put : change.remove;
 		const id = 'put' in change ? entity.id(change.value) : change.id;
 		names.add(entity.name);
-		if (viewed(entity, id, value ?? undefined)) record(entity, id, value, reload);
-		reloadPending(entity.name, reload);
-		for (const entry of holding(entity, id)) if (editable(entry)) edit(entry, entity, id, value);
+		const held = record(entity, id, value, reload, at);
+		reloadPending(entity.name, reload, at);
+		for (const entry of held) {
+			const newer = later(entry, at);
+			if (newer !== 'replaced' && (newer || editable(entry)))
+				edit(entry, entity, id, value, !!newer);
+		}
 	}
 
 	/** Put or remove the record in a read the server ordered, which views do not cover. */
-	function edit(entry: Entry, entity: Entity<any>, id: string, value: unknown): void {
+	function edit(
+		entry: Entry,
+		entity: Entity<any>,
+		id: string,
+		value: unknown,
+		reloading: boolean,
+	): void {
 		const replace = new Map<unknown, unknown>();
 		for (const { entity: selected, source } of selections(entry.read, entry.base)) {
 			if (selected.name !== entity.name) continue;
 			if (!Array.isArray(source)) {
 				if (entity.id(source) !== id) continue;
 				// A single selected record has no shape for "absent", so the read reloads.
-				if (value === null) return void reload.add(entry);
+				if (value === null) {
+					if (!reloading) reload.add(entry);
+					return;
+				}
 				replace.set(source, value);
 				continue;
 			}
@@ -290,7 +311,7 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 			replace.set(source, next);
 		}
 		if (replace.size === 0) return;
-		rebase(entry, rewrite(entry.base, replace), true, reload);
+		rebase(entry, rewrite(entry.base, replace), true, reload, 0, at);
 		changed.push(entry);
 	}
 }
