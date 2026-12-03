@@ -396,6 +396,8 @@ interface PendingRead {
 		| BundledRead
 		| null;
 	pinned: boolean;
+	/** An explicit refresh still needs a live result after a cache hit. */
+	refresh: boolean;
 	/** A nested commit must leave the decision to the outer callback that started it. */
 	commits: number;
 	/** The background commit that must report any error to its original callers. */
@@ -1087,6 +1089,7 @@ export function createStore(
 			removed: undefined,
 			work: null,
 			pinned: false,
+			refresh: false,
 			commits: 0,
 			notifying: null,
 			ready: null,
@@ -1857,7 +1860,8 @@ export function createStore(
 			if (failure) entry.error = failure.error;
 			const fetch = !failure && work !== 'failed';
 			const requested = work === 'restore' && (!entry.read.cancel || read.pinned);
-			if (fetch && !entry.hasBase && (requested || hasDemand(entry))) load(entry);
+			if (fetch && (read.refresh || (!entry.hasBase && (requested || hasDemand(entry)))))
+				load(entry);
 			const attempt = entry.attempt;
 			commitReached([entry], true, read.ready || read.finished ? failure : undefined);
 			// Showing a saved value can satisfy the last reader or start another attempt.
@@ -1981,6 +1985,7 @@ export function createStore(
 			displace(entry, read);
 			read.work = null;
 			read.pinned = false;
+			read.refresh = false;
 		}
 		return (entry.attempt = ++sequence);
 	}
@@ -1991,7 +1996,10 @@ export function createStore(
 		if (!refresh && entry.inflight?.work === 'cache') return;
 		const keepRestore = refresh && typeof entry.storage === 'object';
 		supersede(entry, keepRestore);
-		if (refresh) entry.inflight!.pinned = true;
+		if (refresh) {
+			entry.inflight!.pinned = true;
+			entry.inflight!.refresh = true;
+		}
 		// Marking an unread entry would persist a deletion.
 		if (!keepRestore && !needsStorage(entry)) persisted?.mark(entry.key);
 		if (refresh || hasDemand(entry)) load(entry, keepRestore);

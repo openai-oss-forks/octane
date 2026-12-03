@@ -111,6 +111,9 @@ its own entity's schema. `where` and `order` see the view's own record only.
   `{ status, value, error, refreshing, stale, more, preview }`; `value` is the
   newest confirmed value with pending edits applied, or, while `preview` is
   true, a provisional value of the load in flight.
+- When `handle.refresh()` restores a saved value, it still requests a live
+  value. If that request fails, the snapshot can show the saved value and
+  the error together.
 - A transport may send previews of a read (not of a view) while its reply is
   pending. Each is validated by the read's `output`; an invalid one is
   skipped. A read with no confirmed value to show is `ready` with the newest

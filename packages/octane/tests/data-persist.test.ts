@@ -463,6 +463,40 @@ describe('octane/data persistent cache', () => {
 		}
 	});
 
+	it('shows the saved value with a live error on an unobserved refresh', async () => {
+		const storage = memoryStorage();
+		const before = createDataStore({
+			transport: server(books()).transport,
+			persist: cache(storage, 'ada'),
+		});
+		await before.prefetch(count, undefined);
+		await before.dispose();
+
+		const key = Promise.withResolvers<string>();
+		const offline = new Error('offline');
+		const live = Promise.withResolvers<DataReply>();
+		const transport = vi.fn(() => live.promise);
+		const store = createDataStore({
+			transport,
+			persist: cache(storage, 'ada', { key: () => key.promise }),
+		});
+		const contract = { ...count, fresh: Infinity };
+		const handle = store.read(contract);
+		const inspect = vi.fn(() => handle.getSnapshot());
+		const refresh = handle.refresh().then(inspect);
+		await saved();
+		expect(transport).not.toHaveBeenCalled();
+		expect(inspect).not.toHaveBeenCalled();
+		key.resolve(KEY);
+		await vi.waitFor(() =>
+			expect(handle.getSnapshot()).toMatchObject({ value: 3, refreshing: true }),
+		);
+		expect(inspect).not.toHaveBeenCalled();
+		live.reject(offline);
+		expect(await refresh).toMatchObject({ value: 3, error: offline, refreshing: false });
+		await store.dispose();
+	});
+
 	it.each([
 		{ reader: 'paused', storageFirst: true, cancel: false },
 		{ reader: 'paused', storageFirst: false, cancel: false },
