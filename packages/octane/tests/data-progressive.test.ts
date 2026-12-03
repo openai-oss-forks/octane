@@ -915,6 +915,37 @@ describe('octane/data cursor pages', () => {
 		}
 	});
 
+	it.each(['refresh', 'loadMore'] as const)(
+		'rejects callers together when a subscriber throws as %s starts',
+		async (start) => {
+			const { server, store, list } = await firstPage();
+			try {
+				const refresh = list.refresh();
+				(await server.call(1)).fail();
+				await refresh;
+				const failed = list.getSnapshot().error;
+				const error = new Error('reader threw');
+				let joined: Promise<unknown> | undefined;
+				const stop = list.subscribe(() => {
+					if (!list.getSnapshot().refreshing) return;
+					joined = list.loadMore().catch((reason) => reason);
+					throw error;
+				});
+				await expect(list[start]()).rejects.toBe(error);
+				expect(await joined).toBe(error);
+				stop();
+				expect(list.getSnapshot()).toMatchObject({ refreshing: false, error: failed });
+				expect(server.calls).toHaveLength(2);
+				const retry = list.loadMore();
+				(await server.call(2)).finish(shelf(['Bracken']));
+				await retry;
+				expect(titles(list)).toEqual(['Bracken']);
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
 	it('joins a live retry of a replacement and waits through invalidation', async () => {
 		const books = read({
 			name: 'catalog.books',
@@ -1024,12 +1055,74 @@ describe('octane/data cursor pages', () => {
 					await change();
 				}
 
-				const latest = await server.call(4);
+				let latest = await server.call(4);
 				expect(latest.input.after).toBe('D');
 				expect(titles(list)).toEqual(old);
 				expect(list.getSnapshot()).toMatchObject({ refreshing: true, error: undefined });
+				if (when === 'after') {
+					latest.fail();
+					await vi.waitFor(() =>
+						expect(list.getSnapshot()).toMatchObject({
+							refreshing: false,
+							error: expect.any(Error),
+						}),
+					);
+					void list.loadMore();
+					latest = await server.call(5);
+					expect(latest.input.after).toBe('D');
+				}
 				latest.finish(shelf(['Deer Fern']));
 				await vi.waitFor(() => expect(titles(list)).toEqual(['Club Moss', 'Deer Fern']));
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
+	it.each(['notification', 'pending', 'joined'])(
+		'continues recovery from an obsolete failure only while needed (%s)',
+		async (leave) => {
+			const books = { ...settledSearch, cancel: true };
+			const { server, store, list, stop } = await firstPage(books);
+			try {
+				const input = { q: 'fern' };
+				await store.publish(books, { ...input, after: 'B' }, shelf(['Second'], 'C'));
+				await store.publish(books, { ...input, after: 'C' }, shelf(['Third']));
+				await list.loadMore();
+				await list.loadMore();
+				const old = titles(list);
+				await store.publish(books, input, shelf(['Overtaken'], 'D'));
+				const obsolete = await server.call(1);
+				await store.publish(books, input, shelf(['New'], 'E'));
+				if (leave === 'notification') {
+					const leaveNow = list.subscribe(() => {
+						stop();
+						leaveNow();
+					});
+				}
+				obsolete.fail();
+				let joined: Promise<void> | undefined;
+				if (leave !== 'notification') {
+					const pending = await server.call(2);
+					if (leave === 'joined') joined = list.loadMore();
+					stop();
+					pending.finish(shelf(['Next'], 'F'));
+				}
+				if (!joined) {
+					await quiet();
+					expect(server.calls.slice(2).map((call) => call.input.after)).toEqual(
+						leave === 'notification' ? [] : ['E'],
+					);
+					expect(titles(list)).toEqual(old);
+					expect(list.getSnapshot().refreshing).toBe(false);
+					list.subscribe(() => {});
+					if (leave === 'notification') (await server.call(2)).finish(shelf(['Next'], 'F'));
+				}
+				const last = await server.call(3);
+				expect(last.input.after).toBe('F');
+				last.finish(shelf(['Last']));
+				await joined;
+				await vi.waitFor(() => expect(titles(list)).toEqual(['New', 'Next', 'Last']));
 			} finally {
 				await store.dispose();
 			}

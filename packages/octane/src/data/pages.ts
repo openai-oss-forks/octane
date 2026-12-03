@@ -168,9 +168,11 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		readonly pages: Page[];
 		readonly count: number;
 		readonly reload: boolean;
+		/** Only a reader needs recovery from an obsolete failure, until a caller joins it. */
+		automatic: boolean;
 		links: Map<string, number> | null;
 	} | null = null;
-	/** The load of `staged` in flight; null once it stops at a page that failed. */
+	/** The load of `staged` in flight; null after a failure or while recovery waits for a reader. */
 	let following: Promise<void> | null = null;
 	/** A retry can outlast its error or gain a saved value before the live reply. */
 	let retry: { page: Page; done: Promise<void> | null } | null = null;
@@ -225,7 +227,10 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		return 0;
 	}
 
-	function relink(changed?: string): Promise<void> | undefined {
+	function relink(
+		changed?: string,
+		start: 'watch' | 'loadMore' = 'watch',
+	): Promise<void> | undefined {
 		if (following) return;
 		// A failed page only needs a retry while the chain still names it.
 		const pages = staged?.pages ?? shown;
@@ -234,31 +239,50 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 			if (at === undefined || !redirects(pages, at)) return;
 		}
 		const at = redirect(pages);
-		if (!at) return;
-		if (staged && snapshot?.error !== undefined) snapshot = { ...snapshot, error: undefined };
-		return follow(pages.slice(0, at));
+		if (!at && !staged?.automatic) return;
+		return follow(at ? pages.slice(0, at) : pages, start);
 	}
 
 	/**
-	 * Load the pages after `pages` out of sight, as many as are shown, while the
-	 * list shows what it last showed. `reload` loads `pages`' last page again
-	 * first, and every page after it whether or not its value is current.
+	 * Keep the displayed rows while the chain loads. A retry continues the
+	 * failed chain, including its policy for reloading each subsequent page.
 	 */
-	function follow(pages: Page[], reload = false): Promise<void> {
-		staged = { pages, count: shown.length, reload, links: null };
-		return advance(false);
-	}
-
-	/** Load `staged` on, and tell the list's observers how it ended. */
-	function advance(retrying: boolean): Promise<void> {
-		const current = staged!;
-		current.links = null;
-		// Starting a read can notify a subscriber that calls loadMore synchronously.
+	function follow(pages: Page[], start: 'watch' | 'loadMore' | 'refresh' | 'retry'): Promise<void> {
+		const previous = staged;
+		const before = snapshot ?? getSnapshot();
+		const retrying = start === 'retry';
+		staged = {
+			pages,
+			count: shown.length,
+			reload: retrying ? previous!.reload : start === 'refresh',
+			automatic: start === 'watch' && previous !== null,
+			links: null,
+		};
+		const current = staged;
+		snapshot = {
+			...before,
+			refreshing: true,
+			error: previous && (start === 'watch' || start === 'loadMore') ? undefined : before.error,
+		};
+		// A listener can join the load or throw before the first request starts.
 		const done = waiter();
 		following = done.promise;
+		if (start !== 'watch') {
+			try {
+				notify();
+			} catch (error) {
+				staged = previous;
+				snapshot = before;
+				following = null;
+				done.reject(error);
+				return done.promise;
+			}
+		}
 		load(retrying)
 			.then((failed) => {
+				if (following !== done.promise) return done.resolve();
 				following = null;
+				current.automatic = false;
 				// Keep the displayed snapshot until we can follow any changed cursor in the same turn.
 				if (!failed) {
 					staged = null;
@@ -282,8 +306,10 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 
 	/** Load `staged` on from its last page. Return the page that failed, if any. */
 	async function load(retrying: boolean): Promise<ReadSnapshot<any> | null> {
-		const { pages, count, reload } = staged!;
-		snapshot = { ...(snapshot ?? getSnapshot()), refreshing: true };
+		const current = staged!;
+		const { pages, count, reload } = current;
+		// Let the caller notify readers before starting recovery. They can join or leave.
+		if (current.automatic && listeners.size) await undefined;
 		const last = pages[pages.length - 1]!;
 		if (retrying) {
 			const active = inner.entries.get(last.key)?.inflight;
@@ -292,6 +318,12 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		while (true) {
 			const part = pages[pages.length - 1]!.handle.getSnapshot();
 			if (!confirmed(part) || part.error !== undefined) return part;
+			if (current.automatic && !stops.length) {
+				// Keep the confirmed prefix. The next subscriber or caller rechecks its links.
+				following = null;
+				snapshot = { ...snapshot!, refreshing: false };
+				return null;
+			}
 			const next = pages.length < count ? nextOf(pages, pages.length - 1, part) : null;
 			if (!next) {
 				if (retry && !pages.includes(retry.page)) retry = null;
@@ -321,13 +353,14 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 	const loading = (item: Page, hold = pin()): Promise<void> =>
 		hold ? store.prefetch(read, item.input) : finished(inner.entries.get(item.key)?.inflight);
 
+	function join(): Promise<void> {
+		staged!.automatic = false;
+		return following!;
+	}
+
 	function loadMore(): Promise<void> {
-		if (following) return following;
-		if (staged) {
-			const done = relink() ?? advance(true);
-			notify();
-			return done;
-		}
+		if (following) return join();
+		if (staged) return relink(undefined, 'loadMore') ?? follow(staged.pages, 'retry');
 		if (retry) {
 			const active = inner.entries.get(retry.page.key)?.inflight;
 			const joined = joinLoad(active, pin(), retry.done);
@@ -443,14 +476,11 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		},
 		loadMore,
 		refresh() {
-			if (following) return following;
+			if (following) return join();
 			// A chain is read again from its first page, since each page names the next;
 			// with nothing confirmed to keep showing, that page loads as any read does.
-			if (chain.linked && confirmed(shown[0]!.handle.getSnapshot())) {
-				const refreshing = follow([shown[0]!], true);
-				notify();
-				return refreshing;
-			}
+			if (chain.linked && confirmed(shown[0]!.handle.getSnapshot()))
+				return follow([shown[0]!], 'refresh');
 			return Promise.all(shown.map((item) => item.handle.refresh())).then(() => {});
 		},
 	};
