@@ -404,9 +404,9 @@ describe('octane/data views', () => {
 		expect(server.log).toEqual(['remove b0']);
 	});
 
-	it('does not restore a removed row from an older refresh', async () => {
+	it('does not restore a removed row from an older unobserved refresh', async () => {
 		const server = libraryServer(1);
-		const list = { ...library, fresh: Infinity };
+		const list = { ...library, tags: ['shelf'], fresh: Infinity };
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const transport = vi.fn(server.transport);
@@ -420,8 +420,8 @@ describe('octane/data views', () => {
 				return reply;
 			});
 			const handle = store.read(list);
-			handle.subscribe(() => {});
 			const refresh = handle.refresh();
+			store.invalidate(['shelf']);
 			await started.promise;
 			await store.write(remove, { id: 'b0' });
 			expect(handle.getSnapshot().value).toEqual([]);

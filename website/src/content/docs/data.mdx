@@ -606,9 +606,13 @@ stop(); // The last subscriber leaving starts the `keep` timer.
   you can call to stop. To [pause fetching](#pause-fetching) for this
   subscriber, use `subscribe(notify, { fetch: false })`. Stop and subscribe
   again with `fetch: true` or omit the option to resume.
-- `refresh()` starts a reload now and resolves when it settles. If it restores
-  a saved value, it still requests a live value. If the request fails, the
-  snapshot can show the saved value and the error together.
+- `refresh()` starts a reload now. While it is pending, invalidation starts
+  a replacement even if nobody subscribes or the last reader leaves. The
+  promise follows each replacement. Check `getSnapshot()` afterward. A
+  failed load sets `error` and can leave a stale value. Forgetting the read
+  or closing the store releases pending callers. A value that expires in
+  transit can leave the snapshot pending. Only fetching subscribers
+  trigger reloads on expiry.
 
 Suppose you `prefetch` a page's data when someone hovers over its link.
 When they click, the first reader can use that value even if it's already
@@ -621,7 +625,8 @@ making a request.
 You can also work with the cache directly through the store.
 
 - `store.invalidate(tags)` marks reads stale if they have a matching tag
-  or hold one of the specified entities. The ones on screen reload.
+  or hold one of the specified entities. A read reloads if it has a fetching
+  subscriber or a pending `refresh()`.
 - `store.publish(read, input, value)` lets you supply a value you obtained
   elsewhere. The store treats it just like the result of a load.
 - `store.forget(read, input)` removes one cached value from memory and
@@ -700,8 +705,8 @@ export const renameShelf = write({
 
 The simplest way to keep the shelf up to date after a rename is to tell
 the store which reads it affects. Here, once the server confirms the new
-name, the store marks every read tagged `shelf` as stale and reloads the
-ones on screen.
+name, the store marks every read tagged `shelf` as stale. It reloads reads
+with a fetching subscriber or a pending `refresh()`.
 
 You can also compute `invalidates` from the write's validated input. For
 a project rename, use the project's ID to reach just the reads
@@ -1936,7 +1941,7 @@ takes one of four forms.
 - Use `{ read: Read, input?, value }` when the event includes the entire
   result of a read, such as the new count.
 - Use `{ invalidates: [...] }` when the event tells you something changed but
-  lacks the new value. Reads with those tags reload.
+  lacks the new value. This works like `store.invalidate(tags)`.
 
 The store keeps track of which reads hold each record. When a book changes, it
 can go straight to the reads that need updating. Even if you have thousands of
@@ -1944,8 +1949,8 @@ other reads loaded, they add no work to that event or to an optimistic edit.
 
 `covers` tells the store which tags and entities rely on this feed. If the
 connection drops or the server reports a gap, the store may have missed a
-change to any of them. It marks the corresponding reads stale and reloads the
-ones on screen.
+change to any of them. It marks the corresponding reads stale and reloads
+those with a fetching subscriber or a pending `refresh()`.
 
 <h3 id="feed-handler">Serve the events</h3>
 
