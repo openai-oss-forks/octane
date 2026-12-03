@@ -2331,6 +2331,12 @@ a `MessagePort` to the owner's `connect(port)` method. One end of a
 `MessageChannel` works, for example. The owner serves the replica over that
 port.
 
+If the host learns that the replica has gone away, call
+`owner.disconnect(port)` with that same port. This releases the replica's
+reads and feed subscriptions, just as disposing the replica does. A read
+shared with another tab continues until the last tab lets go. A quiet tab
+may just be asleep, so wait for the host to confirm closure.
+
 <h3 id="own-worker">Write your own data worker</h3>
 
 The data client covers what most apps need. To run more in the worker, such
