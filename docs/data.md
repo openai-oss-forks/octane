@@ -111,6 +111,13 @@ its own entity's schema. `where` and `order` see the view's own record only.
   `{ status, value, error, refreshing, stale, more, preview }`; `value` is the
   newest confirmed value with pending edits applied, or, while `preview` is
   true, a provisional value of the load in flight.
+- If a change replaces a pending read, `await handle.refresh()` waits for
+  the replacement. If invalidation cancels the read and no fetching
+  subscriber needs a replacement, the promise resolves without starting
+  another load. Check `getSnapshot()` afterward. The previous value can
+  be `stale`, the `status` can still be `pending`, or a failed load can set
+  `error`. Closing the store releases pending callers even if the transport
+  ignores cancellation.
 - A transport may send previews of a read (not of a view) while its reply is
   pending. Each is validated by the read's `output`; an invalid one is
   skipped. A read with no confirmed value to show is `ready` with the newest

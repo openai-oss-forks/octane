@@ -26,6 +26,7 @@ import {
 	selections,
 	type DataStore,
 	type Entry,
+	type FinishChange,
 } from './store.js';
 
 export interface FeedSnapshot {
@@ -223,10 +224,29 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 	const changed: Entry[] = [];
 	const names = new Set<string>();
 	const tags: string[] = [];
-	for (const change of changes) {
+	// Abort listeners can read or refresh synchronously. Show them the whole update.
+	const after: FinishChange[] = [];
+	let failure: { error: unknown } | undefined;
+	try {
+		for (const change of changes) apply(change);
+		if (tags.length > 0) store.invalidate(tags);
+		// A saved value of these records that is not in memory, and so not saved again now, is restored stale.
+		if (names.size > 0) {
+			invalidateSeeds(names);
+			persisted?.invalidated([...names]);
+		}
+		finish(reload, changed, names);
+	} catch (error) {
+		failure = { error };
+		throw error;
+	} finally {
+		for (const complete of after) complete(failure);
+	}
+
+	function apply(change: FeedChange): void {
 		if ('invalidates' in change) {
 			tags.push(...change.invalidates);
-			continue;
+			return;
 		}
 		if ('read' in change) {
 			if ('view' in change.read) {
@@ -238,13 +258,13 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 			const key = entryKey(change.read.name, change.input);
 			const entry = entries.get(key);
 			if (entry) {
-				rebase(entry, change.value, false, reload);
+				rebase(entry, change.value, false, reload, 0, undefined, after);
 				changed.push(entry);
 			} else {
 				discardSeed(key);
 				persisted?.discard(key);
 			}
-			continue;
+			return;
 		}
 		const value = 'put' in change ? change.value : null;
 		const entity = 'put' in change ? change.put : change.remove;
@@ -257,13 +277,6 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 				reload.add(entry);
 		for (const entry of holding(entity, id)) if (!entry.inflight) edit(entry, entity, id, value);
 	}
-	if (tags.length > 0) store.invalidate(tags);
-	// A saved value of these records that is not in memory, and so not saved again now, is restored stale.
-	if (names.size > 0) {
-		invalidateSeeds(names);
-		persisted?.invalidated([...names]);
-	}
-	finish(reload, changed, names);
 
 	/** Put or remove the record in a read the server ordered, which views do not cover. */
 	function edit(entry: Entry, entity: Entity<any>, id: string, value: unknown): void {
