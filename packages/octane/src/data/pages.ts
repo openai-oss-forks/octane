@@ -264,21 +264,29 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 			refreshing: true,
 			error: previous && (start === 'watch' || start === 'loadMore') ? undefined : before.error,
 		};
-		// A listener can join the load or throw before the first request starts.
+		// Both the read and the list can notify a listener that joins this load.
 		const done = waiter();
 		following = done.promise;
-		if (start !== 'watch') {
-			try {
-				notify();
-			} catch (error) {
+		let first: Promise<void> | undefined;
+		try {
+			// A listener can supersede the refresh. A retry joins work the listener started.
+			if (start === 'refresh') first = pages[0]!.handle.refresh();
+			if (start !== 'watch') notify();
+			if (retrying && !store.retired) {
+				const last = pages[pages.length - 1]!;
+				first = joinRefresh(inner.entries.get(last.key)?.inflight) ?? last.handle.refresh();
+			}
+		} catch (error) {
+			done.reject(error);
+			// A refresh already returned by the store still needs to settle the list.
+			if (!first) {
 				staged = previous;
 				snapshot = before;
 				following = null;
-				done.reject(error);
 				return done.promise;
 			}
 		}
-		load(retrying)
+		load(first)
 			.then((failed) => {
 				if (following !== done.promise) return done.resolve();
 				following = null;
@@ -305,16 +313,12 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 	}
 
 	/** Load `staged` on from its last page. Return the page that failed, if any. */
-	async function load(retrying: boolean): Promise<ReadSnapshot<any> | null> {
+	async function load(first?: Promise<void>): Promise<ReadSnapshot<any> | null> {
 		const current = staged!;
 		const { pages, count, reload } = current;
+		if (first) await first;
 		// Let the caller notify readers before starting recovery. They can join or leave.
-		if (current.automatic && listeners.size) await undefined;
-		const last = pages[pages.length - 1]!;
-		if (retrying) {
-			const active = inner.entries.get(last.key)?.inflight;
-			await (joinRefresh(active) ?? last.handle.refresh());
-		} else if (reload) await last.handle.refresh();
+		else if (current.automatic && listeners.size) await undefined;
 		while (true) {
 			const part = pages[pages.length - 1]!.handle.getSnapshot();
 			if (!confirmed(part) || part.error !== undefined) return part;
@@ -333,7 +337,11 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 				const old = stops;
 				if (old.length) {
 					// Keep shared pages observed unless a notification releases the old watches.
-					const fresh = pages.map(watch);
+					const fresh = [];
+					for (const item of pages) {
+						if (!old.length) break;
+						fresh.push(watch(item));
+					}
 					if (old.length) {
 						stops = fresh;
 						for (const stop of old) stop();

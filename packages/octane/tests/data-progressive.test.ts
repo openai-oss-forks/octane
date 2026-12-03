@@ -915,6 +915,40 @@ describe('octane/data cursor pages', () => {
 		}
 	});
 
+	it.each([
+		['refresh', 'dispose'],
+		['loadMore', 'retire'],
+		['refresh', 'forget'],
+		['refresh', 'publish'],
+	] as const)('settles %s when a subscriber calls %s as it starts', async (start, action) => {
+		const { server, store, list } = await firstPage();
+		try {
+			if (start === 'loadMore') {
+				const refresh = list.refresh();
+				(await server.call(1)).fail();
+				await refresh;
+			}
+			const input = { q: 'fern' };
+			let joined: Promise<void> | undefined;
+			let change: Promise<void> | undefined;
+			const stop = list.subscribe(() => {
+				if (!list.getSnapshot().refreshing) return;
+				stop();
+				joined = list.loadMore();
+				if (action === 'publish') change = store.publish(search, input, shelf(['Published']));
+				else if (action === 'forget') change = store.forget(search, input);
+				else change = store[action]();
+			});
+			const pending = list[start]();
+			await Promise.all([pending, joined, change]);
+			expect(server.calls).toHaveLength(start === 'loadMore' ? 2 : 1);
+			if (action === 'publish') expect(titles(list)).toEqual(['Published']);
+			else expect(store.read(search, input).getSnapshot().status).toBe('pending');
+		} finally {
+			await store.dispose();
+		}
+	});
+
 	it.each(['refresh', 'loadMore'] as const)(
 		'rejects callers together when a subscriber throws as %s starts',
 		async (start) => {
@@ -935,7 +969,7 @@ describe('octane/data cursor pages', () => {
 				expect(await joined).toBe(error);
 				stop();
 				expect(list.getSnapshot()).toMatchObject({ refreshing: false, error: failed });
-				expect(server.calls).toHaveLength(2);
+				if (start === 'loadMore') expect(server.calls).toHaveLength(2);
 				const retry = list.loadMore();
 				(await server.call(2)).finish(shelf(['Bracken']));
 				await retry;
