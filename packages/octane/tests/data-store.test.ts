@@ -613,6 +613,48 @@ describe('shared reads', () => {
 		await store.dispose();
 	});
 
+	describe.each(['prefetch', 'refresh'])(
+		'when notification prevents %s from returning',
+		(start) => {
+			it.each([false, true])(
+				'reports a later error only to a caller that joined (%s)',
+				async (join) => {
+					const { store, calls, handle } = pendingReads();
+					const starting = new Error('start');
+					const finished = new Error('finish');
+					let joined: Promise<void> | undefined;
+					await store.publish(count, undefined, 1);
+					store.invalidate(['todo']);
+					const stop = handle.subscribe(
+						() => {
+							if (!handle.getSnapshot().refreshing) throw finished;
+							if (join) joined = store.prefetch(count, undefined);
+							throw starting;
+						},
+						{ fetch: false },
+					);
+					try {
+						const begin = () =>
+							start === 'refresh' ? handle.refresh() : store.prefetch(count, undefined);
+						expect(begin).toThrow(starting);
+						expect(handle.getSnapshot().refreshing).toBe(join);
+						await settled();
+						if (join) {
+							const leave = handle.subscribe(() => {});
+							leave();
+							calls[0]!.resolve({ ok: true, value: 2 });
+							await expect(joined).rejects.toBe(finished);
+							expect(handle.getSnapshot().value).toBe(2);
+						}
+					} finally {
+						stop();
+						await store.dispose();
+					}
+				},
+			);
+		},
+	);
+
 	it.each(['refresh', 'prefetch', 'subscribe'])(
 		'reports a subscriber error to the original refresh while %s loads the next value',
 		async (start) => {

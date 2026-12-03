@@ -446,7 +446,7 @@ interface PendingRead {
 		| BundledRead
 		| null;
 	/** Keep this attempt running independently of an invalidated refresh. */
-	pinned: boolean;
+	pinned: boolean | 'starting';
 	/** A pending refresh requests replacements even after the last subscriber leaves. */
 	refresh: { waiter: ReturnType<typeof waiter>; replacement: boolean } | null;
 	/** A nested commit must leave the decision to the outer callback that started it. */
@@ -2416,8 +2416,30 @@ export function createStore(
 		return (entry.attempt = ++sequence);
 	}
 
+	/** Protect a new load during notification. A nested caller can claim it even if this one throws. */
+	function notifyPinned(entry: Entry, read: PendingRead, done: Promise<void>): void {
+		if (!read.pinned) read.pinned = 'starting';
+		try {
+			touch(entry);
+		} catch (error) {
+			// This call throws before it can return the promise. Observe any later
+			// rejection without changing the promise another caller may have joined.
+			void done.catch(() => {});
+			if (read.pinned === 'starting') {
+				read.pinned = false;
+				cancelAfterError(entry);
+			}
+			throw error;
+		}
+		if (read.pinned === 'starting') read.pinned = true;
+	}
+
 	function dropRefresh(entry: Entry, read: PendingRead): void {
 		read.refresh = null;
+		cancelAfterError(entry);
+	}
+
+	function cancelAfterError(entry: Entry): void {
 		try {
 			cancelUnused(entry);
 		} catch {
@@ -2561,9 +2583,7 @@ export function createStore(
 					else {
 						try {
 							invalidateEntry(current, true);
-							const attempt = current.attempt;
-							touch(current);
-							if (current.attempt === attempt) active.pinned = true;
+							notifyPinned(current, active, requested.promise);
 						} catch (error) {
 							// A subscriber may have started another refresh before throwing.
 							if (current.inflight === active && active.refresh === refresh) {
@@ -3105,14 +3125,14 @@ export function createStore(
 		const join = validatingWrite(work) || (wait === 'finished' && work === 'concurrent');
 		if (current && !join) return Promise.resolve();
 		const active = pending(entry);
-		active.pinned = true;
 		const started = load(entry);
 		// After a live failure, a new caller can only join the pending restore.
 		const done =
 			wait === 'ready' || work === 'failed'
 				? (active.ready ??= waiter()).promise
 				: finished(active);
-		if (started) touch(entry);
+		if (started) notifyPinned(entry, active, done);
+		else active.pinned = true;
 		return done;
 	}
 
