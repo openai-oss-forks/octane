@@ -404,6 +404,112 @@ describe('octane/data views', () => {
 		expect(server.log).toEqual(['remove b0']);
 	});
 
+	it('does not restore a removed row from an older refresh', async () => {
+		const server = libraryServer(1);
+		const list = { ...library, fresh: Infinity };
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const transport = vi.fn(server.transport);
+		const store = createDataStore({ transport });
+		try {
+			await store.prefetch(list, undefined);
+			transport.mockImplementationOnce(async (request, signal) => {
+				const reply = await server.transport(request, signal);
+				started.resolve();
+				await release.promise;
+				return reply;
+			});
+			const handle = store.read(list);
+			handle.subscribe(() => {});
+			const refresh = handle.refresh();
+			await started.promise;
+			await store.write(remove, { id: 'b0' });
+			expect(handle.getSnapshot().value).toEqual([]);
+			release.resolve();
+			await refresh;
+			expect(handle.getSnapshot()).toMatchObject({ value: [], stale: false, refreshing: false });
+			const client = createDataStore({ transport, seed: store.dehydrate() });
+			expect(client.read(list).getSnapshot().value).toEqual([]);
+			await client.dispose();
+		} finally {
+			release.resolve();
+			await store.dispose();
+		}
+	});
+
+	it('accepts a refreshed shelf while books are deleted from another shelf', async () => {
+		const server = libraryServer();
+		const transport = vi.fn(server.transport);
+		const store = createDataStore({ transport });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			const list = store.read(shelf, { shelf: 'B' });
+			await ready(list);
+			server.books.get('b9')!.title = 'New title';
+			server.log.length = 0;
+			transport.mockImplementationOnce(async (request, signal) => {
+				const reply = await server.transport(request, signal);
+				started.resolve();
+				await release.promise;
+				return reply;
+			});
+			const refresh = list.refresh();
+			await started.promise;
+			await store.write(remove, { id: 'b1' });
+			await store.write(remove, { id: 'b2' });
+			release.resolve();
+			await refresh;
+			expect(titles(list)![0]).toBe('New title');
+			expect(server.log.filter((line) => line.startsWith('books.shelf'))).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await store.dispose();
+		}
+	});
+
+	it.each(['read', 'failed read', 'invalidation', 'write'])(
+		'rechecks a view once when removals overtake its reply (%s)',
+		async (source) => {
+			const server = libraryServer(4);
+			const list = { ...library, tags: ['shelf'] };
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const transport = vi.fn(server.transport);
+			const store = createDataStore({ transport });
+			try {
+				const handle = store.read(list);
+				await ready(handle);
+				server.log.length = 0;
+				transport.mockImplementationOnce(async (request, signal) => {
+					const reply = await server.transport(request, signal);
+					started.resolve();
+					await release.promise;
+					if (source === 'failed read') throw new Error('offline');
+					return reply;
+				});
+				const pending =
+					source === 'write'
+						? store.write(renameBlind, { id: 'b2', title: ' Book 02 ' })
+						: handle.refresh();
+				await started.promise;
+				await store.write(remove, { id: 'b0' });
+				await store.write(remove, { id: 'b1' });
+				if (source === 'invalidation') store.invalidate(['shelf']);
+				else release.resolve();
+				await pending;
+				await vi.waitFor(() => {
+					expect(titles(handle)).toEqual(['Book 02', 'Book 03']);
+					expect(handle.getSnapshot()).toMatchObject({ refreshing: false, error: undefined });
+				});
+				expect(server.log.filter((line) => line.startsWith('books.'))).toHaveLength(2);
+			} finally {
+				release.resolve();
+				await store.dispose();
+			}
+		},
+	);
+
 	it('reloads a window once when edits leave it too few rows, then fills it', async () => {
 		const server = libraryServer(40);
 		const store = createDataStore({ transport: server.transport });
@@ -1101,16 +1207,31 @@ describe('octane/data entity output schemas', () => {
 		expect(detail.getSnapshot().value!.id).toBe('b3');
 	});
 
-	it('takes a reply typed by `one` as the saved record, so views need no reload', async () => {
+	it('keeps a record returned by `one` without restarting an older view refresh', async () => {
 		const server = libraryServer();
-		const store = createDataStore({ transport: server.transport });
-		const all = store.read(library, { limit: 10 });
-		await ready(all);
-		server.log.length = 0;
-		await store.write(rename, { id: 'b0', title: ' Zebra ' });
-		await quiet();
-		expect(titles(all)).toContain('Zebra');
-		expect(server.log).toEqual(['patch b0']);
+		const transport = vi.fn(server.transport);
+		const store = createDataStore({ transport });
+		const release = Promise.withResolvers<void>();
+		try {
+			const all = store.read(library, { limit: 10 });
+			await ready(all);
+			transport.mockImplementationOnce(async (request, signal) => {
+				const reply = await server.transport(request, signal);
+				await release.promise;
+				return reply;
+			});
+			const refresh = all.refresh();
+			await vi.waitFor(() => expect(server.log).toHaveLength(2));
+			server.log.length = 0;
+			await store.write(rename, { id: 'b0', title: ' Zebra ' });
+			release.resolve();
+			await refresh;
+			expect(titles(all)).toContain('Zebra');
+			expect(server.log).toEqual(['patch b0']);
+		} finally {
+			release.resolve();
+			await store.dispose();
+		}
 	});
 
 	it("validates `list` and `one` with the entity's schema", async () => {
