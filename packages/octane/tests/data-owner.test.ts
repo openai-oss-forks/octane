@@ -3274,8 +3274,8 @@ describe('octane/data in a SharedWorker', () => {
 		expect(server.log).toEqual(['list']);
 		await observed(open('grace').read(todos));
 		expect(workers.map((worker) => worker.name)).toEqual([
-			'octane-data:5:ada',
-			'octane-data:5:grace',
+			'octane-data:8:ada',
+			'octane-data:8:grace',
 		]);
 	});
 
@@ -3366,7 +3366,7 @@ describe('octane/data in a SharedWorker', () => {
 		try {
 			expect(sharedOwner('ada')).toBe(port);
 			expect(constructed).toEqual([
-				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:5:ada' }],
+				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:8:ada' }],
 			]);
 			vi.stubGlobal(
 				'SharedWorker',
@@ -3532,6 +3532,76 @@ describe('owner invalidation', () => {
 			},
 		};
 	}
+
+	it('saves a large reply without sending it back after rejecting earlier replies', async () => {
+		const persist = cache();
+		const item = read({ name: 'item', fresh: Infinity, output: Todo.one });
+		const row = { id: 'a', title: 'large'.repeat(1000), done: false };
+		let valid = false;
+		const owner = createDataOwner({
+			persist: () => persist,
+			transport: async () => ({ ok: true, value: valid ? row : {} }),
+		});
+		const { store, port2 } = connectedTab(owner, { ...replicaOptions, contracts: [item], persist });
+		const handle = store.read(item);
+		for (let i = 0; i < 2; i++) {
+			await handle.refresh();
+			expect(handle.getSnapshot().status).toBe('error');
+			// Let the tab finish its pending saves before the next reply arrives.
+			await new Promise<void>((resolve) => postHostTask(resolve));
+		}
+
+		valid = true;
+		const sent = vi.spyOn(port2, 'postMessage');
+		await handle.refresh();
+		await store.dispose();
+		await waitForSaved(persist, item, undefined, row, false);
+		// Even all the tab's messages together should be smaller than the title alone.
+		expect(JSON.stringify(sent.mock.calls).length).toBeLessThan(row.title.length);
+	});
+
+	it('saves a shared reply when another window rejects it and closes', async () => {
+		const persist = cache();
+		const row = { id: 'a', title: 'saved', done: false };
+		const checking = Promise.withResolvers<void>(),
+			release = Promise.withResolvers<void>();
+		const accept = read({
+			name: 'item',
+			fresh: Infinity,
+			output: {
+				'~standard': {
+					version: 1 as const,
+					vendor: 'test',
+					async validate(value: unknown) {
+						checking.resolve();
+						await release.promise;
+						return Todo.one['~standard'].validate(value);
+					},
+				},
+			},
+		});
+		const reject = read({ name: 'item', fresh: Infinity, output: schema<TodoItem>(() => false) });
+		const owner = createDataOwner({
+			persist: () => persist,
+			transport: async ({ name }) => ({ ok: true, value: name === tasks.name ? 'ready' : row }),
+		});
+		const first = connect(owner, persist, [reject, tasks]).store;
+		const second = connect(owner, persist, [accept, tasks]).store;
+		const waiting = second.read(accept);
+		await second.prefetch(tasks, 'joined');
+		// The second tab receives the same reply as a peer and finishes checking it later.
+		const loaded = first.prefetch(reject, undefined);
+		await checking.promise;
+		try {
+			await loaded;
+			expect(first.read(reject).getSnapshot().status).toBe('error');
+			await first.dispose();
+		} finally {
+			release.resolve();
+		}
+		await vi.waitFor(() => expect(waiting.getSnapshot().value).toEqual(row));
+		await waitForSaved(persist, accept, undefined, row, false);
+	});
 
 	async function savedPeers() {
 		const persist = cache();

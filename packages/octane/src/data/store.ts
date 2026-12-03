@@ -673,7 +673,7 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
  * @internal When the shared owner's request behind a reply started. A replica
  * records it for each reply its owner gives it, and a load reads it from there.
  */
-export const requestTimes = new WeakMap<DataReply, number>();
+export const requestTimes = new WeakMap<DataReply, { at?: number; release?: () => void }>();
 
 /**
  * @internal Replies, previews and feed frames whose values the shared owner
@@ -1915,10 +1915,12 @@ export function createStore(
 		const abort = (entry.abort = new AbortController());
 		const { read } = entry;
 		let requestedAt: number | undefined;
+		let releaseCopy: (() => void) | undefined;
 		/** How many previews the attempt has sent, and which of them is shown. */
 		let sent = 0;
 		let shown = 0;
 		const finish = (value?: unknown) => {
+			releaseCopy?.();
 			if (retired || entry.abort !== abort) return false;
 			entry.preview = null;
 			entry.abort = null;
@@ -1956,7 +1958,9 @@ export function createStore(
 		)
 			.then((reply) => {
 				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
-				requestedAt = requestTimes.get(reply);
+				const order = requestTimes.get(reply);
+				requestedAt = order?.at;
+				releaseCopy = order?.release;
 				return ownerValidated(reply) ? reply.value : parse(read.output, reply.value);
 			})
 			.then(
