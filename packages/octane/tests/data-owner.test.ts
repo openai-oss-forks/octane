@@ -59,6 +59,14 @@ const unsharedListener: Listener = () => {
 };
 const replicaOptions = { transport: unshared, listen: unsharedListener, contracts };
 
+function connectedTab(owner: DataOwner) {
+	const { port1, port2 } = new MessageChannel();
+	owner.connect(port1);
+	const store = createReplica(port2, replicaOptions);
+	closers.push(() => (void store.dispose(), port1.close(), port2.close()));
+	return { store, port1, port2 };
+}
+
 /**
  * An owner over `transport`, and `count` replicas connected to it by message
  * channels. With `persist`, the owner keeps the account's cache there.
@@ -1653,6 +1661,87 @@ describe('octane/data in a SharedWorker', () => {
 	});
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it('sends sign-out before a subscriber closes the retiring tab', async () => {
+		const open = sharedWorkers(createServer().transport);
+		const port = sharedOwner('ada')!;
+		const first = createReplica(port, replicaOptions);
+		const other = open('ada');
+		const list = first.read(todos);
+		const shared = other.read(todos);
+		await observed(list);
+		await observed(shared);
+		closers.push(
+			list.subscribe(() => {
+				if (first.retired) port.close?.();
+			}),
+		);
+		// Closing the tab also loses its confirmation. Keep its retries on this clock.
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+		try {
+			await first.retire();
+		} finally {
+			vi.useRealTimers();
+		}
+		await vi.waitFor(() => expect(other.retired).toBe(true));
+		expect(shared.getSnapshot().value).toBeUndefined();
+	});
+
+	it('clears the tab and retries failed sign-out sends until the owner responds', async () => {
+		const owner = createDataOwner({ transport: createServer().transport });
+		const { store, port2 } = connectedTab(owner);
+		const peer = connectedTab(owner).store;
+		const list = store.read(todos);
+		await observed(list);
+		await observed(peer.read(todos));
+		const fail = () => {
+			throw new Error('delivery failed');
+		};
+		const send = vi
+			.spyOn(port2, 'postMessage')
+			.mockImplementationOnce(fail)
+			.mockImplementationOnce(fail);
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+		try {
+			expect(() => store.retire()).toThrow('delivery failed');
+			expect(store.retired).toBe(true);
+			expect(list.getSnapshot().value).toBeUndefined();
+			await vi.advanceTimersByTimeAsync(10_000);
+			await vi.waitFor(() => expect(peer.retired).toBe(true));
+			send.mockClear();
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(send).not.toHaveBeenCalled();
+		} finally {
+			send.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it('finishes a pending read when the port cannot send sign-out or cancellation', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const owner = createDataOwner({
+			transport: (_, _signal, show) => {
+				show!([]);
+				return new Promise(() => {});
+			},
+		});
+		const { store, port2 } = connectedTab(owner);
+		const list = store.read(todos);
+		const pending = store.prefetch(todos, undefined);
+		await vi.waitFor(() => expect(list.getSnapshot().preview).toBe(true));
+
+		const send = vi.spyOn(port2, 'postMessage').mockImplementation(() => {
+			throw new Error('port closed');
+		});
+		try {
+			expect(() => store.retire()).toThrow('port closed');
+			await pending;
+			expect(list.getSnapshot().value).toBeUndefined();
+		} finally {
+			send.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	it('serves each tab that connects to the worker', async () => {
