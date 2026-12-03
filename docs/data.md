@@ -570,7 +570,7 @@ function connectReplica(port: MessagePort) {
   stay open.
 - While a replica is fenced, `prefetch` waits for the fence to lift, so a
   suspended reader shows the confirmed value rather than none.
-- Rebuild the owner and replicas together for worker protocol 8.
+- Rebuild the owner and replicas together for worker protocol 9.
   `sharedOwner` includes the protocol version in the worker name, so older
   tabs keep their own worker. If you supply ports yourself, connect only
   owners and replicas that use the same protocol.

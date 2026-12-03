@@ -673,7 +673,10 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
  * @internal When the shared owner's request behind a reply started. A replica
  * records it for each reply its owner gives it, and a load reads it from there.
  */
-export const requestTimes = new WeakMap<DataReply, { at?: number; release?: () => void }>();
+export const requestTimes = new WeakMap<
+	DataReply,
+	{ at?: number; loadedAt?: number; release?: () => void }
+>();
 
 /**
  * @internal Replies, previews and feed frames whose values the shared owner
@@ -745,6 +748,7 @@ export function createStore(
 			signal: AbortSignal,
 			preview?: (value: unknown) => void,
 			replacement?: boolean,
+			entry?: Entry,
 		): Promise<DataReply>;
 	},
 ): DataStore {
@@ -1768,12 +1772,13 @@ export function createStore(
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
 		replacement = false,
+		entry?: Entry,
 	): Promise<DataReply> {
 		await undefined;
 		// Read after the feeds' positions, so no change falls between them and a value.
 		if (positions) await positions;
 		assertLive();
-		if (replica) return replica.transport(payload, signal, preview, replacement);
+		if (replica) return replica.transport(payload, signal, preview, replacement, entry);
 		if (payload.kind === 'read' && signal.aborted) throw signal.reason;
 		return transport(payload, signal, preview);
 	}
@@ -1910,7 +1915,7 @@ export function createStore(
 		pendingRead.removed = undefined;
 		const startedSeq = ++sequence;
 		// A value is as old as the request that read it, so tabs compare loads by when they started.
-		const startedAt = hostDateNow();
+		let startedAt = hostDateNow();
 		entry.attempt = startedSeq;
 		const abort = (entry.abort = new AbortController());
 		const { read } = entry;
@@ -1955,12 +1960,14 @@ export function createStore(
 			abort.signal,
 			preview,
 			pendingRead.refresh?.replacement,
+			entry,
 		)
 			.then((reply) => {
 				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
 				const order = requestTimes.get(reply);
 				requestedAt = order?.at;
 				releaseCopy = order?.release;
+				if (order?.loadedAt !== undefined) startedAt = Math.min(startedAt, order.loadedAt);
 				return ownerValidated(reply) ? reply.value : parse(read.output, reply.value);
 			})
 			.then(
