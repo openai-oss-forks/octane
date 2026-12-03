@@ -240,6 +240,20 @@ export interface View<P, T, R = T> extends Read<ViewInput<P>, R[]> {
 	readonly view: ViewRule<T>;
 }
 
+/** @internal Tags a pending read can match. A custom selector can depend on the reply. */
+export function pendingTags(
+	read: Read<any, any>,
+	tags: readonly string[],
+): readonly string[] | null {
+	if (!read.entities) return tags;
+	if ('view' in read) {
+		const { of, joins } = (read as View<any, any>).view;
+		return [...tags, of.name, ...joins.map(([, entity]) => entity.name)];
+	}
+	const entity = holds.get(read.output);
+	return entity && read.entities === entity.from ? [...tags, entity.name] : null;
+}
+
 /** @internal A joined row's own record: the row without its related records. */
 export function recordOf(row: object, joins: ViewRule<any>['joins']): Record<string, unknown> {
 	const record: Record<string, unknown> = {};

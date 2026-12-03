@@ -12,6 +12,7 @@ import {
 	createDataOwner,
 	createDataStore,
 	createReplica,
+	view,
 	DataRetiredError,
 	DataUncertainError,
 	listen,
@@ -3274,8 +3275,8 @@ describe('octane/data in a SharedWorker', () => {
 		expect(server.log).toEqual(['list']);
 		await observed(open('grace').read(todos));
 		expect(workers.map((worker) => worker.name)).toEqual([
-			'octane-data:9:ada',
-			'octane-data:9:grace',
+			'octane-data:10:ada',
+			'octane-data:10:grace',
 		]);
 	});
 
@@ -3366,7 +3367,7 @@ describe('octane/data in a SharedWorker', () => {
 		try {
 			expect(sharedOwner('ada')).toBe(port);
 			expect(constructed).toEqual([
-				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:9:ada' }],
+				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:10:ada' }],
 			]);
 			vi.stubGlobal(
 				'SharedWorker',
@@ -3459,7 +3460,7 @@ describe('octane/data journal recovered through the owner', () => {
 				contracts: onPage.list,
 			});
 			closers.push(() => (void store.dispose(), channel.port1.close(), channel.port2.close()));
-			return { store, note: onPage.note };
+			return { store, note: onPage.note, receipt: onPage.receipt };
 		};
 
 		const first = session();
@@ -3471,12 +3472,19 @@ describe('octane/data journal recovered through the owner', () => {
 		// The next session finds the write in the journal and settles it by its receipt.
 		calls.length = 0;
 		log.length = 0;
-		session();
+		const recovered = session();
 		await vi.waitFor(() => expect(log).toEqual(['receipt']));
 		await vi.waitFor(() => expect(calls).toContain('worker receipt'));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		// The worker validated the write's input and the receipt; the page validated neither.
 		expect(calls.filter((call) => call.startsWith('page'))).toEqual([]);
+
+		// An ordinary refresh of that immutable receipt shares the recovery lookup.
+		const operationId = [...applied][0]!;
+		const manual = recovered.store.read(recovered.receipt, { operationId });
+		await manual.refresh();
+		expect(manual.getSnapshot().value).toEqual({ applied: true });
+		expect(log).toEqual(['receipt']);
 
 		// Settled, it left the journal: the session after asks for nothing.
 		log.length = 0;
@@ -3531,6 +3539,12 @@ describe('owner invalidation', () => {
 				failures = errors;
 			},
 		};
+	}
+
+	function observe(store: DataStore, project = 'one') {
+		const handle = store.read(tasks, project);
+		closers.push(handle.subscribe(() => {}));
+		return handle;
 	}
 
 	function held() {
@@ -3694,6 +3708,51 @@ describe('owner invalidation', () => {
 		await vi.waitFor(() => expect(value.getSnapshot().value).toBe('1'));
 	});
 
+	it.each(['shared', 'per page'])(
+		'reloads invalidated pages with matching margins (%s tags)',
+		async (tags) => {
+			const page = view({
+				name: 'page',
+				of: Todo,
+				order: [['id', 'asc']],
+				limit: 1,
+				max: 2,
+				tags: tags === 'shared' ? ['todos'] : (input) => ['page' + (input?.offset ?? 0)],
+				fresh: Infinity,
+			});
+			const old = Promise.withResolvers<void>();
+			let reads = 0;
+			const owner = createDataOwner({
+				async transport(request) {
+					if (request.name === tasks.name) return { ok: true, value: 'ready' };
+					const first = ++reads === 1;
+					if (first) await old.promise;
+					return {
+						ok: true,
+						value: [
+							{ id: 'a', title: 'a', done: false },
+							{ id: 'b', title: first ? 'old' : 'current', done: false },
+						],
+					};
+				},
+			});
+			const open = () => connect(owner, undefined, [page, tasks]).store;
+			const a = open(),
+				b = open();
+			const one = { offset: 0, limit: 1 },
+				two = { offset: 1, limit: 1 };
+			const pending = b.prefetch(page, one);
+			void a.prefetch(page, one);
+			await a.prefetch(tasks, 'started');
+			a.invalidate([tags === 'shared' ? 'todos' : 'page1']);
+			const latest = a.prefetch(page, two);
+			await a.prefetch(tasks, 'again');
+			old.resolve();
+			await Promise.all([latest, pending]);
+			expect(a.read(page, two).getSnapshot().value?.[0]?.title).toBe('current');
+		},
+	);
+
 	async function savedPeers() {
 		const persist = cache();
 		const owner = createDataOwner({
@@ -3766,5 +3825,29 @@ describe('owner invalidation', () => {
 			first.failSends();
 			vi.useRealTimers();
 		}
+	});
+
+	it('keeps equal inputs with different tags separate when a change affects just one', async () => {
+		const { calls, transport } = held();
+		const owner = createDataOwner({ transport });
+		const other = { ...tasks, tags: ['other'] };
+		const first = connect(owner, undefined, [other]).store;
+		const old = first.read(other, 'one');
+		closers.push(old.subscribe(() => {}));
+		await vi.waitFor(() => expect(old.getSnapshot().preview).toBe(true));
+		const idle = connect(owner).store;
+		await idle.publish(tasks, 'one', 'cached');
+		const ready = observe(idle, 'ready');
+		await vi.waitFor(() => expect(ready.getSnapshot().preview).toBe(true));
+		idle.invalidate(['one']);
+		const current = observe(connect(owner).store);
+		await vi.waitFor(() => expect(current.getSnapshot().value).toBe('reading 3'));
+		calls[0]!.finish('before');
+		await vi.waitFor(() => expect(old.getSnapshot().value).toBe('before'));
+		const barrier = observe(idle, 'delivered');
+		await vi.waitFor(() => expect(barrier.getSnapshot().preview).toBe(true));
+		expect(idle.read(tasks, 'one').getSnapshot().stale).toBe(true);
+		calls[2]!.finish('after');
+		await vi.waitFor(() => expect(current.getSnapshot().value).toBe('after'));
 	});
 });

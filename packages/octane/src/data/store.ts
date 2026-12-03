@@ -45,6 +45,7 @@ import * as devalue from 'devalue';
 import {
 	DataError,
 	parse,
+	pendingTags,
 	type DataReply,
 	type Entity,
 	type EntitySelection,
@@ -283,10 +284,10 @@ export interface StoreInternals {
 	 * has none, is stale or loading, or is a view, whose rows need their window's bounds.
 	 */
 	held(entry: Entry): { name: string; input: unknown; value: unknown; at: number } | null;
-	/** Called after a server render's seed gives a read its value, with the key a load of it is sent under. */
-	onSeed(notify: (entry: Entry, wireKey: string) => void): void;
+	/** Called after a server render's seed gives a read its value. */
+	onSeed(notify: (entry: Entry) => void): void;
 	/** The entry a reply for this wire key belongs to. */
-	wireEntry(key: string): Entry | undefined;
+	wireEntry(key: string, scope?: string): Entry | undefined;
 	/** Show a write another tab sent, without sending it. */
 	follow(operation: Operation): void;
 	operation(id: string): Operation | undefined;
@@ -448,6 +449,12 @@ export function joinLoad(
 	return finished(read);
 }
 
+/** @internal What can invalidate a pending request, including pages of the same view. */
+export interface ReadScope {
+	readonly tags: readonly string[];
+	readonly dynamic: boolean;
+}
+
 /** @internal */
 export interface Entry {
 	readonly read: Read<any, any>;
@@ -459,6 +466,7 @@ export interface Entry {
 	readonly handle: ReadHandle<any>;
 	/** The read's tags for this input. */
 	readonly tags: readonly string[];
+	readonly owner: { readonly scope: ReadScope; wireKey: string | undefined } | undefined;
 	base: unknown;
 	hasBase: boolean;
 	/** Entity names the confirmed value selects. */
@@ -573,6 +581,15 @@ function wireInput(entry: Entry): unknown {
 	return { ...(entry.input as object), offset: start, limit: count };
 }
 
+/** @internal Pages with different displayed ranges can request the same window. */
+export function entryWireKey(entry: Entry): string {
+	if (!isView(entry.read)) return entry.key;
+	if (entry.owner?.wireKey) return entry.owner.wireKey;
+	const key = entryKey(entry.read.name, wireInput(entry));
+	if (entry.owner) entry.owner.wireKey = key;
+	return key;
+}
+
 /** Whether two rows show the same fields, so an unchanged view keeps its array. */
 function sameRow(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
@@ -667,6 +684,11 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
 		if (next !== item) (copy ??= array ? (value as unknown[]).slice() : { ...value })[key] = next;
 	}
 	return copy ?? value;
+}
+
+/** @internal The same scope identifies a request, its broadcast and a peer offer. */
+export function scopeKey(scope: ReadScope | undefined) {
+	return JSON.stringify(scope);
 }
 
 /**
@@ -1699,7 +1721,7 @@ export function createStore(
 		if (seeds.delete(key) && seeds.size === 0) staleSeedTags = undefined;
 	}
 
-	let seededHere: ((entry: Entry, wireKey: string) => void) | undefined;
+	let seededHere: ((entry: Entry) => void) | undefined;
 
 	/**
 	 * Start an entry from the server's value. Hydration is synchronous, so a
@@ -1751,7 +1773,7 @@ export function createStore(
 			seedsStale ||
 			(invalidated !== undefined && affects(entry, invalidated));
 		save(entry);
-		seededHere?.(entry, entryKey(entry.read.name, wireInput(entry)));
+		seededHere?.(entry);
 		// A seed is adopted while a render asks for its read.
 		if (reload.size > 0)
 			queueMicrotask(() => {
@@ -2105,6 +2127,9 @@ export function createStore(
 	}
 
 	function createEntry(read: Read<any, any>, input: unknown, key: string): Entry {
+		const tags = tagsFor(read.tags, input);
+		const possible = replica ? pendingTags(read, tags) : tags;
+
 		const created: Entry = {
 			read,
 			input,
@@ -2174,7 +2199,11 @@ export function createStore(
 					return requested.promise;
 				},
 			},
-			tags: tagsFor(read.tags, input),
+			tags,
+			owner: replica && {
+				scope: { tags: [...new Set(possible ?? tags)].sort(), dynamic: !possible },
+				wireKey: undefined,
+			},
 			base: undefined,
 			hasBase: false,
 			names: new Set(),
@@ -2362,11 +2391,15 @@ export function createStore(
 	}
 
 	/** The entry a reply for `key` belongs to: the read, or a view that asked for that window with its margin. */
-	function wireEntry(key: string): Entry | undefined {
+	function wireEntry(key: string, scope?: string): Entry | undefined {
 		const entry = entries.get(key);
-		if (entry) return entry;
+		if (entry && (scope === undefined || scopeKey(entry.owner?.scope) === scope)) return entry;
 		for (const candidate of entries.values()) {
-			if (candidate.span && entryKey(candidate.read.name, wireInput(candidate)) === key) {
+			if (!candidate.span) continue;
+			if (
+				entryWireKey(candidate) === key &&
+				(scope === undefined || scopeKey(candidate.owner?.scope) === scope)
+			) {
 				return candidate;
 			}
 		}

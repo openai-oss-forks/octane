@@ -511,9 +511,11 @@ function connectReplica(port: MessagePort) {
   sent and settle it the same way. If a replica disconnects, the owner still
   checks the account and processes writes, saves and sign-out requests it
   already received.
-- Equal reads in flight are one request, except a replica's reload never joins
-  a request that may predate it. One upstream connection serves every replica
-  listening to a feed with the same parameters.
+- A replica can join only the latest request for the same read and input,
+  and only if its tags match. For example, if three tabs request the same
+  rows with tags A, B and A in that order, each starts a request. An
+  independent reload starts a new request. One upstream connection serves
+  every replica listening to a feed with the same parameters.
 - A read's request runs while a replica waits on it. A replica lets go when
   its store aborts the request's signal, and the owner aborts its transport's
   signal once the last replica waiting has let go. Each preview reaches every
@@ -570,7 +572,7 @@ function connectReplica(port: MessagePort) {
   stay open.
 - While a replica is fenced, `prefetch` waits for the fence to lift, so a
   suspended reader shows the confirmed value rather than none.
-- Rebuild the owner and replicas together for worker protocol 9.
+- Rebuild the owner and replicas together for worker protocol 10.
   `sharedOwner` includes the protocol version in the worker name, so older
   tabs keep their own worker. If you supply ports yourself, connect only
   owners and replicas that use the same protocol.
@@ -594,14 +596,18 @@ function connectReplica(port: MessagePort) {
   each tab reconnects, it looks up the receipt of every journaled write it
   shows as uncertain and keeps or rolls back the edit. The owner looks each
   receipt up once and gives every tab that asks the same answer, so tabs
-  settle a write the same way. A write that is not journaled stays uncertain
+  settle a write the same way. Use an immutable result for each operation ID.
+  Reading or refreshing the receipt directly shares that lookup with recovery.
+  A write that is not journaled stays uncertain
   until the app settles it.
 - A tab that recovers the journal leaves out the writes still in flight
   through the current owner: they belong to the tab that sent them.
 - A replica hydrates from its page's seed without waiting on the owner, then
-  offers each seeded read (not view) to the other tabs with its load time. A tab holding
-  an older value takes it; one holding a newer value offers its own back, so
-  every tab ends up showing the newest. Joining a feed connection that stands
+  offers each seeded read (not view) to the other tabs with its load time.
+  Tabs compare seeds only when the read, input and tags match. Tabs with
+  different tags can keep different values for the same input. When the tags
+  match, a tab holding an older value takes the seed. A tab holding a newer
+  value offers its own back. Joining a feed connection that stands
   at another position than the seed's cursor is a gap: the replica reloads
   what the feed covers.
 

@@ -2502,7 +2502,9 @@ Once the tab reconnects to the new worker, it uses your `receipt` read to find
 out whether to keep the edit or roll it back. It never resends the write.
 
 Every tab displaying the edit asks for its receipt. The worker shares a single
-request to the server and gives every tab the same answer. If you left the
+request to the server and gives every tab the same answer. Use an immutable
+result for each operation ID. Reading or refreshing the receipt directly shares
+that lookup with recovery. If you left the
 write out of the journal, it stays uncertain until you look up its receipt and
 settle it yourself, as you would for any lost reply.
 
