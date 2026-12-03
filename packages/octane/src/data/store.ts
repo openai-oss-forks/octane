@@ -829,8 +829,11 @@ export function needsRecheck(
 	removed: Set<string> | true | undefined,
 ) {
 	if (!removed || removed === true || value === undefined || !isView(entry.read)) return true;
-	// A deletion before a later window can shift its rows without appearing in it.
-	if ((wireInput(entry) as ViewWindow).offset) return true;
+	// Only a deletion from the list itself can shift a later window from outside it.
+	if ((wireInput(entry) as ViewWindow).offset) {
+		const primary = `${entry.read.view.of.name}\n`;
+		for (const key of removed) if (key.startsWith(primary)) return true;
+	}
 	for (const { entity, source } of selections(entry.read, value))
 		for (const row of Array.isArray(source) ? source : [source])
 			if (removed.has(`${entity.name}\n${entity.id(row)}`)) return true;
