@@ -313,6 +313,8 @@ export interface StoreInternals {
 	onSettle(notify: (id: string, confirmed: boolean, value: unknown) => void): void;
 	/** Show every read as pending, or show them again. */
 	fence(on: boolean): void;
+	/** The pending snapshot to show while this store cannot expose its values. */
+	hidden(): ReadSnapshot<any> | null;
 	/** A suspended reader can use a saved value. A replacement page needs the live result. */
 	loading(handle: ReadHandle<unknown>, wait: 'ready' | 'finished'): Promise<void>;
 	/**
@@ -420,7 +422,8 @@ export function canReceiveValue(entry: Entry, at = Infinity): boolean {
 	return !work || (validatingWrite(work) && at >= work.receivedAt);
 }
 
-function waiter() {
+/** @internal */
+export function waiter() {
 	let resolve!: (next?: Promise<void>) => void;
 	let reject!: (error: unknown) => void;
 	const promise = new Promise<void>((done, fail) => {
@@ -434,6 +437,19 @@ function waiter() {
 export function finished(read: PendingRead | null | undefined): Promise<void> {
 	if (!read) return Promise.resolve();
 	return (read.finished ??= waiter()).promise;
+}
+
+function requestRefresh(read: PendingRead) {
+	return (read.refresh = {
+		waiter: (read.finished ??= waiter()),
+		replacement: read.refresh?.replacement ?? false,
+	});
+}
+
+/** @internal A page retry needs a live answer, including a replacement after invalidation. */
+export function joinRefresh(read: PendingRead | null | undefined): Promise<void> | null {
+	if (read?.work !== 'live' && read?.work !== 'concurrent') return null;
+	return requestRefresh(read).waiter.promise;
 }
 
 /** @internal Join a load that can still answer. A saved fallback alone must not block a retry. */
@@ -802,6 +818,7 @@ export function createStore(
 	let retired = false;
 	/** Reads show nothing until the account is confirmed, as a retired store's do. */
 	let fenced: { readonly lifted: Promise<void>; lift(): void } | null = null;
+	const hidden = () => (retired || fenced ? PENDING : null);
 	const retiring = new AbortController();
 	/** A replica's way to tell other tabs a write was settled here. */
 	let settled: ((id: string, confirmed: boolean, value: unknown) => void) | null = null;
@@ -2102,7 +2119,8 @@ export function createStore(
 			paused: 0,
 			handle: {
 				getSnapshot() {
-					if (retired || fenced) return PENDING;
+					const masked = hidden();
+					if (masked) return masked;
 					const current = entries.get(key) ?? created;
 					return (current.snapshot ??= buildSnapshot(current));
 				},
@@ -2136,12 +2154,8 @@ export function createStore(
 					const active = pending(current);
 					const join = active.work === 'concurrent';
 					if (!join) displace(current, active);
-					const requested = (active.finished ??= waiter());
 					const previous = active.refresh;
-					const refresh = (active.refresh = {
-						waiter: requested,
-						replacement: previous?.replacement ?? false,
-					});
+					const refresh = requestRefresh(active);
 					if (join) active.pinned = true;
 					else {
 						try {
@@ -2160,7 +2174,7 @@ export function createStore(
 							throw error;
 						}
 					}
-					return requested.promise;
+					return refresh.waiter.promise;
 				},
 			},
 			tags: tagsFor(read.tags, input),
@@ -2811,6 +2825,7 @@ export function createStore(
 		},
 	};
 	internals.set(store, {
+		hidden,
 		listen: options.listen,
 		retired: retiring.signal,
 		persisted,
