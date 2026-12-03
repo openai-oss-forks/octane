@@ -2374,6 +2374,11 @@ a page or stop matching a filter while it still belongs in another view.
 When a newer page leaves the book out, the tab may need to recheck the
 other view separately.
 
+With persistence, the owner can save a tag change before a listener accepts
+the next feed cursor. Advancing just the cursor leaves the encrypted tag
+history in place. Older readers resume at the same cursor and can recheck
+extra values.
+
 <h3 id="own-worker">Write your own data worker</h3>
 
 The data client covers what most apps need. To run more in the worker, such

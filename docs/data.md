@@ -539,6 +539,11 @@ function connectReplica(port: MessagePort) {
   tag can be ambiguous. The tab checks it again when a reader needs it,
   even if only another tab listened to the feed. Other bundled values
   can still apply.
+- With persistence, a shared owner can save a tag change before the listener
+  accepts the feed cursor. It keeps the exact tags in a separate encrypted
+  record so advancing the cursor alone does not rewrite them. Older readers
+  and readers missing that record resume at the saved cursor and recheck
+  any value older than the last tag change.
 - Rebuild the owner and replicas together for worker protocol 12.
   `sharedOwner` includes the protocol version in the worker name, so older
   tabs keep their own worker. If you supply ports yourself, connect only

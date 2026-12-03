@@ -7109,6 +7109,154 @@ describe('owner invalidation', () => {
 		expect(calls).toHaveLength(1);
 	});
 
+	it('resumes at the saved cursor when the encrypted tag history is missing', async () => {
+		const persist = cache();
+		const seed = createDataStore({
+			persist,
+			transport: async ({ input }) => ({ ok: true, value: input === 'one' ? 'first' : 'second' }),
+		});
+		await seed.prefetch(tasks, 'one');
+		await seed.prefetch(tasks, 'two');
+		await seed.dispose();
+
+		// Advance the cursor after saving the change, so we can remove just
+		// the encrypted record that the cursor update left untouched.
+		const saved = Promise.withResolvers<void>();
+		const history = Promise.withResolvers<{ partition: string; key: string }>();
+		const storage: PersistOptions['storage'] = {
+			...persist.storage,
+			async commit(partition, put, remove) {
+				await persist.storage.commit(partition, put, remove);
+				const records = await persist.storage.index(partition);
+				if (records.length !== 2) return;
+				const unchanged = records.find(({ key }) => !put.some(({ meta }) => meta.key === key));
+				if (unchanged) history.resolve({ partition, key: unchanged.key });
+				else saved.resolve();
+			},
+		};
+		const update = feed({
+			name: 'update',
+			event: text,
+			covers: ['one'],
+			changes: (tag) => ({ invalidates: [tag] }),
+		});
+		const owner = createDataOwner({
+			contracts: [tasks, update],
+			transport: unshared,
+			persist: () => ({ ...persist, storage }),
+			async *listen(_, signal) {
+				yield { event: 'one', cursor: '1' };
+				await saved.promise;
+				yield { cursor: '2' };
+				await new Promise((resolve) => signal.addEventListener('abort', resolve));
+			},
+		});
+		const store = connect(owner, persist, [tasks, update]).store;
+		closers.push(listen(store, update).subscribe(() => {}));
+		const { partition, key } = await history.promise;
+		await store.dispose();
+
+		async function reopen(missing: boolean) {
+			const resumed = Promise.withResolvers<string | null>();
+			const reopened = createDataStore({
+				persist: { ...persist, storage: { ...persist.storage, async commit() {} } },
+				transport: async () => ({ ok: false, code: 'offline' }),
+				async *listen({ cursor }, signal) {
+					resumed.resolve(cursor);
+					yield {};
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			try {
+				closers.push(listen(reopened, update).subscribe(() => {}));
+				expect(await resumed.promise).toBe('2');
+				for (const [input, value, stale] of [
+					['one', 'first', true],
+					['two', 'second', missing],
+				] as const) {
+					await reopened.prefetch(tasks, input);
+					expect(reopened.read(tasks, input).getSnapshot()).toMatchObject({ value, stale });
+				}
+			} finally {
+				await reopened.dispose();
+			}
+		}
+		await reopen(false);
+		await persist.storage.commit(partition, [], [key]);
+		await reopen(true);
+	});
+
+	it.each(['late admission', 'later listener'])(
+		'restores a later feed replacement with its cursor (%s)',
+		async (mode) => {
+			const persist = cache();
+			const update = feed({
+				name: 'update',
+				event: text,
+				changes: (value) =>
+					value === 'changed' ? { invalidates: ['one'] } : { read: tasks, input: 'one', value },
+				covers: ['one'],
+			});
+			const using = [tasks, update];
+			let value = 'before';
+			const transport: Transport = async () => ({ ok: true, value });
+			const stopped = Promise.withResolvers<void>();
+			const owner = createDataOwner({
+				contracts: using,
+				transport,
+				persist: () => persist,
+				async *listen({ cursor }, signal) {
+					const first = mode === 'later listener' && cursor === null;
+					yield first
+						? { event: 'changed', cursor: 'first' }
+						: { event: 'updated', cursor: 'saved' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+					stopped.resolve();
+				},
+			});
+			const store = connect(owner, persist, using).store;
+			await store.prefetch(tasks, 'one');
+			let later: DataStore;
+			value = 'loaded';
+			if (mode === 'later listener') {
+				later = connect(owner, persist, using).store;
+				await later.prefetch(tasks, 'one');
+				observe(store);
+				closers.push(listen(store, update).subscribe(() => {}));
+				await vi.waitFor(() => expect(later.read(tasks, 'one').getSnapshot().value).toBe('loaded'));
+				await waitForSaved(persist, tasks, 'one', 'loaded', false);
+				await store.dispose();
+				await stopped.promise;
+			} else {
+				owner.invalidate(['one']);
+				await vi.waitFor(() => expect(store.read(tasks, 'one').getSnapshot().stale).toBe(true));
+				await store.prefetch(tasks, 'one');
+				await waitForSaved(persist, tasks, 'one', 'loaded', false);
+				later = connect(owner, persist, using).store;
+				await later.prefetch(tasks, 'one');
+			}
+			closers.push(listen(later, update).subscribe(() => {}));
+			await waitForSaved(persist, tasks, 'one', 'updated', false);
+			await later.dispose();
+			await store.dispose();
+			const resumed = Promise.withResolvers<string | null>();
+			const next = createDataOwner({
+				contracts: using,
+				transport,
+				persist: () => persist,
+				async *listen({ cursor }, signal) {
+					resumed.resolve(cursor);
+					yield {};
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			const reopened = connect(next, persist, using).store;
+			closers.push(listen(reopened, update).subscribe(() => {}));
+			expect(await resumed.promise).toBe('saved');
+			await reopened.prefetch(tasks, 'one');
+			expect(reopened.read(tasks, 'one').getSnapshot().value).toBe('updated');
+		},
+	);
 	it('keeps equal inputs with different tags separate when a change affects just one', async () => {
 		const { calls, transport } = held();
 		const owner = createDataOwner({ transport });
