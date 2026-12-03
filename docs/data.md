@@ -467,8 +467,23 @@ dependency that shows every edit at once is not built in.
 
 ## Cross-tab owner
 
-- `createDataOwner({ transport, listen?, contracts? })` makes every request and
-  holds every feed connection for its replicas; `connect(port)` serves one.
+`createDataOwner({ transport, listen?, contracts? })` makes every request and
+holds every feed connection for its replicas. Use a fresh port for each
+connection.
+
+```ts
+import { createDataOwner } from 'octane/data';
+
+const owner = createDataOwner({ transport, listen });
+
+function connectReplica(port: MessagePort) {
+	owner.connect(port);
+
+	// Run this cleanup when the replica disconnects.
+	return () => owner.disconnect(port);
+}
+```
+
 - With `contracts`, every read, write and feed the app uses (the data worker
   imports them from `octane/data/manifest`), the owner validates what the
   server sends with the build's schemas when its contracts' identity is the
@@ -528,7 +543,9 @@ dependency that shows every edit at once is not built in.
   replica of the old one: values clear, pending requests reject with
   `DataRetiredError`, feeds end, and nothing in flight reaches a replica.
 - `dispose()` on a replica detaches only that window, stops its heartbeat and
-  preserves its peers and owner persistence. It releases the replica’s reads and feed subscriptions.
+  preserves its peers and owner persistence. Both `dispose()` and
+  `owner.disconnect(port)` release the replica's reads and feed subscriptions.
+  Calling `disconnect` again has no effect.
 - `retire()` on a legacy-fenced replica signs its account out in every tab and repeats the
   request every 5 seconds until the owner confirms. Retries can keep the store
   and port alive after a local `dispose()`, even if the port throws when sending

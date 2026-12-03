@@ -724,59 +724,123 @@ describe('octane/data owner and replicas', () => {
 		});
 	});
 
-	it('releases each tab’s share of a read and feed on disposal', async () => {
-		let readSignal!: AbortSignal;
-		let feedSignal!: AbortSignal;
-		let preview!: (value: unknown) => void;
-		const owner = createDataOwner({
-			async *listen(_, signal) {
-				feedSignal ??= signal;
-				yield {};
-				await new Promise((resolve) => signal.addEventListener('abort', resolve));
-			},
-			transport: (_request, signal, show) => {
-				readSignal ??= signal;
-				preview ??= show!;
-				show!([]);
-				return new Promise(() => {});
-			},
-		});
-		const open = () => {
-			const { store } = connectedTab(owner);
-			const list = store.read(todos);
-			const feed = listen(store, todoChanges);
-			closers.push(
-				list.subscribe(() => {}),
-				feed.subscribe(() => {}),
-			);
-			return {
-				list,
-				feed,
-				close: () => store.dispose(),
+	it.each(['port loss', 'disposal'])(
+		'releases each tab’s share of a read and feed on %s',
+		async (reason) => {
+			let readSignal!: AbortSignal;
+			let feedSignal!: AbortSignal;
+			let preview!: (value: unknown) => void;
+			const owner = createDataOwner({
+				async *listen(_, signal) {
+					feedSignal ??= signal;
+					yield {};
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+				transport: (_request, signal, show) => {
+					readSignal ??= signal;
+					preview ??= show!;
+					show!([]);
+					return new Promise(() => {});
+				},
+			});
+			const open = () => {
+				const { store, port1, port2 } = connectedTab(owner);
+				const list = store.read(todos);
+				const feed = listen(store, todoChanges);
+				closers.push(
+					list.subscribe(() => {}),
+					feed.subscribe(() => {}),
+				);
+				return {
+					list,
+					feed,
+					async close() {
+						if (reason === 'disposal') return store.dispose();
+						const closed = new Promise<void>((resolve) =>
+							port1.addEventListener('close', () => resolve()),
+						);
+						port2.close();
+						await closed;
+						owner.disconnect(port1);
+					},
+				};
 			};
-		};
-		const first = open();
-		await vi.waitFor(() => {
-			expect(first.feed.getSnapshot().status).toBe('live');
-			expect(first.list.getSnapshot().preview).toBe(true);
-		});
-		const second = open();
-		await vi.waitFor(() => {
-			expect(second.feed.getSnapshot().status).toBe('live');
-			expect(second.list.getSnapshot().preview).toBe(true);
-		});
+			const first = open();
+			await vi.waitFor(() => {
+				expect(first.feed.getSnapshot().status).toBe('live');
+				expect(first.list.getSnapshot().preview).toBe(true);
+			});
+			const second = open();
+			await vi.waitFor(() => {
+				expect(second.feed.getSnapshot().status).toBe('live');
+				expect(second.list.getSnapshot().preview).toBe(true);
+			});
 
-		await first.close();
-		preview([{ id: 'a', title: 'Reef', done: false }]);
-		await vi.waitFor(() => expect(second.list.getSnapshot().value?.[0]?.title).toBe('Reef'));
-		expect(readSignal.aborted).toBe(false);
-		expect(feedSignal.aborted).toBe(false);
-		await second.close();
-		await vi.waitFor(() => {
-			expect(readSignal.aborted).toBe(true);
-			expect(feedSignal.aborted).toBe(true);
-		});
-	});
+			await first.close();
+			preview([{ id: 'a', title: 'Reef', done: false }]);
+			await vi.waitFor(() => expect(second.list.getSnapshot().value?.[0]?.title).toBe('Reef'));
+			expect(readSignal.aborted).toBe(false);
+			expect(feedSignal.aborted).toBe(false);
+			await second.close();
+			await vi.waitFor(() => {
+				expect(readSignal.aborted).toBe(true);
+				expect(feedSignal.aborted).toBe(true);
+			});
+		},
+	);
+
+	it.each(['preview', 'reply', 'failure'])(
+		'keeps delivering a shared read when a port closes during its %s',
+		async (lostDuring) => {
+			const reply = Promise.withResolvers<DataReply>();
+			let preview!: (value: unknown) => void;
+			const owner = createDataOwner({
+				transport(_request, _signal, show) {
+					preview = show!;
+					preview([]);
+					return reply.promise;
+				},
+			});
+			const { port1, port2 } = new MessageChannel();
+			let lost = false;
+			const port: OwnerPort = {
+				addEventListener: (type, listener) => port1.addEventListener(type, listener),
+				start: () => port1.start(),
+				postMessage(value) {
+					if (lost) {
+						owner.disconnect(port);
+						throw new Error('port closed');
+					}
+					port1.postMessage(value);
+				},
+			};
+			owner.connect(port);
+			const first = createReplica(port2, replicaOptions);
+			closers.push(() => (void first.dispose(), port1.close(), port2.close()));
+			const original = first.read(todos);
+			closers.push(original.subscribe(() => {}));
+			await vi.waitFor(() => expect(original.getSnapshot().preview).toBe(true));
+			const peer = connectedTab(owner).store.read(todos);
+			closers.push(peer.subscribe(() => {}));
+			await vi.waitFor(() => expect(peer.getSnapshot().preview).toBe(true));
+
+			lost = true;
+			if (lostDuring === 'failure') {
+				reply.reject(new Error('offline'));
+				await vi.waitFor(() =>
+					expect(peer.getSnapshot()).toMatchObject({ status: 'error', preview: false }),
+				);
+				return;
+			}
+			if (lostDuring === 'preview') {
+				preview([{ id: 'a', title: 'Reef', done: false }]);
+				await vi.waitFor(() => expect(peer.getSnapshot().value?.[0]?.title).toBe('Reef'));
+			}
+			const value = [{ id: 'a', title: 'Atoll', done: false }];
+			reply.resolve({ ok: true, value });
+			await vi.waitFor(() => expect(peer.getSnapshot()).toMatchObject({ value, preview: false }));
+		},
+	);
 
 	it('disposes replicas locally and releases the owner’s last heartbeat without signing out peers', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -811,7 +875,7 @@ describe('octane/data owner and replicas', () => {
 		const list = await observed(peer.store.read(todos));
 		void sender.store.write(setDone, { id: 'a', done: true }).catch(() => {});
 		await vi.waitFor(() => expect(done(list)).toBe(true));
-		await sender.store.dispose();
+		owner.disconnect(sender.port1);
 		reply.resolve({ ok: false, code: 'missing' });
 		await vi.waitFor(() => expect(done(list)).toBe(false));
 	});
@@ -1768,18 +1832,23 @@ describe('octane/data in a SharedWorker', () => {
 		vi.unstubAllGlobals();
 	});
 
-	/** A synchronous adapter lets the tab act during a reply. */
+	/** The host can discover a closed port while trying to deliver a message. */
 	function bufferedTab(owner: DataOwner, account = 'ada') {
 		let onDelivery: (() => void) | undefined;
 		let receive!: (event: { data: unknown }) => void;
 		let deliver!: typeof receive;
 		let fail = false;
+		let lost = false;
 		let held: unknown[] | undefined = [];
 		const host: OwnerPort = {
 			addEventListener: (_, listener) => {
 				receive = listener;
 			},
 			postMessage(data) {
+				if (lost) {
+					owner.disconnect(host);
+					throw new Error('port closed');
+				}
 				if (fail) {
 					fail = false;
 					throw new Error('delivery failed');
@@ -1806,7 +1875,10 @@ describe('octane/data in a SharedWorker', () => {
 			},
 		);
 		const store = createReplica(sharedOwner(account), replicaOptions);
-		closers.push(() => void store.dispose());
+		closers.push(
+			() => owner.disconnect(host),
+			() => void store.dispose(),
+		);
 		function release() {
 			const messages = held;
 			held = undefined;
@@ -1821,8 +1893,13 @@ describe('octane/data in a SharedWorker', () => {
 			afterNextDelivery(callback: () => void) {
 				onDelivery = callback;
 			},
+			disconnect: () => owner.disconnect(host),
 			hold() {
 				held = [];
+			},
+			lose() {
+				lost = true;
+				release();
 			},
 		};
 	}
@@ -1840,7 +1917,7 @@ describe('octane/data in a SharedWorker', () => {
 		closers.push(tab.store.read(todos).subscribe(() => {}));
 		await new Promise((resolve) => setImmediate(resolve));
 		tab.release();
-		await tab.store.dispose();
+		tab.disconnect();
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(server.log).toEqual([]);
 	});
@@ -1931,18 +2008,20 @@ describe('octane/data in a SharedWorker', () => {
 	});
 
 	it('finishes a pending read when the port cannot send sign-out or cancellation', async () => {
-		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		const owner = createDataOwner({
 			transport: (_, _signal, show) => {
 				show!([]);
 				return new Promise(() => {});
 			},
 		});
-		const { store, port2 } = connectedTab(owner);
+		const { store, port1, port2 } = connectedTab(owner);
+		closers.push(() => owner.disconnect(port1));
 		const list = store.read(todos);
 		const pending = store.prefetch(todos, undefined);
 		await vi.waitFor(() => expect(list.getSnapshot().preview).toBe(true));
 
+		// The broken port cannot confirm sign-out. Keep its retries on this clock.
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
 		const send = vi.spyOn(port2, 'postMessage').mockImplementation(() => {
 			throw new Error('port closed');
 		});
@@ -2193,8 +2272,8 @@ describe('octane/data in a SharedWorker', () => {
 			await vi.waitFor(() => expect(feed.getSnapshot().status).toBe('live'));
 			const other = timing === 'during another admission' ? bufferedTab(owner) : undefined;
 			const peer = bufferedTab(owner);
-			other?.afterNextDelivery(() => void first.store.dispose());
-			if (timing === 'during admission') peer.afterNextDelivery(() => void first.store.dispose());
+			other?.afterNextDelivery(first.disconnect);
+			if (timing === 'during admission') peer.afterNextDelivery(first.disconnect);
 			if (timing === 'after admission') {
 				peer.release();
 				await observed(peer.store.read({ ...todos, name: 'other' }));
@@ -2207,20 +2286,91 @@ describe('octane/data in a SharedWorker', () => {
 				updates.subscribe(() => {}),
 			);
 			await new Promise((resolve) => setImmediate(resolve));
-			// A tab can dispose its store from inside the owner's first reply,
+			// The host can report closure from inside the owner's first reply,
 			// after the peer was admitted but before its requests have run.
 			other?.release();
 			peer.release();
-			if (timing === 'after admission') await first.store.dispose();
+			if (timing === 'after admission') {
+				if (fence === 'explicit') first.disconnect();
+				else await first.store.dispose();
+			}
 			await vi.waitFor(() => expect(updates.getSnapshot().status).toBe('live'));
 			expect(readSignal.aborted).toBe(false);
 			expect(feedSignal.aborted).toBe(false);
 			answer.resolve({ ok: true, value: [{ id: 'a', title: 'Reef', done: false }] });
 			await vi.waitFor(() => expect(list.getSnapshot().value?.[0]?.title).toBe('Reef'));
-			await peer.store.dispose();
+			peer.disconnect();
 			expect(feedSignal.aborted).toBe(true);
 		},
 	);
+
+	it('finishes a queued write when the preceding heartbeat discovers a closed port', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			const server = createServer();
+			const owner = createDataOwner({ transport: server.transport, fence: 'explicit' });
+			await owner.activate('ada');
+			const tab = bufferedTab(owner);
+			await vi.advanceTimersByTimeAsync(10_000);
+			void tab.store.write(setDone, { id: 'a', done: true }).catch(() => {});
+			// Deliver both messages before the owner answers the first.
+			await new Promise((resolve) => setImmediate(resolve));
+			tab.lose();
+			await vi.waitFor(() => expect(server.rows[0]!.done).toBe(true));
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('retires the remaining peer and stops its shared read when retirement discovers a closed port', async () => {
+		let signal!: AbortSignal;
+		const owner = createDataOwner({
+			fence: 'explicit',
+			transport: (_, abort, show) => {
+				signal ??= abort;
+				show!([]);
+				return new Promise(() => {});
+			},
+		});
+		await owner.activate('ada');
+		const first = closingTab(owner);
+		await observed(first.store.read(todos));
+		const peer = closingTab(owner);
+		await observed(peer.store.read(todos));
+		first.lose();
+		await owner.activate(null);
+		expect(peer.store.retired).toBe(true);
+		expect(signal.aborted).toBe(true);
+	});
+
+	it('stops a shared feed when checking silent tabs discovers a closed port', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+		try {
+			let signal!: AbortSignal;
+			const owner = createDataOwner({
+				transport: unshared,
+				async *listen(_, abort) {
+					signal ??= abort;
+					yield {};
+					await new Promise((resolve) => abort.addEventListener('abort', resolve));
+				},
+			});
+			const first = closingTab(owner);
+			const peer = closingTab(owner);
+			for (const tab of [first, peer]) {
+				const feed = listen(tab.store, todoChanges);
+				closers.push(feed.subscribe(() => {}));
+				await vi.waitFor(() => expect(feed.getSnapshot().status).toBe('live'));
+			}
+			peer.hold();
+			document.dispatchEvent(new Event('freeze'));
+			first.lose();
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(signal.aborted).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
 	it.each([false, true])(
 		'keeps buffered requests when starting a port fails with fence %s',
@@ -2263,7 +2413,10 @@ describe('octane/data in a SharedWorker', () => {
 				}),
 			});
 			const store = createReplica(sharedOwner('ada'), replicaOptions);
-			closers.push(() => void store.dispose());
+			closers.push(
+				() => void store.dispose(),
+				() => owner.disconnect(host),
+			);
 			const first = store.read(todos);
 			closers.push(first.subscribe(() => {}));
 			await new Promise((resolve) => setImmediate(resolve));
@@ -2359,7 +2512,7 @@ describe('octane/data in a SharedWorker', () => {
 		}
 	});
 
-	/** Queue the tab’s requests and disposal before the owner can finish checking its account. */
+	/** Deliver everything the tab sent, then close its port while the account check is pending. */
 	function pendingAdmission(owner: DataOwner, account = 'ada', persist?: PersistOptions) {
 		const held: unknown[] = [];
 		let deliver!: (event: { data: unknown }) => void;
@@ -2381,8 +2534,8 @@ describe('octane/data in a SharedWorker', () => {
 			async close() {
 				// Store requests start after the caller's synchronous work.
 				await new Promise((resolve) => setImmediate(resolve));
-				await store.dispose();
 				for (const data of held) deliver({ data });
+				owner.disconnect(lost);
 			},
 			sent: lost.postMessage,
 		};
@@ -2417,11 +2570,28 @@ describe('octane/data in a SharedWorker', () => {
 		const owner = createDataOwner({ transport: unshared, fence: true, persist: () => persist });
 		const tab = pendingAdmission(owner, 'ada', persist);
 		await tab.store.publish(todos, undefined, [{ id: 'a', title: 'Latest', done: false }]);
+		await tab.store.dispose();
 		await tab.close();
 		await vi.waitFor(() => expect(saved).toHaveBeenCalled());
 		const offline = createDataStore({ transport: unshared, persist });
 		closers.push(() => void offline.dispose());
 		expect((await observed(offline.read(todos)))()[0]!.title).toBe('Latest');
+	});
+
+	it('records sign-out received before the port closes during admission', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			const peer = sharedWorkers(createServer().transport)('ada');
+			closers.push(() => void peer.dispose());
+			await observed(peer.read(todos));
+			const owner = createDataOwner({ transport: unshared, fence: true });
+			const tab = pendingAdmission(owner);
+			await tab.store.retire();
+			await tab.close();
+			await vi.waitFor(() => expect(peer.retired).toBe(true));
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('admits only the account explicitly activated by trusted owner code, including after logout', async () => {

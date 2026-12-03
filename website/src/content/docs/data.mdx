@@ -2333,10 +2333,21 @@ worker's position. If they differ, it reloads the reads that feed covers to
 account for any events it might have missed.
 
 In a test, or when several roots share an owner on one page, you can run the
-owner without a worker. Call `createDataOwner({ transport, listen })` and pass
-a `MessagePort` to the owner's `connect(port)` method. One end of a
-`MessageChannel` works, for example. The owner serves the replica over that
-port.
+owner without a worker. Give the owner one end of a `MessageChannel` and the
+replica the other.
+
+```ts
+import { createDataOwner } from 'octane/data';
+
+const owner = createDataOwner({ transport, listen });
+
+function connectReplica(port: MessagePort) {
+	owner.connect(port);
+
+	// Run this cleanup when the replica disconnects.
+	return () => owner.disconnect(port);
+}
+```
 
 <h3 id="own-worker">Write your own data worker</h3>
 

@@ -262,6 +262,8 @@ type ToReplica =
 export interface DataOwner {
 	/** Serve a replica connected through `port`. */
 	connect(port: OwnerPort): void;
+	/** Permanently release a closed port and its share of pending reads and feeds. */
+	disconnect(port: OwnerPort): void;
 	/** In explicit-fence mode, activate or revoke an account from trusted host code. */
 	activate(account: string | null): Promise<void>;
 }
@@ -1311,6 +1313,7 @@ export function createDataOwner(options: {
 			activating = activation.catch(() => {});
 			return activation;
 		},
+		disconnect,
 		connect(port) {
 			const existing = connections.get(port);
 			if (existing) {
