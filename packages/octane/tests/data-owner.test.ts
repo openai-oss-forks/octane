@@ -3410,8 +3410,8 @@ describe('octane/data in a SharedWorker', () => {
 		expect(server.log).toEqual(['list']);
 		await observed(open('grace').read(todos));
 		expect(workers.map((worker) => worker.name)).toEqual([
-			'octane-data:11:ada',
-			'octane-data:11:grace',
+			'octane-data:12:ada',
+			'octane-data:12:grace',
 		]);
 	});
 
@@ -3502,7 +3502,7 @@ describe('octane/data in a SharedWorker', () => {
 		try {
 			expect(sharedOwner('ada')).toBe(port);
 			expect(constructed).toEqual([
-				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:11:ada' }],
+				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:12:ada' }],
 			]);
 			vi.stubGlobal(
 				'SharedWorker',
@@ -3733,6 +3733,124 @@ describe('owner invalidation', () => {
 		event: text,
 		changes: (project) => ({ invalidates: [project] }),
 		covers: ['one', 'two'],
+	});
+
+	async function listeningWindows() {
+		const event = Promise.withResolvers<void>();
+		const { calls, transport } = held();
+		const owner = createDataOwner({
+			contracts: [tasks, changed],
+			transport,
+			async *listen(_, signal) {
+				yield {};
+				await event.promise;
+				yield { event: 'one' };
+				await new Promise((resolve) => signal.addEventListener('abort', resolve));
+			},
+		});
+		const open = () => connect(owner, undefined, [tasks, changed]);
+		const windows = [open(), open()] as const;
+		for (const { store } of windows) {
+			const stream = listen(store, changed);
+			closers.push(stream.subscribe(() => {}));
+			await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+		}
+		return { owner, windows, calls, change: event.resolve };
+	}
+
+	it.each(['active', 'idle'])(
+		'shares one replacement after a feed change with %s readers',
+		async (mode) => {
+			const { windows, calls, change } = await listeningWindows();
+			const reads = windows.map(({ store }) => store.read(tasks, 'one'));
+			const stops = reads.map((handle) => handle.subscribe(() => {}));
+			closers.push(...stops);
+			await vi.waitFor(() =>
+				expect(reads.map((handle) => handle.getSnapshot().value)).toEqual([
+					'reading 1',
+					'reading 1',
+				]),
+			);
+			calls[0]!.finish('before');
+			await vi.waitFor(() =>
+				expect(reads.every((handle) => handle.getSnapshot().value === 'before')).toBe(true),
+			);
+			if (mode === 'idle') for (const stop of stops) stop();
+			change();
+			await vi.waitFor(() =>
+				expect(reads.every((handle) => handle.getSnapshot().stale)).toBe(true),
+			);
+			if (mode === 'idle') {
+				for (const handle of reads) expect(handle.getSnapshot().refreshing).toBe(false);
+				for (const handle of reads) closers.push(handle.subscribe(() => {}));
+			}
+			// Both ports have made a round trip since subscribing, so both reloads have reached the owner.
+			const barriers = windows.map(({ store }, i) => observe(store, 'other' + i));
+			await vi.waitFor(() =>
+				expect(barriers.every((read) => read.getSnapshot().preview)).toBe(true),
+			);
+			const replacements = calls.filter((call) => call.project === 'one');
+			expect(replacements).toHaveLength(2);
+			replacements[1]!.finish('after');
+			await vi.waitFor(() =>
+				expect(reads.map((handle) => handle.getSnapshot().value)).toEqual(['after', 'after']),
+			);
+		},
+	);
+
+	it('keeps an idle reader stale when an older reply finishes after a feed change', async () => {
+		const {
+			windows: [idle, slow],
+			calls,
+			change,
+		} = await listeningWindows();
+		const cached = idle.store.read(tasks, 'one');
+		await idle.store.publish(tasks, 'one', 'cached');
+		const loading = observe(slow.store);
+		await vi.waitFor(() => expect(loading.getSnapshot().preview).toBe(true));
+		slow.pause();
+		change();
+		await vi.waitFor(() => expect(cached.getSnapshot().stale).toBe(true));
+		calls[0]!.finish('before');
+		// A round trip on this port gives the older broadcast a chance to arrive.
+		const barrier = observe(idle.store, 'two');
+		await vi.waitFor(() => expect(barrier.getSnapshot().preview).toBe(true));
+		expect(cached.getSnapshot().stale).toBe(true);
+		observe(idle.store);
+		await vi.waitFor(() => expect(calls[2]).toBeDefined());
+		calls[2]!.finish('after');
+		await vi.waitFor(() => expect(cached.getSnapshot().value).toBe('after'));
+	});
+
+	it('keeps an older broadcast out of a window that joined the feed after the change', async () => {
+		const {
+			owner,
+			windows: [slow, listener],
+			calls,
+			change,
+		} = await listeningWindows();
+		observe(slow.store);
+		await vi.waitFor(() => expect(calls[0]).toBeDefined());
+		await listener.store.publish(tasks, 'one', 'cached');
+		slow.pause();
+		change();
+		await vi.waitFor(() =>
+			expect(listener.store.read(tasks, 'one').getSnapshot().stale).toBe(true),
+		);
+		const late = connect(owner, undefined, [tasks, changed]).store;
+		const value = late.read(tasks, 'one');
+		const stream = listen(late, changed);
+		closers.push(stream.subscribe(() => {}));
+		await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+		calls[0]!.finish('old');
+		const barrier = observe(late, 'other');
+		await vi.waitFor(() => expect(barrier.getSnapshot().preview).toBe(true));
+		expect(value.getSnapshot()).not.toMatchObject({ value: 'old', stale: false });
+		observe(late);
+		await vi.waitFor(() => expect(calls[2]).toBeDefined());
+		calls[2]!.finish('current');
+		await vi.waitFor(() => expect(value.getSnapshot().value).toBe('current'));
+		slow.resume();
 	});
 
 	const selectedRows = read({
@@ -5143,6 +5261,88 @@ describe('owner invalidation', () => {
 		},
 	);
 
+	it.each([
+		['host', 'handle'],
+		['feed', 'invalidate'],
+		['host', 'write'],
+		['host', 'forget'],
+	] as const)(
+		'honours a local change during eviction after a %s change (%s)',
+		async (source, local) => {
+			const item = { ...tasks, keep: 0, cancel: true };
+			const witness = read({ name: 'witness', tags: ['one'], output: text, fresh: Infinity });
+			const change = write({ name: 'change', input: text, output: text, invalidates: ['one'] });
+			const using = [item, witness, changed, change];
+			const event = Promise.withResolvers<void>();
+			const pending = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			let current = 'initial';
+			const owner = createDataOwner({
+				contracts: using,
+				async transport(request) {
+					if (request.input !== 'one') return { ok: true, value: 'ready' };
+					const value = current;
+					if (value === 'shared') {
+						started.resolve();
+						await pending.promise;
+					}
+					return { ok: true, value };
+				},
+				async *listen(_, signal) {
+					yield {};
+					await event.promise;
+					yield { event: 'one' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			const first = connect(owner, undefined, using);
+			const a = first.store,
+				b = connect(owner, undefined, using).store;
+			if (source === 'feed')
+				for (const store of [a, b]) {
+					const stream = listen(store, changed);
+					closers.push(stream.subscribe(() => {}));
+					await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+				}
+			const one = a.read(item, 'one');
+			closers.push(one.subscribe(() => {}));
+			await vi.waitFor(() => expect(one.getSnapshot().value).toBe('initial'));
+			await b.publish(witness, undefined, 'before');
+			const old = b.read(item, 'one');
+			await b.publish(item, 'one', 'initial');
+			const stop = local === 'handle' ? old.subscribe(() => {}) : undefined;
+			if (!stop) await vi.waitFor(() => expect(old.getSnapshot().value).toBeUndefined());
+			current = 'shared';
+			if (source === 'host') owner.invalidate(['one']);
+			else event.resolve();
+			await started.promise;
+			await vi.waitFor(() => expect(b.read(witness).getSnapshot().stale).toBe(true));
+			if (stop) {
+				await b.prefetch(item, 'barrier');
+				expect(old.getSnapshot().refreshing).toBe(true);
+				stop();
+				await vi.waitFor(() => expect(old.getSnapshot().value).toBeUndefined());
+			}
+			current = 'local';
+			if (local === 'write') {
+				// The other tab still has the earlier request while this one handles the write.
+				first.pause();
+				await b.write(change, 'one');
+			} else if (local === 'forget') await b.forget(item, 'one');
+			else b.invalidate(['one']);
+			const reopened = local === 'handle' ? old : b.read(item, 'one');
+			closers.push(reopened.subscribe(() => {}));
+			try {
+				await vi.waitFor(() => expect(reopened.getSnapshot().value).toBe('local'));
+			} finally {
+				if (local === 'write') first.resume();
+				pending.resolve();
+			}
+			await vi.waitFor(() => expect(one.getSnapshot().refreshing).toBe(false));
+			expect(reopened.getSnapshot()).toMatchObject({ value: 'local', stale: false });
+		},
+	);
+
 	it('keeps each local invalidation until that read starts', async () => {
 		const item = { ...tasks, tags: ['all'], keep: Infinity };
 		const { transport } = held();
@@ -5223,6 +5423,86 @@ describe('owner invalidation', () => {
 		pending[1]!.resolve();
 		await vi.waitFor(() => expect(value.getSnapshot().value).toBe('1'));
 	});
+
+	it.each([
+		['host', 'published'],
+		['feed', 'published'],
+		['host', 'pending'],
+		['feed', 'pending'],
+		['host', 'restored'],
+	] as const)(
+		'shares a known custom selection changed by the %s while %s',
+		async (source, state) => {
+			const selected = read({
+				name: 'selected',
+				output: Todo.one,
+				entities: (row) => Todo.from(row),
+				fresh: Infinity,
+				restore: 'concurrent',
+			});
+			const using = [selected, changed, tasks];
+			const event = Promise.withResolvers<void>();
+			const first = Promise.withResolvers<void>();
+			const replacement = Promise.withResolvers<void>();
+			const row = { id: 'a', title: 'before', done: false };
+			const persist = state === 'restored' ? cache() : undefined;
+			let loads = 0;
+			const owner = createDataOwner({
+				contracts: using,
+				persist: persist && (() => persist),
+				async transport(request) {
+					if (request.name === tasks.name) return { ok: true, value: 'ready' };
+					if (++loads === 1 && state !== 'published') {
+						await first.promise;
+						return { ok: true, value: row };
+					}
+					await replacement.promise;
+					return { ok: true, value: { ...row, title: 'after' } };
+				},
+				async *listen(_, signal) {
+					yield {};
+					await event.promise;
+					yield { event: 'todo' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			const open = () => connect(owner, persist, using).store;
+			if (persist) {
+				const warm = open();
+				await warm.publish(selected, undefined, row);
+				await waitForSaved(persist, { ...selected, restore: undefined }, undefined, row, false);
+				await warm.dispose();
+			}
+			const tabs = [open(), open()];
+			for (const store of tabs) {
+				if (state === 'published') await store.publish(selected, undefined, row);
+				// This idle read tells us when the change has reached each window.
+				await store.publish(tasks, 'todo', 'before');
+				closers.push(store.read(selected).subscribe(() => {}));
+				const stream = listen(store, changed);
+				closers.push(stream.subscribe(() => {}));
+				await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+				if (persist)
+					await vi.waitFor(() => expect(store.read(selected).getSnapshot().value).toEqual(row));
+			}
+			const initial = state === 'published' ? 0 : 1;
+			expect(loads).toBe(initial);
+			if (source === 'host') owner.invalidate(['todo']);
+			else event.resolve();
+			await vi.waitFor(() => {
+				for (const store of tabs) expect(store.read(tasks, 'todo').getSnapshot().stale).toBe(true);
+			});
+			first.resolve();
+			await vi.waitFor(() => expect(loads).toBeGreaterThan(initial));
+			await Promise.all(tabs.map((store, i) => store.prefetch(tasks, 'joined' + i)));
+			replacement.resolve();
+			await vi.waitFor(() => {
+				for (const store of tabs)
+					expect(store.read(selected).getSnapshot().value?.title).toBe('after');
+			});
+			expect(loads).toBe(initial + 1);
+		},
+	);
 
 	it.each(['owner', 'replica'])(
 		'checks a whole feed value held in %s validation against a host change',
@@ -5663,6 +5943,159 @@ describe('owner invalidation', () => {
 			await vi.waitFor(() =>
 				expect(b.getSnapshot()).toMatchObject({ value: 'current', stale: false }),
 			);
+		},
+	);
+
+	it.each(['host first', 'write first', 'feed first'] as const)(
+		'rechecks a bundled value when its tag changes during transport (%s)',
+		async (order) => {
+			const persist = cache();
+			const change = write({ name: 'change', input: text, output: text, invalidates: ['one'] });
+			const using = [tasks, change, changed];
+			const event = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const ended = Promise.withResolvers<void>();
+			let current = 'initial';
+			const owner = createDataOwner({
+				contracts: using,
+				persist: () => persist,
+				async *listen(_, signal) {
+					yield {};
+					await event.promise;
+					yield { event: 'one' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+				async transport(request) {
+					if (request.kind !== 'write') return { ok: true, value: current };
+					if (order === 'write first') current = 'written';
+					started.resolve();
+					await release.promise;
+					if (order !== 'write first') current = 'written';
+					ended.resolve();
+					return {
+						ok: true,
+						value: 'saved',
+						refreshed: request.refresh!.map((item) => ({ ...item, value: 'written' })),
+					};
+				},
+			});
+			const writer = connect(owner, persist, using).store;
+			const follower = connect(owner, persist, using).store;
+			await writer.prefetch(tasks, 'one');
+			await follower.prefetch(tasks, 'one');
+			await waitForSaved(persist, tasks, 'one', 'initial', false);
+			const held = follower.read(tasks, 'one');
+			if (order === 'feed first') {
+				observe(follower);
+				const stream = listen(follower, changed);
+				closers.push(stream.subscribe(() => {}));
+				await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+			}
+			observe(writer);
+			const writing = writer.write(change, 'one');
+			void writing.catch(() => {});
+			await started.promise;
+			const disposed = writer.dispose();
+			current = 'host';
+			if (order === 'feed first') {
+				event.resolve();
+				await vi.waitFor(() => expect(held.getSnapshot().value).toBe('host'));
+			} else {
+				owner.invalidate(['one']);
+				await vi.waitFor(() => expect(held.getSnapshot().stale).toBe(true));
+			}
+			release.resolve();
+			await ended.promise;
+			await disposed;
+			await follower.prefetch(tasks, 'settled');
+			if (order !== 'feed first') {
+				expect(held.getSnapshot().stale).toBe(true);
+				await waitForSaved(persist, tasks, 'one', 'initial', true);
+				closers.push(held.subscribe(() => {}));
+			}
+			await vi.waitFor(() =>
+				expect(held.getSnapshot()).toMatchObject({ value: current, stale: false }),
+			);
+			await waitForSaved(persist, tasks, 'one', current, false);
+		},
+	);
+
+	it.each(['open', 'closed'])(
+		'keeps a newer peer value when only the writer listened to the feed (writer %s)',
+		async (writerState) => {
+			const change = write({
+				name: 'change',
+				input: text,
+				output: text,
+				invalidates: ['one', 'two'],
+			});
+			const using = [tasks, changed, change];
+			const persist = cache();
+			const event = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let current = 'initial';
+			let otherProject = 'initial';
+			const owner = createDataOwner({
+				contracts: using,
+				persist: () => persist,
+				async *listen(_, signal) {
+					yield {};
+					await event.promise;
+					yield { event: 'one' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+				async transport(request) {
+					if (request.kind !== 'write')
+						return { ok: true, value: request.input === 'one' ? current : otherProject };
+					current = otherProject = 'written';
+					started.resolve();
+					await release.promise;
+					return {
+						ok: true,
+						value: 'saved',
+						refreshed: request.refresh!.map((item) => ({ ...item, value: 'written' })),
+					};
+				},
+			});
+			const writer = connect(owner, persist, using).store;
+			const other = connect(owner, persist, using).store;
+			const stream = listen(writer, changed);
+			closers.push(stream.subscribe(() => {}));
+			await vi.waitFor(() => expect(stream.getSnapshot().status).toBe('live'));
+			observe(writer);
+			observe(writer, 'two');
+			await other.prefetch(tasks, 'one');
+			await other.prefetch(tasks, 'two');
+			const one = other.read(tasks, 'one');
+			const fresh: string[] = [];
+			closers.push(
+				one.subscribe(
+					() => {
+						const { value, stale } = one.getSnapshot();
+						if (value && !stale) fresh.push(value);
+					},
+					{ fetch: false },
+				),
+			);
+			const writing = writer.write(change, 'one');
+			void writing.catch(() => {});
+			await started.promise;
+			current = 'current';
+			event.resolve();
+			await vi.waitFor(() => expect(one.getSnapshot().value).toBe('current'));
+			const done = writerState === 'closed' ? writer.dispose() : writing;
+			release.resolve();
+			await done;
+			// The other bundled read was unaffected and still tells the window what the write did.
+			await vi.waitFor(() => expect(other.read(tasks, 'two').getSnapshot().value).toBe('written'));
+			observe(other);
+			await vi.waitFor(() =>
+				expect(one.getSnapshot()).toMatchObject({ value: 'current', stale: false }),
+			);
+			expect(fresh).not.toContain('written');
+			await waitForSaved(persist, tasks, 'one', 'current', false);
 		},
 	);
 
@@ -6546,6 +6979,68 @@ describe('owner invalidation', () => {
 		await waitForSaved(persist, item, undefined, complete, true);
 	});
 
+	it.each([false, true])(
+		'saves edits to a restored value with the cursor that delivered them (stale %s)',
+		async (stale) => {
+			const persist = cache();
+			const item = { ...todos, tags: ['tasks'], fresh: Infinity };
+			const change = feed({
+				name: 'change',
+				event: text,
+				covers: ['tasks'],
+				changes: (event) =>
+					event === 'changed' ? { invalidates: ['tasks'] } : { put: Todo, value: edited },
+			});
+			const using = [item, change];
+			const row = { id: 'a', title: 'loaded', done: false };
+			const edited = { ...row, title: 'edited' };
+			const owner = createDataOwner({
+				contracts: using,
+				transport: async () => ({ ok: true, value: [row] }),
+				persist: () => persist,
+				async *listen(_, signal) {
+					if (stale) yield { event: 'changed', cursor: '1' };
+					yield { event: 'edited', cursor: '2' };
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			owner.invalidate(['tasks']);
+			const first = connect(owner, persist, using).store;
+			await first.prefetch(item, undefined);
+			await waitForSaved(persist, item, undefined, [row], false);
+			const next = connect(owner, persist, using).store;
+			await next.prefetch(item, undefined);
+			expect(next.read(item).getSnapshot().value).toEqual([row]);
+			closers.push(listen(next, change).subscribe(() => {}));
+			await vi.waitFor(() =>
+				expect(next.read(item).getSnapshot()).toMatchObject({ value: [edited], stale }),
+			);
+			await next.dispose();
+			// An older tab can still save its copy of the same base after the edit.
+			if (stale) first.invalidate(['tasks']);
+			await first.dispose();
+			const resumed = Promise.withResolvers<string | null>();
+			const restarted = createDataOwner({
+				contracts: using,
+				transport: unshared,
+				persist: () => persist,
+				async *listen({ cursor }, signal) {
+					resumed.resolve(cursor);
+					yield {};
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				},
+			});
+			const store = connect(restarted, persist, using).store;
+			closers.push(listen(store, change).subscribe(() => {}));
+			expect(await resumed.promise).toBe('2');
+			const restored = store.read(item);
+			closers.push(restored.subscribe(() => {}, { fetch: false }));
+			await vi.waitFor(() =>
+				expect(restored.getSnapshot()).toMatchObject({ value: [edited], stale }),
+			);
+		},
+	);
+
 	it.each(['eviction', 'delayed owner change'])(
 		'keeps a pending local invalidation across %s',
 		async (mode) => {
@@ -6584,6 +7079,35 @@ describe('owner invalidation', () => {
 			);
 		},
 	);
+
+	it('keeps a replacement shareable when the feed replays the last event after reconnecting', async () => {
+		const replay = Promise.withResolvers<void>();
+		const replayed = Promise.withResolvers<void>();
+		const { calls, transport } = held();
+		const owner = createDataOwner({
+			contracts: [tasks, changed],
+			transport,
+			async *listen({ cursor }, signal) {
+				yield { event: 'one', id: 'same', cursor: 'next' };
+				if (cursor === null) await replay.promise;
+				else {
+					replayed.resolve();
+					await new Promise((resolve) => signal.addEventListener('abort', resolve));
+				}
+			},
+		});
+		const open = () => connect(owner, undefined, [tasks, changed]).store;
+		const first = open();
+		closers.push(listen(first, changed).subscribe(() => {}));
+		await vi.waitFor(() => expect(listen(first, changed).getSnapshot().status).toBe('live'));
+		const one = observe(first);
+		await vi.waitFor(() => expect(one.getSnapshot().preview).toBe(true));
+		replay.resolve();
+		await replayed.promise;
+		const two = observe(open());
+		await vi.waitFor(() => expect(two.getSnapshot().preview).toBe(true));
+		expect(calls).toHaveLength(1);
+	});
 
 	it('keeps equal inputs with different tags separate when a change affects just one', async () => {
 		const { calls, transport } = held();

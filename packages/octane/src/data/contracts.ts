@@ -663,30 +663,41 @@ export type FeedChange =
 /** @internal Bound the tags retained for pending reads and unused seeds. */
 export const MAX_CHANGED_TAGS = 16_384;
 
-/** @internal Keep the latest change per tag. A missing history requires a reload. */
+/**
+ * @internal The last change for each tag. An owner also remembers which changes
+ * came from the host, since only those reach every tab. If the history fills,
+ * assume an older result could match a forgotten tag.
+ */
 export class TagChanges {
-	private marks = new Map<string, number>();
+	private marks = new Map<string, { at: number; host: number }>();
 	private forgotten = 0;
+	private missed = 0;
 	latest = 0;
 
-	record(tags: Iterable<string> | ReadonlyMap<string, number> | null, at: number) {
+	record(tags: Iterable<string> | ReadonlyMap<string, number> | null, at: number, host = false) {
 		this.latest = Math.max(this.latest, at);
 		if (!tags) {
 			this.marks.clear();
-			this.forgotten = at;
+			this.forgotten = this.missed = at;
 			return;
 		}
 		// Admission and catch-up carry the actual order of each earlier change.
 		for (const item of tags) {
 			const tag = typeof item === 'string' ? item : item[0];
 			const order = typeof item === 'string' ? at : item[1];
-			if (order > (this.marks.get(tag) ?? 0)) this.marks.set(tag, order);
+			const previous = this.marks.get(tag);
+			if (!previous) this.marks.set(tag, { at: order, host: host ? order : 0 });
+			else if (order > previous.at) {
+				previous.at = order;
+				if (host) previous.host = order;
+			}
 		}
 		// Prune in batches. Reopening a Map iterator for every removal scans its deleted slots again.
 		if (this.marks.size <= MAX_CHANGED_TAGS) return;
 		for (const [tag, oldest] of this.marks) {
 			this.marks.delete(tag);
-			this.forgotten = Math.max(this.forgotten, oldest);
+			this.forgotten = Math.max(this.forgotten, oldest.at);
+			this.missed = Math.max(this.missed, oldest.host);
 			if (this.marks.size <= MAX_CHANGED_TAGS * 0.875) break;
 		}
 	}
@@ -697,7 +708,7 @@ export class TagChanges {
 		let latest = 0;
 		for (const tag of tags) {
 			if (this.forgotten > since) return true;
-			const at = this.marks.get(tag) ?? 0;
+			const at = this.marks.get(tag)?.at ?? 0;
 			if (at > latest && at > since) latest = at;
 		}
 		return latest || undefined;
@@ -707,10 +718,32 @@ export class TagChanges {
 		return tags ? !!this.required(tags, since) : this.latest > since;
 	}
 
+	/** Only listeners saw these changes. Other tabs can still receive a write's bundled values. */
+	feedsSince(since: number) {
+		if (this.latest <= since) return;
+		const groups = new Map<number, string[]>();
+		for (const [tag, mark] of this.marks) {
+			if (mark.at <= since || mark.at <= mark.host) continue;
+			const tags = groups.get(mark.at);
+			if (tags) tags.push(tag);
+			else groups.set(mark.at, [tag]);
+		}
+		const missed = this.forgotten > since ? this.forgotten : 0;
+		// Keep this a primitive so adding it to a validated reply preserves
+		// the sender's proof that the reply can travel as JSON.
+		if (groups.size || missed) return JSON.stringify([missed, ...groups]);
+	}
+
+	applyFeeds(encoded: string) {
+		const [missed, ...groups] = JSON.parse(encoded) as [number, ...[number, string[]][]];
+		if (missed) this.record(null, missed);
+		for (const [at, tags] of groups) this.record(tags, at);
+	}
+
 	hostSince(since: number): ReadonlyMap<string, number> | null {
-		if (since < this.forgotten) return null;
+		if (since < this.missed) return null;
 		const tags = new Map<string, number>();
-		for (const [tag, mark] of this.marks) if (mark > since) tags.set(tag, mark);
+		for (const [tag, mark] of this.marks) if (mark.host > since) tags.set(tag, mark.host);
 		return tags;
 	}
 }
@@ -724,6 +757,19 @@ export function sameTags(a: readonly string[], b: readonly string[]): boolean {
 	const left = new Set(a);
 	const right = new Set(b);
 	return left.size === right.size && [...left].every((tag) => right.has(tag));
+}
+
+/** @internal Only tag invalidations can share a reload without applying edits first. */
+export function invalidatedTags(
+	changes: FeedChange | readonly FeedChange[],
+): readonly string[] | undefined {
+	if (!Array.isArray(changes)) return 'invalidates' in changes ? changes.invalidates : undefined;
+	const tags: string[] = [];
+	for (const change of changes as readonly FeedChange[]) {
+		if (!('invalidates' in change)) return;
+		tags.push(...change.invalidates);
+	}
+	return tags;
 }
 
 export interface Feed<Params, Event> {

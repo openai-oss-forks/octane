@@ -2362,6 +2362,13 @@ A fenced owner throws if it has no account. Wait for `activate(account)` to
 finish in explicit mode. With the legacy fence, wait for the owner to handle
 a request from the signed-in account.
 
+For a feed, give the owner and tabs the same `contracts`. If the owner
+validates an event and `changes` returns only tag invalidations, listening
+tabs can share the reload too. Keep `changes` pure. The worker and each
+listening tab can call it. A mixed event still applies locally. Order edits
+across streams at the source. If a tag changes during a write, a tab may
+need to check a bundled value again.
+
 Include tags for every view a change can affect. A book can move outside
 a page or stop matching a filter while it still belongs in another view.
 When a newer page leaves the book out, the tab may need to recheck the

@@ -759,9 +759,15 @@ export interface RequestOrder {
 	readonly started?: number;
 }
 /** @internal */
-export const requestTimes = new WeakMap<DataReply, RequestOrder & { release?: () => void }>();
-/** @internal Owner order of a feed event, before validation. */
-export const sharedFrames = new WeakMap<FeedFrame, number>();
+export const requestTimes = new WeakMap<
+	DataReply,
+	RequestOrder & { writeChanges?: TagChanges; release?: () => void }
+>();
+/** @internal Owner order and any shared tag invalidation for a feed frame. */
+export const sharedFrames = new WeakMap<
+	FeedFrame,
+	{ tags: readonly string[] | undefined; at: number }
+>();
 
 /**
  * @internal Replies, previews and feed frames whose values the shared owner
@@ -947,22 +953,22 @@ export function createStore(
 	// All pending validations consult the same marks. A custom selector may
 	// identify the changed entity only after the result arrives.
 	let changes: TagChanges | undefined;
-	function changedAt(entry: Entry, value: unknown, since: number) {
-		if (!changes || changes.latest <= since) return;
+	function changedAt(entry: Entry, value: unknown, since: number, marks = changes) {
+		if (!marks || marks.latest <= since) return;
 		// A replacement can drop the very record that made the held value stale.
-		const known = outstanding(entry, since);
+		const known = outstanding(entry, since, marks);
 		if (known || !entry.owner!.scope.dynamic) return known;
-		return changes.required(
+		return marks.required(
 			selections(entry.read, value).map(({ entity }) => entity.name),
 			since,
 		);
 	}
-	function outstanding(entry: Entry, since: number) {
-		if (!changes || changes.latest <= since) return;
+	function outstanding(entry: Entry, since: number, marks = changes) {
+		if (!marks || marks.latest <= since) return;
 		const pending = entry.owner!.reload;
 		if (typeof pending === 'number' && pending > since) return pending;
-		const tags = changes.required(entry.owner!.scope.tags, since);
-		const names = changes.required(entry.names, since);
+		const tags = marks.required(entry.owner!.scope.tags, since);
+		const names = marks.required(entry.names, since);
 		return tags === true || names === true || Math.max(tags ?? 0, names ?? 0) || undefined;
 	}
 	// A delayed partial edit can still improve an old, stale snapshot. It cannot
@@ -2650,11 +2656,18 @@ export function createStore(
 		const { effect } = write;
 		const order = reply && requestTimes.get(reply);
 		const after = order?.started ?? replica?.position() ?? 0;
-		const crossed = (entry: Entry) => order?.at !== undefined && outstanding(entry, after);
+		const other = order?.writeChanges;
+		const crossed = (entry: Entry) =>
+			order?.at !== undefined &&
+			(outstanding(entry, after) || (other && outstanding(entry, after, other)));
 		// The returned record and bundled views write to the same tables.
 		// If a view changed meanwhile, check those tables again at the server.
 		let changed: Set<string> | undefined;
-		if (order && (effect || reply?.refreshed?.length) && changes && changes.latest > after) {
+		if (
+			order &&
+			(effect || reply?.refreshed?.length) &&
+			((other && other.latest > after) || (changes && changes.latest > after))
+		) {
 			for (const entry of entries.values()) {
 				if (!isView(entry.read) || !crossed(entry)) continue;
 				(changed ??= new Set()).add(entry.read.view.of.name);
@@ -2730,6 +2743,7 @@ export function createStore(
 						age >= entry.read.expire ||
 						attemptOf(entry) > startedSeq ||
 						changedAt(entry, value, after) ||
+						(other && changedAt(entry, value, after, other)) ||
 						(overtaken && !sameWireValue(entry.base, value))
 					) {
 						later.add(entry);
