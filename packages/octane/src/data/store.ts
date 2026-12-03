@@ -516,6 +516,8 @@ export interface Entry {
 	readonly owner:
 		| {
 				readonly scope: ReadScope;
+				/** A peer may still be validating a view from before this removal. */
+				removedAt: number;
 				wireKey: string | undefined;
 				/** A shared change remains due until adoption. True asks for an independent load. */
 				reload: true | number | undefined;
@@ -757,6 +759,7 @@ export interface RequestOrder {
 	/** Wall time when the owner started a shared read. */
 	readonly loadedAt?: number;
 	readonly started?: number;
+	readonly removed?: { at: number; keys: Set<string> | true };
 }
 /** @internal */
 export const requestTimes = new WeakMap<
@@ -809,14 +812,19 @@ export function selections(read: Read<any, any>, value: unknown): EntitySelectio
 	return Array.isArray(selected) ? selected : [selected];
 }
 
-// Bound the IDs retained by a request that never answers.
-function rememberRemoval(removed: Set<string> | true | undefined, name: string, id: string) {
+/** @internal Bound the IDs retained by a request that never answers. */
+export function rememberRemoval(removed: Set<string> | true | undefined, name: string, id: string) {
 	if (removed === true || (removed && removed.size >= 256)) return true;
 	return (removed ?? new Set<string>()).add(`${name}\n${id}`);
 }
 
-function needsRecheck(entry: Entry, value: unknown, removed: Set<string> | true | undefined) {
-	if (!removed || removed === true || value === undefined) return true;
+/** @internal */
+export function needsRecheck(
+	entry: Entry,
+	value: unknown,
+	removed: Set<string> | true | undefined,
+) {
+	if (!removed || removed === true || value === undefined || !isView(entry.read)) return true;
 	// A deletion before a later window can shift its rows without appearing in it.
 	if ((wireInput(entry) as ViewWindow).offset) return true;
 	for (const { entity, source } of selections(entry.read, value))
@@ -2286,6 +2294,7 @@ export function createStore(
 		const abort = (entry.abort = new AbortController());
 		const { read } = entry;
 		let requestedAt: number | undefined;
+		let removed: RequestOrder['removed'];
 		let releaseCopy: (() => void) | undefined;
 		/** How many previews the attempt has sent, and which of them is shown. */
 		let sent = 0;
@@ -2295,9 +2304,13 @@ export function createStore(
 			if (retired || entry.abort !== abort) return false;
 			entry.preview = null;
 			entry.abort = null;
-			if (entry.attempt === startedSeq || !needsRecheck(entry, value, pendingRead.removed))
+			// A later deletion can also overtake validation after the owner sends the reply.
+			if (removed) {
+				if (entry.owner!.removedAt <= removed.at && !needsRecheck(entry, value, removed.keys))
+					return true;
+			} else if (entry.attempt === startedSeq || !needsRecheck(entry, value, pendingRead.removed))
 				return true;
-			invalidateEntry(entry);
+			invalidateEntry(entry, false, removed?.at);
 			commitReached([entry], true);
 			return false;
 		};
@@ -2328,8 +2341,9 @@ export function createStore(
 			entry,
 		)
 			.then((reply) => {
-				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
 				const order = requestTimes.get(reply);
+				removed = order?.removed;
+				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
 				requestedAt = order?.at;
 				releaseCopy = order?.release;
 				if (order?.loadedAt !== undefined) startedAt = Math.min(startedAt, order.loadedAt);
@@ -2567,6 +2581,7 @@ export function createStore(
 			tags,
 			owner: replica && {
 				scope: { tags: [...new Set(possible ?? tags)].sort(), dynamic: !possible },
+				removedAt: 0,
 				wireKey: undefined,
 				reload: undefined,
 				after: 0,
@@ -2708,7 +2723,7 @@ export function createStore(
 			}
 			// Another request, invalidation or write reply overtook this write. The server
 			// gives no ordering between them, so reload rather than publishing an older value.
-			const overtaken = attemptOf(entry) > dispatchedAt;
+			const overtaken = attemptOf(entry) > dispatchedAt || (entry.owner?.removedAt ?? 0) > after;
 			if (
 				overtaken &&
 				(entry.baseSeq <= dispatchedAt || entry.stale || entry.inflight || entry.span)
@@ -2790,16 +2805,24 @@ export function createStore(
 			// A first load of a read that selects entities has no value yet to say which ones,
 			// and may predate the write. Reads that select none are untouched unless a tag names them.
 			const unknown = !entry.hasBase && entry.read.entities && tags.length > 0;
+			if (
+				effect?.kind === 'remove' &&
+				order?.at &&
+				entry.owner &&
+				isView(entry.read) &&
+				entry.owner.scope.tags.includes(effect.entity.name)
+			)
+				entry.owner.removedAt = Math.max(entry.owner.removedAt, order.at);
 			if (refreshed.has(entry)) continue;
 			const view = entry.span && local;
 			if (unknown || affects(entry, view ? own : tags)) reload.add(entry);
-			else if (!replica && view?.kind === 'remove' && affects(entry, tags)) {
+			else if (view?.kind === 'remove' && affects(entry, tags)) {
 				// Keep older bundled replies out. A live read can still supply an
 				// unaffected list, so check its rows when it answers.
 				const active = entry.inflight;
 				if (!active?.work || active.work === 'live') {
 					entry.attempt = operation.settledSeq;
-					if (active?.work)
+					if (active?.work && !order?.at)
 						active.removed = rememberRemoval(active.removed, view.entity.name, operation.entityId);
 				} else reload.add(entry);
 			}
@@ -3319,6 +3342,7 @@ export function createStore(
 				if (entry.recordSource) entry.recordSource.at = undefined;
 				if (entry.owner) {
 					entry.owner.after = undefined;
+					entry.owner.removedAt = 0;
 					entry.owner.revision = undefined;
 					entry.owner.edit = undefined;
 					if (typeof entry.owner.reload === 'number') entry.owner.reload = true;

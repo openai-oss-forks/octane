@@ -236,6 +236,226 @@ describe('octane/data owner and replicas', () => {
 		expect(two()[0]!.title).toBe('Lagoon');
 	});
 
+	it.each(['reader', 'peer'])(
+		'rechecks one shared view after several removals by the %s without showing deleted rows',
+		async (writer) => {
+			const server = createServer();
+			const transport = vi.fn(server.transport);
+			const [first, second] = tabs(transport, 2);
+			const list = first!.read(todoPages);
+			const peer = second!.read(todoPages);
+			const rows = await observed(list);
+			const other = await observed(peer);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			server.log.length = 0;
+			transport.mockImplementationOnce(async (request, signal) => {
+				const reply = await server.transport(request, signal);
+				started.resolve();
+				await release.promise;
+				return reply;
+			});
+			try {
+				const refresh = list.refresh();
+				await started.promise;
+				const tab = writer === 'reader' ? first! : second!;
+				for (const id of ['a', 'b', 'c']) {
+					if (id !== 'a') server.rows.push({ id, title: id, done: false });
+					await tab.write(removeTodo, { id });
+				}
+				await vi.waitFor(() => expect([rows(), other()]).toEqual([[], []]));
+				const seen: TodoItem[][] = [];
+				closers.push(peer.subscribe(() => seen.push(other()), { fetch: false }));
+				server.rows.push({ id: 'new', title: 'Reef', done: false });
+				release.resolve();
+				await refresh;
+				await vi.waitFor(() => expect(other()).toEqual(server.rows));
+				expect(rows()).toEqual(server.rows);
+				for (const value of seen) expect(value.some((row) => row.id === 'a')).toBe(false);
+				expect(server.log.filter((line) => line === 'page 0')).toHaveLength(2);
+			} finally {
+				release.resolve();
+			}
+		},
+	);
+
+	it('shares a refreshed view when it contains none of the deleted rows', async () => {
+		const server = createServer();
+		const transport = vi.fn(server.transport);
+		const [first, second] = tabs(transport, 2);
+		const list = first!.read(todoPages);
+		const rows = await observed(list);
+		const peer = await observed(second!.read(todoPages));
+		server.rows[0]!.title = 'Reef';
+		server.log.length = 0;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		transport.mockImplementationOnce(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			started.resolve();
+			await release.promise;
+			return reply;
+		});
+		try {
+			const refresh = list.refresh();
+			await started.promise;
+			for (const id of ['b', 'c']) {
+				server.rows.push({ id, title: id, done: false });
+				await second!.write(removeTodo, { id });
+			}
+			release.resolve();
+			await refresh;
+			expect(rows()).toEqual(server.rows);
+			await vi.waitFor(() => expect(peer()).toEqual(server.rows));
+			expect(server.log.filter((line) => line === 'page 0')).toHaveLength(1);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it('keeps a deleted row out when a peer finishes validating an older view', async () => {
+		const release = Promise.withResolvers<void>();
+		let checking = 0;
+		const item = entity<TodoItem>('todo', {
+			'~standard': {
+				version: 1,
+				vendor: 'test',
+				async validate(value) {
+					if ((value as TodoItem).title === 'Earlier') {
+						checking++;
+						await release.promise;
+					}
+					return Todo.schema['~standard'].validate(value);
+				},
+			},
+		});
+		const page = view({ name: todoPages.name, of: item, order: [['title', 'asc']], limit: 2 });
+		const server = createServer();
+		const owner = createDataOwner({ transport: server.transport });
+		const options = { transport: unshared, contracts: [page, removeTodo] };
+		const reader = connectedTab(owner, options).store.read(page);
+		const writer = connectedTab(owner, options).store;
+		const peer = writer.read(page);
+		await observed(reader);
+		const rows = await observed(peer);
+		try {
+			server.rows[0]!.title = 'Earlier';
+			const refresh = reader.refresh();
+			await vi.waitFor(() => expect(checking).toBe(2));
+			await writer.write(removeTodo, { id: 'a' });
+			expect(rows()).toEqual([]);
+			const seen: TodoItem[][] = [];
+			closers.push(peer.subscribe(() => seen.push(rows()), { fetch: false }));
+			release.resolve();
+			await refresh;
+			await peer.refresh();
+			for (const value of seen) expect(value).toEqual([]);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it('rejects an older view bundled with a write from another tab', async () => {
+		const server = createServer();
+		server.rows.push({ id: 'b', title: 'Reef', done: false });
+		const transport = vi.fn(server.transport);
+		const [first, second] = tabs(transport, 2);
+		await observed(first!.read(todoPages));
+		const page = second!.read(todoPages);
+		const rows = await observed(page);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		transport.mockImplementationOnce(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			started.resolve();
+			await release.promise;
+			return reply;
+		});
+		try {
+			const write = first!.write(setDone, { id: 'b', done: true });
+			await started.promise;
+			await second!.write(removeTodo, { id: 'a' });
+			const seen: TodoItem[][] = [];
+			closers.push(page.subscribe(() => seen.push(rows()), { fetch: false }));
+			release.resolve();
+			await write;
+			await second!.read(todos).refresh();
+			expect(rows()).toEqual(server.rows);
+			for (const value of seen) expect(value.some((row) => row.id === 'a')).toBe(false);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it.each(['transport', 'validation'])(
+		'protects tabs that join during and after a deletion (%s)',
+		async (hold) => {
+			const server = createServer();
+			const started = Promise.withResolvers<void>();
+			const releaseWrite = Promise.withResolvers<void>();
+			const releaseRead = Promise.withResolvers<void>();
+			const reading = Promise.withResolvers<void>();
+			const item = entity<TodoItem>('todo', {
+				'~standard': {
+					version: 1,
+					vendor: 'test',
+					async validate(value) {
+						if (hold === 'validation') {
+							reading.resolve();
+							await releaseRead.promise;
+						}
+						return Todo.schema['~standard'].validate(value);
+					},
+				},
+			});
+			const list = view({ name: todoPages.name, of: item, order: [['title', 'asc']], limit: 2 });
+			const options = { transport: unshared, contracts: [list, removeTodo, todos] };
+			const owner = createDataOwner({
+				async transport(request, signal) {
+					if (request.kind === 'write') {
+						started.resolve();
+						await releaseWrite.promise;
+						return server.transport(request, signal);
+					}
+					const reply = await server.transport(request, signal);
+					if (hold === 'transport' && server.rows.length) {
+						reading.resolve();
+						await releaseRead.promise;
+					}
+					return reply;
+				},
+			});
+			try {
+				const writer = connectedTab(owner, options).store;
+				const removal = writer.write(removeTodo, { id: 'a' });
+				await started.promise;
+				const reader = connectedTab(owner, options).store;
+				const page = reader.read(list);
+				const seen: TodoItem[][] = [];
+				closers.push(
+					page.subscribe(() => {
+						const rows = page.getSnapshot().value;
+						if (rows) seen.push(rows);
+					}),
+				);
+				await reading.promise;
+				releaseWrite.resolve();
+				await removal;
+				const late = connectedTab(owner, options).store.read(list);
+				const rows = await observed(late);
+				expect(rows()).toEqual([]);
+				// Wait for the outcome on the joining tab's port before validation finishes.
+				await reader.prefetch(todos, undefined);
+				releaseRead.resolve();
+				await vi.waitFor(() => expect(page.getSnapshot().value).toEqual([]));
+				for (const value of seen) expect(value).toEqual([]);
+			} finally {
+				releaseWrite.resolve();
+				releaseRead.resolve();
+			}
+		},
+	);
+
 	it('starts a fresh owner request when a new subscriber invalidates in the same turn', async () => {
 		const server = createServer();
 		const started = Promise.withResolvers<void>();
@@ -3410,8 +3630,8 @@ describe('octane/data in a SharedWorker', () => {
 		expect(server.log).toEqual(['list']);
 		await observed(open('grace').read(todos));
 		expect(workers.map((worker) => worker.name)).toEqual([
-			'octane-data:12:ada',
-			'octane-data:12:grace',
+			'octane-data:13:ada',
+			'octane-data:13:grace',
 		]);
 	});
 
@@ -3502,7 +3722,7 @@ describe('octane/data in a SharedWorker', () => {
 		try {
 			expect(sharedOwner('ada')).toBe(port);
 			expect(constructed).toEqual([
-				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:12:ada' }],
+				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:13:ada' }],
 			]);
 			vi.stubGlobal(
 				'SharedWorker',

@@ -544,7 +544,7 @@ function connectReplica(port: MessagePort) {
   record so advancing the cursor alone does not rewrite them. Older readers
   and readers missing that record resume at the saved cursor and recheck
   any value older than the last tag change.
-- Rebuild the owner and replicas together for worker protocol 12.
+- Rebuild the owner and replicas together when the worker protocol changes.
   `sharedOwner` includes the protocol version in the worker name, so older
   tabs keep their own worker. If you supply ports yourself, connect only
   owners and replicas that use the same protocol.
