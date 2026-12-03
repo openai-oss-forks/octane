@@ -1003,6 +1003,101 @@ describe('octane/data cursor pages', () => {
 		expect(seen.some((rows) => rows?.includes('Overtaken'))).toBe(false);
 	});
 
+	it.each(['before', 'after'])(
+		'follows the latest cursor when a replacement fails %s the cursor changes again',
+		async (when) => {
+			const { server, store, list } = await firstPage();
+			try {
+				const more = list.loadMore();
+				(await server.call(1)).finish(shelf(['Tree Ferns']));
+				await more;
+				const old = titles(list);
+				const refresh = list.refresh();
+				(await server.call(2)).finish(shelf(['Bracken'], 'C'));
+				const obsolete = await server.call(3);
+				const change = () => store.publish(search, { q: 'fern' }, shelf(['Club Moss'], 'D'));
+				if (when === 'after') await change();
+				obsolete.fail();
+				await refresh;
+				if (when === 'before') {
+					expect(list.getSnapshot().error).toBeInstanceOf(Error);
+					await change();
+				}
+
+				const latest = await server.call(4);
+				expect(latest.input.after).toBe('D');
+				expect(titles(list)).toEqual(old);
+				expect(list.getSnapshot()).toMatchObject({ refreshing: true, error: undefined });
+				latest.finish(shelf(['Deer Fern']));
+				await vi.waitFor(() => expect(titles(list)).toEqual(['Club Moss', 'Deer Fern']));
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
+	it('follows a page that moved earlier in a failed replacement', async () => {
+		const { server, store, list } = await firstPage(settledSearch);
+		const third = { q: 'fern', after: 'C' };
+		try {
+			await store.publish(settledSearch, { q: 'fern', after: 'B' }, shelf(['Tree Ferns'], 'C'));
+			await store.publish(settledSearch, third, shelf(['Club Moss'], 'F'));
+			await list.loadMore();
+			await list.loadMore();
+			await store.publish(settledSearch, { q: 'fern' }, shelf(['Bracken'], 'C'));
+			const failed = list.loadMore();
+			(await server.call(1)).fail();
+			await failed;
+			expect(list.getSnapshot().error).toBeInstanceOf(Error);
+
+			await store.publish(settledSearch, third, shelf(['Deer Fern']));
+			await vi.waitFor(() => expect(titles(list)).toEqual(['Bracken', 'Deer Fern']));
+			expect(list.getSnapshot().error).toBeUndefined();
+		} finally {
+			await store.dispose();
+		}
+	});
+
+	it.each([
+		{ resume: 'subscribe', next: 'D' },
+		{ resume: 'loadMore', next: 'D' },
+		{ resume: 'subscribe', next: null },
+	])(
+		'waits for $resume to follow $next after an unobserved replacement fails',
+		async ({ resume, next }) => {
+			const { server, store, list, stop } = await firstPage(settledSearch);
+			try {
+				const more = list.loadMore();
+				(await server.call(1)).finish(shelf(['Tree Ferns']));
+				await more;
+				await store.publish(settledSearch, { q: 'fern' }, shelf(['Bracken'], 'C'));
+				const obsolete = await server.call(2);
+				const pending = list.loadMore();
+				await store.publish(settledSearch, { q: 'fern' }, shelf(['Club Moss'], next));
+				stop();
+				obsolete.fail();
+				await pending;
+				expect(server.calls.some((call) => call.input.after === 'D')).toBe(false);
+
+				let seen: string[] | undefined;
+				if (resume === 'subscribe') list.subscribe(() => (seen = titles(list)));
+				else void list.loadMore();
+				if (!next) {
+					await vi.waitFor(() => expect(seen).toEqual(['Club Moss']));
+					await store.publish(settledSearch, { q: 'fern' }, shelf(['Bracken']));
+					expect(seen).toEqual(['Bracken']);
+					return;
+				}
+				const latest = await server.call(3);
+				expect(latest.input.after).toBe('D');
+				latest.finish(shelf(['Deer Fern']));
+				await vi.waitFor(() => expect(titles(list)).toEqual(['Club Moss', 'Deer Fern']));
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
 	it.each([false, true])(
 		'keeps the pending page for an earlier reader when the cursor changes (preview: %s)',
 		async (preview) => {
