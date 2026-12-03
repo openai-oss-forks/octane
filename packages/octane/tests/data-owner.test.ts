@@ -1728,6 +1728,17 @@ describe('octane/data in a SharedWorker', () => {
 		return tab;
 	}
 
+	it('skips a read cancelled before transport starts', async () => {
+		const transport = vi.fn(createServer().transport);
+		const tab = bufferedTab(createDataOwner({ transport }));
+		const stop = tab.store.read({ ...todos, cancel: true }).subscribe(() => {});
+		await new Promise((resolve) => setImmediate(resolve));
+		stop();
+		tab.release();
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(transport).not.toHaveBeenCalled();
+	});
+
 	it('sends sign-out before a subscriber closes the retiring tab', async () => {
 		const open = sharedWorkers(createServer().transport);
 		const port = sharedOwner('ada')!;

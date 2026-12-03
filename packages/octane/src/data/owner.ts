@@ -880,8 +880,9 @@ export function createDataOwner(options: {
 			};
 			const read = outputs.get(payload.name);
 			const started = (shared = Promise.resolve()
-				.then(() =>
-					transport(payload, asking.abort.signal, (raw) => {
+				.then(() => {
+					if (asking.abort.signal.aborted) throw asking.abort.signal.reason;
+					return transport(payload, asking.abort.signal, (raw) => {
 						if (!validating || !read || payload.kind !== 'read') return show(raw, false);
 						// Only an object can be marked as validated: the tab validates any other value itself.
 						asking.previewing = asking.previewing
@@ -891,8 +892,8 @@ export function createDataOwner(options: {
 									? show(value, true)
 									: show(raw, false),
 							);
-					}),
-				)
+					});
+				})
 				.then((reply) => check(payload.name, reply, payload.input)));
 			asked.set(started, asking);
 			flying.add(asking);
@@ -920,7 +921,7 @@ export function createDataOwner(options: {
 			if (payload.kind === 'read') {
 				started.then(
 					(reply) => {
-						if (!reply.ok) return;
+						if (!reply.ok || asking.abort.signal.aborted) return;
 						// Kept for the tabs that save it, beside any older reply still waiting.
 						const held = kept.get(cacheKey);
 						const saves = asking.keep && !receipt && options.persist && (held?.size ?? 0) < KEPT;
