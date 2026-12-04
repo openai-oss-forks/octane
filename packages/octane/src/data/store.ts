@@ -383,6 +383,8 @@ interface DisplacedRead {
 
 /** A read outlives the attempts that supply it. Allocate only the promises callers use. */
 interface PendingRead {
+	/** Rows deleted while this attempt was running. A long wait can require a full recheck. */
+	removed: Set<string> | true | undefined;
 	work:
 		| 'cache'
 		| 'restore'
@@ -464,6 +466,7 @@ export interface Entry {
 	stale: boolean;
 	/** Whether an observer has seen `base`. A value loaded for a reader that had not mounted yet is not reloaded when it mounts. */
 	served: boolean;
+	/** Replies older than this change cannot supply the next value. */
 	attempt: number;
 	inflight: PendingRead | null;
 	abort: AbortController | null;
@@ -704,6 +707,22 @@ function sameRecords(before: EntitySelection[], after: EntitySelection[]): boole
 export function selections(read: Read<any, any>, value: unknown): EntitySelection[] {
 	const selected = read.entities ? read.entities(value) : [];
 	return Array.isArray(selected) ? selected : [selected];
+}
+
+// Bound the IDs retained by a request that never answers.
+function rememberRemoval(removed: Set<string> | true | undefined, name: string, id: string) {
+	if (removed === true || (removed && removed.size >= 256)) return true;
+	return (removed ?? new Set<string>()).add(`${name}\n${id}`);
+}
+
+function needsRecheck(entry: Entry, value: unknown, removed: Set<string> | true | undefined) {
+	if (!removed || removed === true || value === undefined) return true;
+	// A deletion before a later window can shift its rows without appearing in it.
+	if ((wireInput(entry) as ViewWindow).offset) return true;
+	for (const { entity, source } of selections(entry.read, value))
+		for (const row of Array.isArray(source) ? source : [source])
+			if (removed.has(`${entity.name}\n${entity.id(row)}`)) return true;
+	return false;
 }
 
 export function createDataStore(options: DataStoreOptions): DataStore {
@@ -1065,6 +1084,7 @@ export function createStore(
 		entry.keepTimer = undefined;
 		inflight.add(entry);
 		return (entry.inflight = {
+			removed: undefined,
 			work: null,
 			pinned: false,
 			commits: 0,
@@ -1867,18 +1887,27 @@ export function createStore(
 			}
 		}
 		pendingRead.work = disk ? 'concurrent' : 'live';
+		pendingRead.removed = undefined;
 		const startedSeq = ++sequence;
 		// A value is as old as the request that read it, so tabs compare loads by when they started.
 		const startedAt = hostDateNow();
-		const attempt = (entry.attempt = startedSeq);
+		entry.attempt = startedSeq;
 		const abort = (entry.abort = new AbortController());
 		const { read } = entry;
-		const current = () => !retired && entry.attempt === attempt;
 		let requestedAt: number | undefined;
 		/** How many previews the attempt has sent, and which of them is shown. */
 		let sent = 0;
 		let shown = 0;
-		let settled = false;
+		const finish = (value?: unknown) => {
+			if (retired || entry.abort !== abort) return false;
+			entry.preview = null;
+			entry.abort = null;
+			if (entry.attempt === startedSeq || !needsRecheck(entry, value, pendingRead.removed))
+				return true;
+			invalidateEntry(entry);
+			commitReached([entry], true);
+			return false;
+		};
 		// A view's rows are placed by its window's bounds, which only its reply carries.
 		const preview = isView(read)
 			? undefined
@@ -1886,7 +1915,7 @@ export function createStore(
 					const order = ++sent;
 					// A validator that answers later must not put its value over one sent after it.
 					const show = (value: unknown) => {
-						if (settled || order < shown || !current()) return;
+						if (order < shown || retired || entry.abort !== abort) return;
 						shown = order;
 						entry.preview = { value };
 						touch(entry);
@@ -1907,10 +1936,7 @@ export function createStore(
 			})
 			.then(
 				(value) => {
-					settled = true;
-					if (!current()) return;
-					entry.preview = null;
-					entry.abort = null;
+					if (!finish(value)) return;
 					pendingRead.work = null;
 					// A live answer supersedes storage even when it expired in transit.
 					if (typeof entry.storage === 'object') entry.storage = 'checked';
@@ -1928,10 +1954,7 @@ export function createStore(
 					commitReached([entry], true, failure);
 				},
 				(error) => {
-					settled = true;
-					if (!current()) return;
-					entry.preview = null;
-					entry.abort = null;
+					if (!finish()) return;
 					entry.error =
 						error === undefined ? new Error('octane/data: read failed without a reason') : error;
 					pendingRead.work = typeof entry.storage === 'object' ? 'failed' : null;
@@ -1993,22 +2016,6 @@ export function createStore(
 	/** A write's own tags plus its entity's name. */
 	function writeTags(write: Write<any, any>, own: readonly string[]): readonly string[] {
 		return write.effect ? [...own, write.effect.entity.name] : own;
-	}
-
-	/**
-	 * The tags a write affects `entry` through. A view settles a removal, or a
-	 * write whose reply carries its record, from the shared table, so only the
-	 * write's `own` tags reach it.
-	 */
-	function viewTags(entry: Entry, own: readonly string[], tags: readonly string[], local: boolean) {
-		return entry.span && local ? own : tags;
-	}
-
-	/** Whether a write's views can settle from the shared table, before its reply is read. */
-	function settlesLocally(write: Write<any, any>): boolean {
-		return (
-			write.effect?.kind === 'remove' || (write.effect !== undefined && write.record !== undefined)
-		);
 	}
 
 	/**
@@ -2168,18 +2175,18 @@ export function createStore(
 		operation.status = 'confirmed';
 		operation.settledSeq = ++sequence;
 		operation.gate?.resolve();
-		// Views take a removal or a returned record into the shared table, so they need no reload.
+		// Views take a removal or a returned record into the shared table.
 		// A reply that could not be read carries no record, and its views reload.
 		const reload = new Set<Entry>();
 		const { effect } = write;
-		let local = false;
+		let local: typeof effect;
 		if (effect?.kind === 'remove') {
 			deleteRecord(effect.entity, operation.entityId, reload);
-			local = true;
+			local = effect;
 		} else if (effect && write.record && output !== undefined) {
 			const created = effect.kind === 'create';
 			putRecord(effect.entity, write.record(output), operation.settledSeq, null, reload, created);
-			local = true;
+			local = effect;
 		}
 		const refreshed = new Set<Entry>();
 		const checks: Promise<() => Failure | undefined>[] = [];
@@ -2257,7 +2264,18 @@ export function createStore(
 			// and may predate the write. Reads that select none are untouched unless a tag names them.
 			const unknown = !entry.hasBase && entry.read.entities && tags.length > 0;
 			if (refreshed.has(entry)) continue;
-			if (unknown || affects(entry, viewTags(entry, own, tags, local))) reload.add(entry);
+			const view = entry.span && local;
+			if (unknown || affects(entry, view ? own : tags)) reload.add(entry);
+			else if (!replica && view?.kind === 'remove' && affects(entry, tags)) {
+				// Keep older bundled replies out. A live read can still supply an
+				// unaffected list, so check its rows when it answers.
+				const active = entry.inflight;
+				if (!active?.work || active.work === 'live') {
+					entry.attempt = operation.settledSeq;
+					if (active?.work)
+						active.removed = rememberRemoval(active.removed, view.entity.name, operation.entityId);
+				} else reload.add(entry);
+			}
 		}
 		reloadAll(reload);
 		collect();
@@ -2446,10 +2464,11 @@ export function createStore(
 			dispatchedAt = sequence;
 			const own = tagsFor(write.invalidates, operation.input);
 			const tags = writeTags(write, own);
+			const local = effect && (effect.kind === 'remove' || write.record);
 			const refresh: { name: string; input: unknown }[] = [];
 			for (const entry of entries.values()) {
 				if (refresh.length === MAX_REFRESH) break;
-				const viewed = viewTags(entry, own, tags, settlesLocally(write));
+				const viewed = entry.span && local ? own : tags;
 				if (hasDemand(entry) && affects(entry, viewed)) {
 					refresh.push({ name: entry.read.name, input: wireInput(entry) });
 				}
