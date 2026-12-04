@@ -23,9 +23,9 @@
  * - Equal reads in flight at once are one request, except that a replica
  *   asking again for a read it asked for before, to reload it, never joins a
  *   request that may predate the change it reloads for. The newest read
- *   started for a key replaces the value of each replica that holds it and is
- *   not loading it itself; an older one finishing later does not, and its value
- *   is never saved over the newer one's.
+ *   started for a key replaces the value of each replica that holds it. A
+ *   replica already loading it compares the requests when its reply lands.
+ *   The older reply is never saved over the newer one.
  * - A read's value crosses to a tab once. Where the tab's validator returns the
  *   value it was given, the owner saves its own copy of it and the tab sends
  *   none back.
@@ -187,7 +187,7 @@ type ToReplica =
 			/** The owner validated the value with the tab's own output schema. */
 			readonly validated?: boolean;
 	  }
-	| { readonly t: 'failed'; readonly id: number; readonly error: unknown }
+	| { readonly t: 'failed'; readonly id: number; readonly error: unknown; readonly at?: number }
 	/** A provisional value of the read asked for as `id`, ahead of its reply. */
 	| {
 			readonly t: 'preview';
@@ -800,7 +800,6 @@ export function createDataOwner(options: {
 		from: OwnerPort,
 		{ id, request: payload, fresh, receipt, keep }: Extract<ToOwner, { t: 'request' }>,
 	): void {
-		const fail = (error: unknown) => post(from, { t: 'failed', id, error });
 		if (payload.kind === 'write') {
 			const op = payload.operationId!;
 			others(from, { t: 'write', op, name: payload.name, raw: payload.input });
@@ -812,7 +811,7 @@ export function createDataOwner(options: {
 					others(from, { t: 'outcome', op, reply, validated: checked });
 				},
 				(error) => {
-					fail(error);
+					post(from, { t: 'failed', id, error });
 					others(from, { t: 'outcome', op, reply: null });
 				},
 			);
@@ -921,7 +920,7 @@ export function createDataOwner(options: {
 					kept: kept.get(cacheKey)?.has(at) === true,
 					validated: validated.has(reply),
 				}),
-			fail,
+			(error) => post(from, { t: 'failed', id, error, at }),
 		);
 	}
 
@@ -1370,6 +1369,7 @@ export function createReplica(
 	 * this tab now.
 	 */
 	function abandon(again: typeof ask, refused: boolean) {
+		for (const entry of inner.inflight) entry.shared = null;
 		const pending = [...replies.values()];
 		replies.clear();
 		for (const item of pending) {
@@ -1552,8 +1552,7 @@ export function createReplica(
 	}
 
 	/**
-	 * Take a value another replica loaded, for a read held here and not loading,
-	 * unless what is held was read by a request that started later.
+	 * Take a value another replica loaded unless a later request already answered.
 	 */
 	async function value(
 		name: string,
@@ -1562,10 +1561,11 @@ export function createReplica(
 		requestedAt?: number,
 		validated?: boolean,
 	) {
-		const at = requestedAt ?? hostDateNow();
-		const entry: Entry | undefined = inner.wireEntry(entryKey(name, input));
-		const older = () => entry!.hasBase && at < entry!.fetchedAt;
-		if (!entry || entry.inflight || store.retired || older()) return;
+		const entry = inner.wireEntry(entryKey(name, input));
+		if (!entry || store.retired) return;
+		const apply = inner.share(entry, requestedAt);
+		if (!apply) return;
+		const source = port;
 		let parsed: unknown = raw;
 		if (!validated) {
 			try {
@@ -1574,12 +1574,7 @@ export function createReplica(
 				return;
 			}
 		}
-		// Another value or offer may have landed while this one was validated.
-		if (store.retired || entry.inflight || inner.entries.get(entry.key) !== entry || older())
-			return;
-		const reload = new Set<Entry>();
-		inner.rebase(entry, parsed, false, reload, Math.max(0, hostDateNow() - at), requestedAt);
-		inner.finish(reload, [entry], entry.names);
+		if (port === source) apply(parsed);
 	}
 
 	/** Use `next` as this tab's owner: introduce the tab, and hear only that owner from now on. */
@@ -1617,8 +1612,8 @@ export function createReplica(
 				case 'failed': {
 					const pending = replies.get(message.id);
 					replies.delete(message.id);
+					if (pending && message.at !== undefined) requestTimes.set(pending.signal, message.at);
 					if (message.t === 'reply') {
-						if (message.at !== undefined) requestTimes.set(message.reply, message.at);
 						if (message.validated) trust(message.reply);
 						if (message.kept && message.reply.ok) ownerKept(message.reply.value, message.at!);
 						pending?.resolve(message.reply);

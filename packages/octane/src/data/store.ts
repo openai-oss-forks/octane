@@ -261,7 +261,7 @@ export interface StoreInternals {
 	/**
 	 * Give a read a new confirmed value; `edited` keeps its load's age and sequence, for a value
 	 * changed in part, and otherwise it loaded `age` milliseconds ago, by the shared owner's
-	 * request that started at `requestedAt` where one read it.
+	 * request that started at `shared.at` where one read it.
 	 */
 	rebase(
 		entry: Entry,
@@ -269,7 +269,7 @@ export interface StoreInternals {
 		edited: boolean,
 		reload: Set<Entry>,
 		age?: number,
-		requestedAt?: number,
+		shared?: { at: number | undefined; seq: number },
 	): void;
 	/**
 	 * A read's confirmed value as its load returned it, and when it loaded; `null` while it
@@ -280,6 +280,8 @@ export interface StoreInternals {
 	onSeed(notify: (entry: Entry, wireKey: string) => void): void;
 	/** The entry a reply for this wire key belongs to. */
 	wireEntry(key: string): Entry | undefined;
+	/** Reserve a value's place before validating it, then apply it if it is still current. */
+	share(entry: Entry, requestedAt?: number): ((value: unknown) => void) | undefined;
 	/** Show a write another tab sent, without sending it. */
 	follow(operation: Operation): void;
 	operation(id: string): Operation | undefined;
@@ -397,6 +399,8 @@ export interface Entry {
 	attempt: number;
 	inflight: Promise<void> | null;
 	abort: AbortController | null;
+	/** The newest value another tab loaded while this request was in flight. */
+	shared: { value: unknown; at: number; seq: number } | null;
 	keepTimer: unknown | undefined;
 	expireTimer: unknown | undefined;
 	/** The newest provisional value of the load in flight. */
@@ -595,10 +599,10 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
 }
 
 /**
- * @internal When the shared owner's request behind a reply started. A replica
- * records it for each reply its owner gives it, and a load reads it from there.
+ * @internal When the shared owner started each request. The signal identifies
+ * the load even if it failed or another tab's value is still being validated.
  */
-export const requestTimes = new WeakMap<DataReply, number>();
+export const requestTimes = new WeakMap<AbortSignal, number>();
 
 /**
  * @internal Replies, previews and feed frames whose values the shared owner
@@ -1693,7 +1697,6 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		clearHostTimeout(entry.keepTimer);
 		entry.keepTimer = undefined;
 		const current = () => !retired && entry.attempt === attempt;
-		let requestedAt: number | undefined;
 		/** How many previews the attempt has sent, and which of them is shown. */
 		let sent = 0;
 		let shown = 0;
@@ -1718,6 +1721,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 						// An invalid preview shows nothing; the reply still decides the read.
 					}
 				};
+		let result: unknown;
+		let failed = false;
 		const done = request(
 			{ kind: 'read', name: read.name, input: wireInput(entry) },
 			abort.signal,
@@ -1725,26 +1730,34 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		)
 			.then((reply) => {
 				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
-				requestedAt = requestTimes.get(reply);
 				return ownerValidated(reply) ? reply.value : parse(read.output, reply.value);
 			})
 			.then(
 				(value) => {
 					settled = true;
-					if (!current()) return;
-					entry.preview = null;
-					adopt(entry, value, startedSeq, hostDateNow() - startedAt);
-					entry.requestedAt = requestedAt;
-					save(entry);
+					result = value;
 				},
 				(error) => {
 					settled = true;
-					if (!current()) return;
-					entry.preview = null;
-					entry.error = error;
+					failed = true;
+					result = error;
 				},
 			)
 			.then(() => {
+				if (!current()) return;
+				entry.preview = null;
+				const shared = entry.shared;
+				entry.shared = null;
+				const requestedAt = requestTimes.get(abort.signal);
+				// Compare the owner's request order, even when both tabs started in the same millisecond.
+				const newer = shared && shared.at > (requestedAt ?? startedAt) ? shared : null;
+				if (failed && !newer) entry.error = result;
+				else {
+					const age = hostDateNow() - (newer?.at ?? startedAt);
+					adopt(entry, newer ? newer.value : result, newer?.seq ?? startedSeq, Math.max(0, age));
+					entry.requestedAt = newer?.at ?? requestedAt;
+					save(entry);
+				}
 				if (!current()) return;
 				if (startup?.pending && entry.wanted === done) entry.wanted = startup.promise;
 				fly(entry, null);
@@ -1770,7 +1783,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	}
 
 	/** Discard any load or restore in flight; returns the attempt that supersedes it. */
-	function supersede(entry: Entry): number {
+	function supersede(entry: Entry, seq?: number): number {
 		if (typeof entry.storage === 'object') {
 			const retry =
 				!entry.hasBase &&
@@ -1780,9 +1793,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		stopStartup(entry);
 		entry.abort?.abort();
 		entry.abort = null;
+		entry.shared = null;
 		entry.preview = null;
 		fly(entry, null);
-		return (entry.attempt = ++sequence);
+		return (entry.attempt = seq ?? ++sequence);
 	}
 
 	/** Discard any load in flight, since it may predate the change, and reload if observed. */
@@ -1914,6 +1928,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			attempt: 0,
 			inflight: null,
 			abort: null,
+			shared: null,
 			keepTimer: undefined,
 			expireTimer: undefined,
 			preview: null,
@@ -2070,7 +2085,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const entry = entries.get(key);
 		if (entry) return entry;
 		for (const candidate of entries.values()) {
-			if (candidate.span && entryKey(candidate.read.name, wireInput(candidate)) === key) {
+			if (!candidate.span && !(candidate.abort && isView(candidate.read))) continue;
+			if (entryKey(candidate.read.name, wireInput(candidate)) === key) {
 				return candidate;
 			}
 		}
@@ -2345,6 +2361,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		for (const entry of entries.values()) {
 			stopStartup(entry);
 			entry.abort?.abort();
+			entry.shared = null;
 			clearHostTimeout(entry.keepTimer);
 			clearHostTimeout(entry.expireTimer);
 			entry.snapshot = null;
@@ -2534,16 +2551,18 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			if (value === null) deleteRecord(entity, id, reload);
 			else putRecord(entity, value, ++sequence, null, reload, true);
 		},
-		rebase(entry, value, edited, reload, age = 0, requestedAt) {
+		rebase(entry, value, edited, reload, age = 0, shared) {
+			let requestedAt = shared?.at;
 			if (edited) {
 				// The rest of the value is as old, and as stale, as before, and of the same request.
 				const { stale } = entry;
 				({ requestedAt } = entry);
+				entry.attempt = ++sequence;
 				adopt(entry, value, entry.baseSeq, hostDateNow() - entry.fetchedAt, reload);
 				entry.stale = stale;
 			} else {
-				supersede(entry);
-				adopt(entry, value, ++sequence, age, reload);
+				supersede(entry, shared?.seq);
+				adopt(entry, value, shared?.seq ?? ++sequence, age, reload);
 				idle(entry);
 			}
 			entry.requestedAt = requestedAt;
@@ -2562,6 +2581,29 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			seededHere = notify;
 		},
 		wireEntry,
+		share(entry, requestedAt) {
+			const at = requestedAt ?? hostDateNow();
+			const older = () => entry.hasBase && at < (entry.requestedAt ?? entry.fetchedAt);
+			if (older() || (entry.inflight && (!entry.abort || requestedAt === undefined))) return;
+			const signal = entry.abort?.signal;
+			const seq = ++sequence;
+			return (value) => {
+				if (retired || entries.get(entry.key) !== entry || entry.attempt > seq || older()) return;
+				// The load may have failed while this value validated, leaving no base to compare.
+				if (signal && at <= (requestTimes.get(signal) ?? 0)) return;
+				if (entry.inflight) {
+					if (entry.abort && requestedAt !== undefined && (!entry.shared || at > entry.shared.at))
+						entry.shared = { value, at, seq };
+					return;
+				}
+				const reload = new Set<Entry>();
+				this.rebase(entry, value, false, reload, Math.max(0, hostDateNow() - at), {
+					at: requestedAt,
+					seq,
+				});
+				this.finish(reload, [entry], entry.names);
+			};
+		},
 		follow(operation) {
 			operations.push(operation);
 			const { effect } = operation.write;

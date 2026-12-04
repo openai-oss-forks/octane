@@ -68,6 +68,7 @@ function tabs(
 	count: number,
 	feedListener?: Listener,
 	persist?: PersistOptions,
+	list: Parameters<typeof createReplica>[1]['contracts'] = contracts,
 ): DataStore[] {
 	const owner = createDataOwner({
 		transport,
@@ -77,7 +78,7 @@ function tabs(
 	return Array.from({ length: count }, () => {
 		const channel = new MessageChannel();
 		owner.connect(channel.port1);
-		const store = createReplica(channel.port2, { ...replicaOptions, persist });
+		const store = createReplica(channel.port2, { ...replicaOptions, persist, contracts: list });
 		closers.push(() => {
 			void store.retire();
 			channel.port1.close();
@@ -116,6 +117,113 @@ describe('octane/data owner and replicas', () => {
 		await vi.waitFor(() => expect(two()[0]!.title).toBe('Atoll'));
 		expect(server.log).toEqual(['list', 'list']);
 	});
+
+	const title = read({
+		name: 'title',
+		tags: ['books'],
+		output: schema<string>((value) => typeof value === 'string'),
+	});
+	/** Each request waits for the test to supply its reply. */
+	function heldTitles(contract = title) {
+		const requests: Array<PromiseWithResolvers<DataReply>> = [];
+		const [first, second] = tabs(
+			() => {
+				const request = Promise.withResolvers<DataReply>();
+				requests.push(request);
+				return request.promise;
+			},
+			2,
+			undefined,
+			undefined,
+			[contract],
+		);
+		return { first: first!, second: second!, requests };
+	}
+
+	it('shows both tabs the newer value when the first tab’s initial reply arrives last', async () => {
+		const { first, second, requests } = heldTitles();
+		const one = first.read(title);
+		const two = second.read(title);
+		const log: string[] = [];
+		const shown = (handle: ReadHandle<string>) => {
+			const { value, status } = handle.getSnapshot();
+			return value ?? status;
+		};
+		closers.push(one.subscribe(() => log.push(`Tab 1 shows ${shown(one)}`)));
+		await vi.waitFor(() => expect(requests).toHaveLength(1));
+		closers.push(two.subscribe(() => log.push(`Tab 2 shows ${shown(two)}`)));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+
+		requests[1]!.resolve({ ok: true, value: 'Atoll' });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toBe('Atoll'));
+		requests[0]!.resolve({ ok: true, value: 'Tides' });
+		await vi.waitFor(() => expect(one.getSnapshot().value).toBe('Atoll'));
+		expect(two.getSnapshot().value).toBe('Atoll');
+		expect(log).toEqual([
+			'Tab 1 shows pending',
+			'Tab 2 shows pending',
+			'Tab 2 shows Atoll',
+			'Tab 1 shows Atoll',
+		]);
+		expect(requests).toHaveLength(2);
+	});
+
+	it('keeps the last valid value from another tab when both surrounding requests fail', async () => {
+		const { first, second, requests } = heldTitles();
+		const older = first.prefetch(title, undefined);
+		await vi.waitFor(() => expect(requests).toHaveLength(1));
+		const two = second.read(title);
+		closers.push(two.subscribe(() => {}));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+		requests[1]!.resolve({ ok: true, value: 'Atoll' });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toBe('Atoll'));
+
+		const invalid = two.refresh();
+		await vi.waitFor(() => expect(requests).toHaveLength(3));
+		requests[2]!.resolve({ ok: true, value: 42 });
+		await invalid;
+		requests[0]!.reject(new Error('connection lost'));
+		await older;
+		expect(first.read(title).getSnapshot()).toMatchObject({ status: 'ready', value: 'Atoll' });
+		expect(two.getSnapshot().value).toBe('Atoll');
+	});
+
+	it.each(['refused', 'disconnected'])(
+		'keeps a newer error when an older value finishes validating later (%s)',
+		async (failure) => {
+			const release = Promise.withResolvers<void>();
+			const slow = read<string>({
+				name: title.name,
+				output: {
+					'~standard': {
+						...title.output['~standard'],
+						async validate(value) {
+							await release.promise;
+							return title.output['~standard'].validate(value);
+						},
+					},
+				},
+			});
+			const { first, second, requests } = heldTitles(slow);
+			const older = first.prefetch(slow, undefined);
+			await vi.waitFor(() => expect(requests).toHaveLength(1));
+			// The second tab is loading when the first value reaches it, but the owner
+			// finishes the first request before the second tab's message reaches it.
+			requests[0]!.resolve({ ok: true, value: 'Tides' });
+			const newer = second.prefetch(slow, undefined);
+			await vi.waitFor(() => expect(requests).toHaveLength(2));
+			if (failure === 'refused') requests[1]!.resolve({ ok: false, code: 'gone' });
+			else requests[1]!.reject(new Error('connection lost'));
+			await newer;
+			expect(second.read(slow).getSnapshot().status).toBe('error');
+			release.resolve();
+			await older;
+			expect(first.read(slow).getSnapshot().value).toBe('Tides');
+			expect(second.read(slow).getSnapshot().status).toBe('error');
+		},
+	);
 
 	it.each([
 		['read', todos, 0],
@@ -182,14 +290,12 @@ describe('octane/data owner and replicas', () => {
 			expect((await restored())[0]!.title).toBe('Atoll');
 			held[0]!();
 			await older;
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			// The older reply, finishing last, does not take the second tab back.
+			await vi.waitFor(() => expect(one()[0]!.title).toBe('Atoll'));
 			expect(two()[0]!.title).toBe('Atoll');
-			expect(one()[0]!.title).toBe('Tides');
-			// Nor does it take the cache back: the next session starts from the newer value.
+			// The next session starts from the same value.
 			expect((await restored())[0]!.title).toBe('Atoll');
 
-			// The first tab is not left behind: what it reloads next is the newest, and is saved.
+			// A later reload in the first tab is still saved.
 			hold = false;
 			server.rows[0]!.title = 'Reef';
 			const saved = committed;

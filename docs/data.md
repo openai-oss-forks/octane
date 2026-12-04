@@ -548,9 +548,10 @@ dependency that shows every edit at once is not built in.
   tab to recover the journal after a restart gets its entries. Signing out, or
   another account signing in, clears the cache. A replica uses its own
   `persist` only once it is a local store.
-- The cache keeps a read's value from the newest request the owner made for
-  it. A reply to an older request that lands later shows in the tab that asked
-  for it, and is not saved over the newer value.
+- When two tabs load the same read, the owner orders the requests by when it
+  starts them. If the newer request succeeds first, the tab waiting for the
+  older reply also gets the newer value. It does not need to reload. The
+  shared cache keeps the newer value too.
 - A read's value crosses to a tab once. Where the owner validated it, or the
   tab's output validator returns the value it was given, the tab tells the
   owner it validated and the owner saves its own copy; the tab sends the value back only where its
