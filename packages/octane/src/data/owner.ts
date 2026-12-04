@@ -65,6 +65,8 @@ import {
 	entryWireKey,
 	finished,
 	internals,
+	needsRecheck,
+	rememberRemoval,
 	requestTimes,
 	sharedFrames,
 	ownerValidated,
@@ -116,7 +118,8 @@ interface Connection {
 	receive: PortListener | null;
 	retryStart: boolean;
 	greeted: boolean;
-	effects: ReadonlySet<string> | undefined;
+	/** By write name, the entity it removes, if any. */
+	effects: ReadonlyMap<string, string | undefined> | undefined;
 	feedsThrough: number;
 	/** Messages already delivered while checking the account or sending missed changes. */
 	pending: ToOwner[] | null;
@@ -183,7 +186,7 @@ type ToOwner =
 	 */
 	| {
 			readonly t: 'hello';
-			readonly effects?: readonly string[];
+			readonly effects?: readonly (string | readonly [write: string, removes: string])[];
 			readonly account: string | undefined;
 			readonly identity: string;
 			/** The tab reads a message sent as JSON text, which an earlier one does not. */
@@ -206,6 +209,7 @@ type ToOwner =
 			readonly t: 'request';
 			readonly id: number;
 			readonly request: DataRequest;
+			readonly removedId?: string | undefined;
 			/** True requires a new request. A number identifies the shared change still awaiting a replacement. */
 			readonly fresh: boolean | number;
 			/** This reader cannot join a load already this old. */
@@ -308,6 +312,7 @@ type ToReplica =
 	/** Another replica loaded a read. */
 	| {
 			readonly t: 'value';
+			readonly removed?: RequestOrder['removed'];
 			readonly loadedAt?: number;
 			readonly scope?: string | undefined;
 			readonly name: string;
@@ -327,6 +332,7 @@ type ToReplica =
 	| (RequestOrder & {
 			readonly crossed?: string;
 			readonly t: 'outcome';
+			readonly name?: string;
 			readonly op: string;
 			readonly reply: DataReply | null;
 			readonly validated?: boolean;
@@ -359,6 +365,8 @@ interface Asking {
 	readonly scope: string;
 	readonly key: string;
 	excluded: WeakSet<OwnerPort> | undefined;
+	/** A deletion overtook this request. Its readers can share a recheck after it answers. */
+	removed: RequestOrder['removed'];
 	/** A custom selector can depend on the reply, so any tag could match. */
 	readonly tags: readonly string[] | null;
 	/** Order and wall time at dispatch. Only wall time measures age. */
@@ -1206,6 +1214,26 @@ export function createDataOwner(options: {
 		return changes.changed(asking.tags, asking.at);
 	}
 
+	// Compatible tabs can apply different effects for one write. Keep new tabs
+	// from joining an older read. Its existing readers can check the deleted IDs.
+	function markRemovals(from: Connection, write: string, at: number, id?: string) {
+		const mark = (name: string | undefined) => {
+			if (name === undefined) return;
+			for (const asking of flying) {
+				if (!asking.tags?.includes(name)) continue;
+				const keys =
+					id === undefined || name !== own ? true : rememberRemoval(asking.removed?.keys, name, id);
+				asking.removed = { at, keys };
+			}
+		};
+		const own = from.effects?.get(write);
+		mark(own);
+		for (const port of replicas) {
+			const other = connections.get(port)!.effects?.get(write);
+			if (other !== own) mark(other);
+		}
+	}
+
 	function sharedRead(
 		key: string,
 		scope: string,
@@ -1217,7 +1245,12 @@ export function createDataOwner(options: {
 		const shared = reading.get(key);
 		if (!shared) return;
 		const pending = asked.get(shared)!;
-		if (pending.scope !== scope || changed(pending) || (port && pending.excluded?.has(port)))
+		if (
+			pending.scope !== scope ||
+			pending.removed ||
+			changed(pending) ||
+			(port && pending.excluded?.has(port))
+		)
 			return;
 		// Only this reader needs newer work. An earlier queued reader can still join.
 		if (
@@ -1297,7 +1330,10 @@ export function createDataOwner(options: {
 					.then(
 						async (raw) => {
 							// Stamp before validation, which can finish after a later change.
+							if (serving !== grant) return;
 							const received = raw.ok ? stamp() : undefined;
+							if (received && flying.size)
+								markRemovals(from, payload.name, received, message.removedId);
 							const reply = await checkWrite(payload.name, raw);
 							if (serving !== grant) return;
 							const oldest = writing.values().next().value!.started;
@@ -1309,7 +1345,12 @@ export function createDataOwner(options: {
 							inOrder(() => {
 								if (from.port && replicas.has(from.port))
 									writeSender(payload.name, oldest, { t: 'reply', id, ...result })(from.port);
-								const send = writeSender(payload.name, oldest, { t: 'outcome', op, ...result });
+								const send = writeSender(payload.name, oldest, {
+									t: 'outcome',
+									op,
+									name: payload.name,
+									...result,
+								});
 								for (const port of replicas)
 									if (port !== from.port && serving === grant) send(port);
 							});
@@ -1335,6 +1376,7 @@ export function createDataOwner(options: {
 				key,
 				scope: selection,
 				excluded: undefined,
+				removed: undefined,
 				tags: receipt || payload.kind !== 'read' ? [] : scope && !scope.dynamic ? scope.tags : null,
 				at,
 				loadedAt,
@@ -1424,7 +1466,9 @@ export function createDataOwner(options: {
 							validated: validated.has(reply),
 						};
 						// Written once for them all; `exactBeside` holds a reply this owner proved with the input.
-						const send = sender(value, exactBeside.has(reply));
+						const send = asking.removed
+							? sender({ ...value, removed: asking.removed })
+							: sender(value, exactBeside.has(reply));
 						for (const port of replicas)
 							if (
 								!asking.excluded?.has(port) &&
@@ -1444,20 +1488,19 @@ export function createDataOwner(options: {
 		asking.waiting.push([from, id]);
 		asking.keep ||= !!keep;
 		if (asking.preview) post(from.port, { t: 'preview', id, ...asking.preview });
-		shared.then(
-			(reply) =>
-				post(from.port, {
-					t: 'reply',
-					id,
-					reply,
-					at,
-					// A cached journal receipt is immutable and can be read again at any age.
-					loadedAt: receipt ? hostDateNow() : asking.loadedAt,
-					kept: offerCopy(from, cacheKey, asking),
-					validated: validated.has(reply),
-				}),
-			fail,
-		);
+		shared.then((reply) => {
+			const result = {
+				t: 'reply' as const,
+				id,
+				reply,
+				at,
+				// A cached journal receipt is immutable and can be read again at any age.
+				loadedAt: receipt ? hostDateNow() : asking.loadedAt,
+				kept: offerCopy(from, cacheKey, asking),
+				validated: validated.has(reply),
+			};
+			post(from.port, asking.removed ? { ...result, removed: asking.removed } : result);
+		}, fail);
 	}
 
 	// An adapter can close the last member from inside a live notification.
@@ -1753,7 +1796,12 @@ export function createDataOwner(options: {
 	function greet(connection: Connection, message: Extract<ToOwner, { t: 'hello' }>): void {
 		if (connection.greeted || !connection.port) return;
 		connection.greeted = true;
-		if (message.effects) connection.effects = new Set(message.effects);
+		if (message.effects)
+			connection.effects = new Map(
+				message.effects.map((effect) =>
+					typeof effect === 'string' ? [effect, undefined] : effect,
+				),
+			);
 		if (message.text) readsText.add(connection.port);
 		// The first build served decides which builds share this owner.
 		if (identity === undefined) {
@@ -2068,6 +2116,10 @@ export function createReplica(
 				request,
 				fresh,
 				scope: receipt ? undefined : entry?.owner?.scope,
+				removedId:
+					request.kind === 'write' && byName.get(request.name)?.effect?.kind === 'remove'
+						? inner.operation(request.operationId!)?.entityId
+						: undefined,
 				expire: entry?.read.expire === Infinity ? undefined : entry?.read.expire,
 				receipt,
 				keep: saves,
@@ -2515,10 +2567,19 @@ export function createReplica(
 	};
 
 	/** Settle another replica's write the way it settled. */
-	async function outcome(op: string, reply: DataReply | null, receivedAt: number) {
+	async function outcome(op: string, reply: DataReply | null, receivedAt: number, name?: string) {
 		followed.delete(op);
 		const operation = inner.operation(op);
-		if (!operation || store.retired) return;
+		if (store.retired) return;
+		if (!operation) {
+			// A tab can join after the write was announced and already be validating
+			// an older view. Catch it up even though it had no optimistic edit.
+			const effect = name && byName.get(name)?.effect;
+			const at = reply?.ok && requestTimes.get(reply)?.at;
+			if (effect && effect.kind === 'remove' && at)
+				inner.invalidateFromOwner([effect.entity.name], at);
+			return;
+		}
 		if (reply === null) {
 			operation.status = 'uncertain';
 		} else if (!reply.ok) {
@@ -2599,12 +2660,14 @@ export function createReplica(
 		validated?: boolean,
 		scope?: string,
 		loadedAt?: number,
+		removed?: RequestOrder['removed'],
 	) {
 		const source = port;
 		const at = loadedAt ?? requestedAt ?? hostDateNow();
 		const entry = inner.wireEntry(entryKey(name, input), scope);
 		if (!entry || !canReceiveValue(entry, at) || store.retired) return;
 		const older = () =>
+			entry.owner!.removedAt > (removed?.at ?? requestedAt ?? 0) ||
 			inner.needsOwnRead(entry) ||
 			(entry.read.expire !== Infinity && hostDateNow() - at >= entry.read.expire) ||
 			(entry.hasBase &&
@@ -2628,6 +2691,7 @@ export function createReplica(
 			!canReceiveValue(entry, at) ||
 			inner.entries.get(entry.key) !== entry ||
 			older() ||
+			(removed && needsRecheck(entry, parsed, removed.keys)) ||
 			inner.changedAt(entry, parsed, since)
 		)
 			return;
@@ -2731,6 +2795,7 @@ export function createReplica(
 						message.validated,
 						message.scope,
 						message.loadedAt,
+						message.removed,
 					);
 					if (message.kept) {
 						const release = ownerKept(message.value, message.at!);
@@ -2748,7 +2813,7 @@ export function createReplica(
 					const receivedAt = hostDateNow();
 					rememberOrder(message);
 					if (message.validated) trust(message.reply);
-					inOrder(() => outcome(message.op, message.reply, receivedAt));
+					inOrder(() => outcome(message.op, message.reply, receivedAt, message.name));
 					break;
 				}
 				case 'settle':
@@ -2765,7 +2830,11 @@ export function createReplica(
 		next.start?.();
 		next.postMessage({
 			t: 'hello',
-			effects: [...byName.values()].filter((write) => write.effect).map((write) => write.name),
+			effects: [...byName.values()]
+				.filter((write) => write.effect)
+				.map(({ name, effect }) =>
+					effect?.kind === 'remove' ? ([name, effect.entity.name] as const) : name,
+				),
 			account: opened.get(next)?.account,
 			identity,
 			text: true,
@@ -2786,7 +2855,7 @@ export function createReplica(
  * sharedOwner includes this version in the worker name. Bump it whenever
  * either side needs a message or field that an older peer can omit or ignore.
  */
-const PROTOCOL = 12;
+const PROTOCOL = 13;
 const RETIRED: ToReplica = { t: 'retired' };
 /** What a persistence call answers when there is nothing: no entries to recover, no cursor, no value. */
 const nothing = (op: PersistOp) => (op === 'recover' ? [] : op === 'cursor' ? null : undefined);
