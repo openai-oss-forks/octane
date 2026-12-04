@@ -730,6 +730,113 @@ describe('octane/data persistent cache', () => {
 		await store.dispose();
 	});
 
+	it('prefetches a fresh restored value without keeping the live request alive', async () => {
+		const storage = memoryStorage();
+		const persist = cache(storage, 'ada');
+		const before = createDataStore({ persist, transport: async () => ({ ok: true, value: 7 }) });
+		await before.prefetch(count, undefined);
+		await vi.waitFor(() => expect(listPartitions(storage)).toHaveLength(1));
+		await before.dispose();
+
+		const live = Promise.withResolvers<DataReply>();
+		const transport = vi.fn<Transport>(() => live.promise);
+		const store = createDataStore({ persist, transport });
+		const contract = {
+			...count,
+			restore: 'concurrent' as const,
+			fresh: Infinity,
+			cancel: true,
+			keep: 10,
+		};
+		try {
+			const handle = store.read(contract);
+			const stop = handle.subscribe(() => {});
+			await vi.waitFor(() =>
+				expect(handle.getSnapshot()).toMatchObject({ value: 7, refreshing: true }),
+			);
+			const done = vi.fn();
+			void store.prefetch(contract, undefined).then(done);
+			await vi.waitFor(() => expect(done).toHaveBeenCalled());
+			stop();
+			expect(transport.mock.calls[0]![1].aborted).toBe(true);
+		} finally {
+			live.resolve({ ok: true, value: 8 });
+			await store.dispose();
+		}
+	});
+
+	it.each([
+		{ outcome: 'success', cached: false },
+		{ outcome: 'failure', cached: false },
+		{ outcome: 'failure', cached: true },
+	])(
+		'keeps the old cursor chain through a cached replacement until live $outcome (already restored: $cached)',
+		async ({ outcome, cached }) => {
+			const page = read({
+				name: 'page',
+				input: count.output,
+				output: schema<{ row: string; next?: number }>((v) => typeof v?.row === 'string'),
+				restore: 'concurrent',
+				fresh: Infinity,
+				cancel: true,
+			});
+			const storage = memoryStorage();
+			const persist = cache(storage, 'ada');
+			const before = createDataStore({
+				persist,
+				transport: async () => ({ ok: true, value: { row: 'cached' } }),
+			});
+			await before.prefetch(page, 3);
+			await vi.waitFor(() => expect(listPartitions(storage)).toHaveLength(1));
+			await before.dispose();
+
+			const live = Promise.withResolvers<DataReply>();
+			const transport = vi
+				.fn<Transport>(async () => ({ ok: true, value: { row: 'retried' } }))
+				.mockImplementationOnce(() => live.promise);
+			const store = createDataStore({ persist, transport });
+			try {
+				await store.publish(page, 1, { row: 'first', next: 2 });
+				await store.publish(page, 2, { row: 'second' });
+				const list = pages(store, page, 1, { rows: (p) => [p.row], next: (p) => p.next });
+				list.subscribe(() => {});
+				await list.loadMore();
+				const value = ['first', 'second'];
+				expect(list.getSnapshot().value).toEqual(value);
+				const replacement = store.read(page, 3);
+				const stop = cached ? replacement.subscribe(() => {}) : undefined;
+				const restored = () =>
+					vi.waitFor(() => expect(replacement.getSnapshot().value?.row).toBe('cached'));
+				if (cached) await restored();
+				receive(store, [{ read: page, input: 1, value: { row: 'changed', next: 3 } }]);
+				stop?.();
+				if (!cached) await restored();
+				expect(transport).toHaveBeenCalledTimes(1);
+				expect(transport.mock.calls[0]![1].aborted).toBe(false);
+				expect(list.getSnapshot()).toMatchObject({ value, refreshing: true });
+				const done = list.loadMore();
+				if (outcome === 'failure') {
+					const error = new Error('offline');
+					live.reject(error);
+					await done;
+					expect(list.getSnapshot()).toMatchObject({ value, error, more: true, refreshing: false });
+					await list.loadMore();
+				} else {
+					live.resolve({ ok: true, value: { row: 'live' } });
+					await done;
+				}
+				expect(list.getSnapshot()).toMatchObject({
+					value: ['changed', outcome === 'failure' ? 'retried' : 'live'],
+					error: undefined,
+					more: false,
+					refreshing: false,
+				});
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
 	it('can restore a cached value while a required live read is already running', async () => {
 		const storage = memoryStorage();
 		const before = createDataStore({
@@ -942,6 +1049,60 @@ describe('octane/data persistent cache', () => {
 		}
 	});
 
+	it('joins a page retry even after storage supplies a saved cursor', async () => {
+		const page = read({
+			name: 'page',
+			input: count.output,
+			output: count.output,
+			restore: 'concurrent',
+			fresh: Infinity,
+		});
+		const storage = memoryStorage();
+		const before = createDataStore({
+			persist: cache(storage, 'ada'),
+			transport: async () => ({ ok: true, value: 1 }),
+		});
+		await before.prefetch(page, 1);
+		await vi.waitFor(() => expect(listPartitions(storage)).toHaveLength(1));
+		await before.dispose();
+
+		const key = Promise.withResolvers<string>();
+		const live = Promise.withResolvers<DataReply>();
+		const offline = new Error('offline');
+		const transport = vi
+			.fn<Transport>(async () => ({ ok: true, value: 2 }))
+			.mockRejectedValueOnce(offline)
+			.mockImplementationOnce(() => live.promise);
+		const store = createDataStore({
+			transport,
+			persist: cache(storage, 'ada', { key: () => key.promise }),
+		});
+		try {
+			const list = pages(store, page, 1, { rows: (n) => [n], next: (n) => (n === 1 ? 2 : null) });
+			list.subscribe(() => {});
+			await vi.waitFor(() => expect(list.getSnapshot().error).toBe(offline));
+			const retry = list.loadMore();
+			await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(2));
+			key.resolve(KEY);
+			await vi.waitFor(() =>
+				expect(list.getSnapshot()).toMatchObject({ value: [1], error: offline, refreshing: true }),
+			);
+			const done = vi.fn(() => list.getSnapshot().value);
+			const joined = list.loadMore().then(done);
+			await saved();
+			expect(done).not.toHaveBeenCalled();
+			expect(transport).toHaveBeenCalledTimes(2);
+			live.resolve({ ok: true, value: 3 });
+			await retry;
+			expect(await joined).toEqual([3]);
+			expect(list.getSnapshot()).toMatchObject({ value: [3], error: undefined });
+		} finally {
+			key.resolve(KEY);
+			live.resolve({ ok: true, value: 3 });
+			await store.dispose();
+		}
+	});
+
 	it('retries live refresh without dropping a concurrent restore after failure', async () => {
 		const storage = memoryStorage();
 		const before = createDataStore({
@@ -1012,9 +1173,17 @@ describe('octane/data persistent cache', () => {
 			cancel: true,
 			restore: 'concurrent',
 		});
+		const committed = Promise.withResolvers<void>();
+		const saving: PersistentStorage = {
+			...storage,
+			async commit(partition, put, remove) {
+				await storage.commit(partition, put, remove);
+				if (put.some((item) => item.value !== undefined)) committed.resolve();
+			},
+		};
 		const store = createDataStore({
 			transport,
-			persist: cache(storage, 'ada', { key: () => key.promise }),
+			persist: cache(saving, 'ada', { key: () => key.promise }),
 		});
 		const handle = store.read(contract);
 		const stop = handle.subscribe(() => {});
@@ -1031,7 +1200,7 @@ describe('octane/data persistent cache', () => {
 		expect(handle.getSnapshot().value).toEqual([]);
 		expect(transport).toHaveBeenCalledTimes(2);
 		key.resolve(KEY);
-		await saved();
+		await committed.promise;
 		await store.dispose();
 		const reopened = createDataStore({ transport, persist: cache(storage, 'ada') });
 		expect((await value<Book[]>(reopened, shelf)).value).toEqual([]);
