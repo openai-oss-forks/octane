@@ -601,8 +601,10 @@ export function createDataOwner(options: {
 					for (const waiting of held.keys()) if (waiting <= at) held.delete(waiting);
 					if (held.size === 0) kept.delete(key);
 				}
-				// A reply to an older request can land after a newer one's value was saved.
-				if (at < (newestSaved.get(key) ?? 0)) return;
+				// Another tab may already have saved this reply, even if validation
+				// returned a copy. Edits and changes to views can share its time.
+				const newest = newestSaved.get(key) ?? 0;
+				if (at < newest || (at === newest && saving?.original)) return;
 				newestSaved.set(key, at);
 			}
 			return (saves.set(key, saving), p.mark(key));
@@ -1275,7 +1277,7 @@ export function createReplica(
 			if (saving === undefined) continue;
 			const value = saving?.stored.value;
 			const at = typeof value === 'object' && value !== null ? kept.get(value) : undefined;
-			if (at === undefined || at !== saving!.requestedAt) {
+			if (at === undefined || at !== saving!.requestedAt || !saving!.original) {
 				send({ t: 'persist', id: 0, op: 'save', args: [key, saving] });
 				continue;
 			}

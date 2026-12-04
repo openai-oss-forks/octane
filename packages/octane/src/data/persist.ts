@@ -194,6 +194,8 @@ export type Saving = {
 	 * that shares one. The owner keeps the value of the newest.
 	 */
 	readonly requestedAt?: number | undefined;
+	/** The unedited reply, which another tab may already have saved for this request. */
+	readonly original?: boolean;
 };
 
 export interface Persistence {

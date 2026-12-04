@@ -345,6 +345,8 @@ interface Span {
 	reloaded: boolean;
 	/** Whether the view's last evaluation found rows past its window, or the span goes on past its rows. */
 	more: boolean;
+	/** Once the view changes, even a return to its original rows must reach the cache. */
+	edited?: boolean;
 	/**
 	 * The view's index into the shared records: every confirmed record within
 	 * the span, by ID. Evaluating the view reads these and the records pending
@@ -377,6 +379,8 @@ export interface Entry {
 	readonly read: Read<any, any>;
 	readonly input: unknown;
 	readonly key: string;
+	/** A view asks for a wider window than its input. Compute that key only if another reply needs it. */
+	wireKey: string | undefined;
 	readonly subscribers: Set<() => void>;
 	/** Subscribers that retain the entry and receive updates without requesting a load. */
 	paused: number;
@@ -400,7 +404,7 @@ export interface Entry {
 	inflight: Promise<void> | null;
 	abort: AbortController | null;
 	/** The newest value another tab loaded while this request was in flight. */
-	shared: { value: unknown; at: number; seq: number } | null;
+	shared: { value: unknown; at: number } | null;
 	keepTimer: unknown | undefined;
 	expireTimer: unknown | undefined;
 	/** The newest provisional value of the load in flight. */
@@ -502,6 +506,12 @@ function wireInput(entry: Entry): unknown {
 	return { ...(entry.input as object), offset: start, limit: count };
 }
 
+function wireKey(entry: Entry): string {
+	return isView(entry.read)
+		? (entry.wireKey ??= entryKey(entry.read.name, wireInput(entry)))
+		: entry.key;
+}
+
 /** Whether two rows show the same fields, so an unchanged view keeps its array. */
 function sameRow(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
@@ -511,7 +521,7 @@ function sameRow(a: unknown, b: unknown): boolean {
 	return keys.every((key) => Object.is((a as any)[key], (b as any)[key]));
 }
 
-/** Compare confirmed read outputs only when a bundled refresh and a newer full value raced. */
+/** Compare values from competing requests, including copies with nested fields. */
 function sameWireValue(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
 	try {
@@ -700,8 +710,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	const inflight = new Set<Entry>();
 	/** Reads a change to a shared record or an edit has reached, until `commitReached` commits them. */
 	const reached = new Set<Entry>();
-	/** The store sequence of the last change `finish` applied to each entity. */
+	/** The latest change to each entity that can overtake a write's bundled refresh. */
 	const touched = new Map<string, number>();
+	/** Writes and feed events can affect even a row the table has never held. */
+	const recordEdits = new Map<string, number>();
+	/** A view can leave out a previously held row. Only a missing row needs this check. */
+	const lastDrop = new Map<string, number>();
 	let operations: Operation[] = [];
 	let sequence = 0;
 	let retired = false;
@@ -758,14 +772,33 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		if (!entry.read.persist) return undefined;
 		if (!entry.hasBase) return null;
 		const { span } = entry;
+		const rows = span && confirmedRows(entry);
+		if (span && rows && !span.edited && entry.requestedAt !== undefined) {
+			// Another view may already have held newer records when this reply arrived.
+			const original = entry.base as unknown[];
+			span.edited =
+				rows.length !== original.length ||
+				rows.some((row, i) => !sameRow(row, original[i]) && !sameWireValue(row, original[i]));
+		}
 		const stored: Stored = {
-			value: span ? confirmedRows(entry) : entry.base,
+			value: rows ?? entry.base,
 			savedAt: entry.fetchedAt,
 			stale: entry.stale,
 			span: span && { start: span.start, first: span.first, last: span.last },
 			tags: [...entry.tags, ...entry.names],
 		};
-		return { stored, read: persistedRead(entry.read), requestedAt: entry.requestedAt };
+		return {
+			stored,
+			read: persistedRead(entry.read),
+			requestedAt: entry.requestedAt,
+			// A partial edit advances the attempt but keeps the base's sequence.
+			// A view can also change through a different read of its records.
+			original:
+				entry.requestedAt !== undefined &&
+				!entry.stale &&
+				entry.baseSeq === entry.attempt &&
+				!span?.edited,
+		};
 	}
 
 	/** Save an entry once its confirmed value changes; a view's change is every view's of its entity. */
@@ -890,9 +923,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		saveJoined(entity.name, id);
 		const moved = old !== undefined || created;
 		for (const entry of viewEntries(entity.name)) {
-			const { rows, start } = entry.span!;
-			if (inSpan(entry, value)) rows.set(id, value);
-			else rows.delete(id);
+			const span = entry.span!;
+			const { rows, start } = span;
+			if (inSpan(entry, value)) {
+				if (source !== entry && rows.get(id) !== value) span.edited = true;
+				rows.set(id, value);
+			} else if (rows.delete(id)) span.edited = true;
 			if (source === null) persisted?.mark(entry.key);
 			if (!moved || entry === source || start === 0 || seq < entry.baseSeq) continue;
 			if ((old !== undefined && above(entry, old.value)) !== above(entry, value)) {
@@ -902,11 +938,13 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	}
 
 	/** Delete a record from the shared table and from every view's index. */
-	function dropRecord(name: string, id: string): void {
+	function dropRecord(name: string, id: string, seq: number): void {
+		if (seq > (lastDrop.get(name) ?? 0)) lastDrop.set(name, seq);
 		records.get(name)!.delete(id);
 		reach(name, id);
 		saveJoined(name, id);
-		for (const entry of viewEntries(name)) entry.span!.rows.delete(id);
+		for (const entry of viewEntries(name))
+			if (entry.span!.rows.delete(id)) entry.span!.edited = true;
 	}
 
 	/**
@@ -923,7 +961,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	/** Save again the views holding a row that points at a record whose confirmed copy changed. */
 	function saveJoined(name: string, id: string): void {
 		if (persisted)
-			for (const entry of selectors(`${name}\n${id}`, joining)) persisted.mark(entry.key);
+			for (const entry of selectors(`${name}\n${id}`, joining)) {
+				entry.span!.edited = true;
+				persisted.mark(entry.key);
+			}
 	}
 
 	/** Reach the reads an edit can show in. An edit to a record not yet confirmed shows in its entity's lists. */
@@ -986,7 +1027,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		entry.related = related;
 	}
 
-	/** An entry's attempt, where a change `finish` applied to an entity it selects counts as one. */
+	/** An entry's attempt, including changes to its entities that can overtake a bundled refresh. */
 	function attemptOf(entry: Entry): number {
 		let { attempt } = entry;
 		if (touched.size > 0)
@@ -1000,11 +1041,36 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		else inflight.delete(entry);
 	}
 
+	/** A newer copy from another view only conflicts if the two replies disagree. */
+	function crossedChange(entry: Entry, value: unknown, since: number): boolean {
+		let matching: Set<StoredRecord> | undefined;
+		for (const { entity, source } of selections(entry.read, value)) {
+			if ((recordEdits.get(entity.name) ?? 0) > since) return true;
+			const table = records.get(entity.name);
+			if (!table) continue;
+			const missing = lastDrop.get(entity.name) ?? 0;
+			for (const row of Array.isArray(source) ? source : [source]) {
+				const current = table.get(entity.id(row));
+				if ((current?.seq ?? missing) <= since) continue;
+				if (!current || (!sameRow(current.value, row) && !sameWireValue(current.value, row)))
+					return true;
+				(matching ??= new Set()).add(current);
+			}
+		}
+		// The other tab's reply can also omit a row another load added to this view.
+		if (isView(entry.read)) {
+			const { of, where } = entry.read.view;
+			for (const row of records.get(of.name)?.values() ?? [])
+				if (row.seq > since && !matching?.has(row) && where(row.value, entry.input)) return true;
+		}
+		return false;
+	}
+
 	/** Delete a record a confirmed write removed; views that counted it above their span reload. */
 	function deleteRecord(entity: Entity<any>, id: string, reload: Set<Entry>): void {
 		const old = records.get(entity.name)?.get(id);
 		if (!old) return;
-		dropRecord(entity.name, id);
+		dropRecord(entity.name, id, sequence);
 		for (const entry of viewEntries(entity.name)) {
 			persisted?.mark(entry.key);
 			if (entry.span!.start > 0 && above(entry, old.value)) reload.add(entry);
@@ -1300,6 +1366,16 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		for (const entry of reload) if (entries.get(entry.key) === entry) invalidateEntry(entry);
 	}
 
+	function finishChanges(
+		reload: Set<Entry>,
+		changed: readonly Entry[],
+		names: ReadonlySet<string>,
+	): void {
+		reloadAll(reload);
+		for (const name of names) touched.set(name, ++sequence);
+		commitReached(changed);
+	}
+
 	/** Drop the confirmed value, so every later reader loads a new one. */
 	function forget(entry: Entry): void {
 		clearHostTimeout(entry.expireTimer);
@@ -1412,7 +1488,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				for (const other of viewEntries(of.name)) {
 					if (other !== entry && other.span!.rows.has(id)) later.add(other);
 				}
-				dropRecord(of.name, id);
+				dropRecord(of.name, id, startedSeq);
 			}
 			index(entry);
 			if (!reload) reloadAll(later);
@@ -1517,7 +1593,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			seedsStale ||
 			(invalidated !== undefined && affects(entry, invalidated));
 		save(entry);
-		seededHere?.(entry, entryKey(entry.read.name, wireInput(entry)));
+		seededHere?.(entry, wireKey(entry));
 		// A seed is adopted while a render asks for its read.
 		if (reload.size > 0) queueMicrotask(() => !retired && reloadAll(reload));
 	}
@@ -1723,7 +1799,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				};
 		let result: unknown;
 		let failed = false;
-		const done = request(
+		const done: Promise<void> = request(
 			{ kind: 'read', name: read.name, input: wireInput(entry) },
 			abort.signal,
 			preview,
@@ -1750,11 +1826,19 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				entry.shared = null;
 				const requestedAt = requestTimes.get(abort.signal);
 				// Compare the owner's request order, even when both tabs started in the same millisecond.
-				const newer = shared && shared.at > (requestedAt ?? startedAt) ? shared : null;
+				const newer =
+					shared && requestedAt !== undefined && shared.at > requestedAt ? shared : null;
+				if (newer && crossedChange(entry, newer.value, startedSeq)) {
+					const pinned = entry.wanted === done;
+					supersede(entry);
+					const retry = load(entry);
+					if (pinned) entry.wanted = retry;
+					return retry;
+				}
 				if (failed && !newer) entry.error = result;
 				else {
 					const age = hostDateNow() - (newer?.at ?? startedAt);
-					adopt(entry, newer ? newer.value : result, newer?.seq ?? startedSeq, Math.max(0, age));
+					adopt(entry, newer ? newer.value : result, startedSeq, Math.max(0, age));
 					entry.requestedAt = newer?.at ?? requestedAt;
 					save(entry);
 				}
@@ -1867,6 +1951,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			read,
 			input,
 			key,
+			wireKey: undefined,
 			subscribers: new Set(),
 			paused: 0,
 			handle: {
@@ -1999,6 +2084,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const reload = new Set<Entry>();
 		const { effect } = write;
 		let local = false;
+		if (effect) recordEdits.set(effect.entity.name, operation.settledSeq);
 		if (effect?.kind === 'remove') {
 			deleteRecord(effect.entity, operation.entityId, reload);
 			local = true;
@@ -2083,12 +2169,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	/** The entry a reply for `key` belongs to: the read, or a view that asked for that window with its margin. */
 	function wireEntry(key: string): Entry | undefined {
 		const entry = entries.get(key);
-		if (entry) return entry;
+		// A view's displayed window can equal a different view's requested window.
+		if (entry && wireKey(entry) === key) return entry;
 		for (const candidate of entries.values()) {
 			if (!candidate.span && !(candidate.abort && isView(candidate.read))) continue;
-			if (entryKey(candidate.read.name, wireInput(candidate)) === key) {
-				return candidate;
-			}
+			if (wireKey(candidate) === key) return candidate;
 		}
 		return undefined;
 	}
@@ -2586,22 +2671,25 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const older = () => entry.hasBase && at < (entry.requestedAt ?? entry.fetchedAt);
 			if (older() || (entry.inflight && (!entry.abort || requestedAt === undefined))) return;
 			const signal = entry.abort?.signal;
+			const startedSeq = entry.attempt;
 			const seq = ++sequence;
 			return (value) => {
 				if (retired || entries.get(entry.key) !== entry || entry.attempt > seq || older()) return;
-				// The load may have failed while this value validated, leaving no base to compare.
-				if (signal && at <= (requestTimes.get(signal) ?? 0)) return;
 				if (entry.inflight) {
 					if (entry.abort && requestedAt !== undefined && (!entry.shared || at > entry.shared.at))
-						entry.shared = { value, at, seq };
+						entry.shared = { value, at };
 					return;
 				}
+				// A failure may leave no base to compare. Older owners omit its time,
+				// in which case we cannot establish that this value supersedes it.
+				if (signal && at <= (requestTimes.get(signal) ?? Infinity)) return;
+				if (signal && crossedChange(entry, value, startedSeq)) return invalidateEntry(entry);
 				const reload = new Set<Entry>();
 				this.rebase(entry, value, false, reload, Math.max(0, hostDateNow() - at), {
 					at: requestedAt,
 					seq,
 				});
-				this.finish(reload, [entry], entry.names);
+				finishChanges(reload, [entry], entry.names);
 			};
 		},
 		follow(operation) {
@@ -2656,12 +2744,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			for (const entry of entries.values()) for (const notify of [...entry.subscribers]) notify();
 		},
 		finish(reload, changed, names) {
-			reloadAll(reload);
-			// A pending reply can introduce a row this event already removed from the server,
-			// even if the current read or view has never held that row, so a reply that
-			// predates the change is overtaken. In-flight reads have already restarted.
-			for (const name of names) touched.set(name, ++sequence);
-			commitReached(changed);
+			// An event can remove a row that a shared reply is still validating.
+			// Record it before starting any replacement loads.
+			for (const name of names) recordEdits.set(name, ++sequence);
+			finishChanges(reload, changed, names);
 		},
 	});
 	return store;
