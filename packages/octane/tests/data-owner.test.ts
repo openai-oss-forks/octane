@@ -14,12 +14,14 @@ import {
 	createReplica,
 	DataRetiredError,
 	DataUncertainError,
+	entity,
 	listen,
 	memoryStorage,
 	read,
 	serveDataOwner,
 	sharedOwner,
 	feed,
+	view,
 	write,
 	type DataOwner,
 	type DataReply,
@@ -68,6 +70,7 @@ function tabs(
 	count: number,
 	feedListener?: Listener,
 	persist?: PersistOptions,
+	list: Parameters<typeof createReplica>[1]['contracts'] = contracts,
 ): DataStore[] {
 	const owner = createDataOwner({
 		transport,
@@ -77,7 +80,7 @@ function tabs(
 	return Array.from({ length: count }, () => {
 		const channel = new MessageChannel();
 		owner.connect(channel.port1);
-		const store = createReplica(channel.port2, { ...replicaOptions, persist });
+		const store = createReplica(channel.port2, { ...replicaOptions, persist, contracts: list });
 		closers.push(() => {
 			void store.retire();
 			channel.port1.close();
@@ -117,6 +120,564 @@ describe('octane/data owner and replicas', () => {
 		expect(server.log).toEqual(['list', 'list']);
 	});
 
+	const title = read({
+		name: 'title',
+		tags: ['books'],
+		output: schema<string>((value) => typeof value === 'string'),
+	});
+	/** Each request waits for the test to supply its reply. */
+	function heldReads(list: Parameters<typeof tabs>[4] = [title]) {
+		const requests: Array<PromiseWithResolvers<DataReply>> = [];
+		const [first, second] = tabs(
+			() => {
+				const request = Promise.withResolvers<DataReply>();
+				requests.push(request);
+				return request.promise;
+			},
+			2,
+			undefined,
+			undefined,
+			list,
+		);
+		return { first: first!, second: second!, requests };
+	}
+
+	it('shows both tabs the newer value when the first tab’s initial reply arrives last', async () => {
+		const { first, second, requests } = heldReads();
+		const one = first.read(title);
+		const two = second.read(title);
+		const log: string[] = [];
+		const shown = (handle: ReadHandle<string>) => {
+			const { value, status } = handle.getSnapshot();
+			return value ?? status;
+		};
+		closers.push(one.subscribe(() => log.push(`Tab 1 shows ${shown(one)}`)));
+		await vi.waitFor(() => expect(requests).toHaveLength(1));
+		closers.push(two.subscribe(() => log.push(`Tab 2 shows ${shown(two)}`)));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+
+		requests[1]!.resolve({ ok: true, value: 'Atoll' });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toBe('Atoll'));
+		requests[0]!.resolve({ ok: true, value: 'Tides' });
+		await vi.waitFor(() => expect(one.getSnapshot().value).toBe('Atoll'));
+		expect(two.getSnapshot().value).toBe('Atoll');
+		expect(log).toEqual([
+			'Tab 1 shows pending',
+			'Tab 2 shows pending',
+			'Tab 2 shows Atoll',
+			'Tab 1 shows Atoll',
+		]);
+		expect(requests).toHaveLength(2);
+	});
+
+	it('keeps the last valid value from another tab when both surrounding requests fail', async () => {
+		const { first, second, requests } = heldReads();
+		const older = first.prefetch(title, undefined);
+		await vi.waitFor(() => expect(requests).toHaveLength(1));
+		const two = second.read(title);
+		closers.push(two.subscribe(() => {}));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+		requests[1]!.resolve({ ok: true, value: 'Atoll' });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toBe('Atoll'));
+
+		const invalid = two.refresh();
+		await vi.waitFor(() => expect(requests).toHaveLength(3));
+		requests[2]!.resolve({ ok: true, value: 42 });
+		await invalid;
+		requests[0]!.reject(new Error('connection lost'));
+		await older;
+		expect(first.read(title).getSnapshot()).toMatchObject({ status: 'ready', value: 'Atoll' });
+		expect(two.getSnapshot().value).toBe('Atoll');
+	});
+
+	it.each(['refused', 'disconnected'])(
+		'keeps a newer error when an older value finishes validating later (%s)',
+		async (failure) => {
+			const release = Promise.withResolvers<void>();
+			const slow = read<string>({
+				name: title.name,
+				output: {
+					'~standard': {
+						...title.output['~standard'],
+						async validate(value) {
+							await release.promise;
+							return title.output['~standard'].validate(value);
+						},
+					},
+				},
+			});
+			const { first, second, requests } = heldReads([slow]);
+			const older = first.prefetch(slow, undefined);
+			await vi.waitFor(() => expect(requests).toHaveLength(1));
+			// The second tab is loading when the first value reaches it, but the owner
+			// finishes the first request before the second tab's message reaches it.
+			requests[0]!.resolve({ ok: true, value: 'Tides' });
+			const newer = second.prefetch(slow, undefined);
+			await vi.waitFor(() => expect(requests).toHaveLength(2));
+			if (failure === 'refused') requests[1]!.resolve({ ok: false, code: 'gone' });
+			else requests[1]!.reject(new Error('connection lost'));
+			await newer;
+			expect(second.read(slow).getSnapshot().status).toBe('error');
+			release.resolve();
+			await older;
+			expect(first.read(slow).getSnapshot().value).toBe('Tides');
+			expect(second.read(slow).getSnapshot().status).toBe('error');
+		},
+	);
+
+	it.each([
+		['an edit', false],
+		['an edit', true],
+		['a removal', false],
+		['a read through another view', false],
+		['an earlier edit', false],
+		['an unrelated write', false],
+	] as const)(
+		'checks the shared view against %s during overlapping reads (slow validation: %s)',
+		async (change, slow) => {
+			const release = Promise.withResolvers<void>();
+			const output = todoPages.output['~standard'];
+			const pages = {
+				...todoPages,
+				output: {
+					'~standard': {
+						...output,
+						validate(value: unknown) {
+							const parsed = output.validate(value);
+							return slow && (value as TodoItem[])[0]?.title === 'Atoll'
+								? release.promise.then(() => parsed)
+								: parsed;
+						},
+					},
+				},
+			};
+			const other = { ...todoPages, name: 'other' };
+			const rename = write({ name: 'rename', input: Todo.one, output: Todo.one, patches: Todo });
+			const unrelated = write({ name: 'bookmark', input: title.output });
+			const item = (title: string) => ({ id: 'a', title, done: false });
+			let rows = change === 'a removal' ? [] : [item('Tides')];
+			let reads: number | undefined;
+			const held: Array<() => void> = [];
+			const [first, second] = tabs(
+				async (request) => {
+					if (request.kind === 'write') {
+						if (request.name === rename.name) rows = [request.input as TodoItem];
+						if (request.name === removeTodo.name) rows = [];
+						return { ok: true, value: request.input };
+					}
+					const value = rows;
+					if (request.name === pages.name && reads !== undefined && ++reads <= 2)
+						await new Promise<void>((resolve) => held.push(resolve));
+					return { ok: true, value };
+				},
+				2,
+				undefined,
+				undefined,
+				[pages, other, rename, removeTodo, unrelated],
+			);
+			const one = first!.read(pages, undefined);
+			const two = second!.read(pages, undefined);
+			await observed(one);
+			await observed(two);
+			reads = 0;
+			const edit = async () => {
+				await first!.write(rename, item('Reef'));
+				await vi.waitFor(() => expect(two.getSnapshot().value).toEqual(rows));
+			};
+			const older = one.refresh();
+			await vi.waitFor(() => expect(held).toHaveLength(1));
+			if (change === 'an earlier edit') await edit();
+			rows = [item('Atoll')];
+			const newer = two.refresh();
+			await vi.waitFor(() => expect(held).toHaveLength(2));
+			if (change === 'an edit') await edit();
+			if (change === 'a read through another view') {
+				rows = [item('Reef')];
+				await first!.prefetch(other, undefined);
+			}
+			if (change === 'an earlier edit' || change === 'an unrelated write')
+				await first!.write(unrelated, 'other');
+			held[1]!();
+			if (!slow) await newer;
+			const shownAfterRemoval: TodoItem[] = [];
+			if (change === 'a removal') {
+				await first!.write(removeTodo, { id: 'a' });
+				await vi.waitFor(() => expect(two.getSnapshot().value).toEqual([]));
+				closers.unshift(
+					one.subscribe(() => shownAfterRemoval.push(...(one.getSnapshot().value ?? []))),
+				);
+			}
+			held[0]!();
+			await older;
+			release.resolve();
+			await newer;
+			await vi.waitFor(() => {
+				for (const handle of [one, two])
+					expect(handle.getSnapshot()).toMatchObject({
+						status: 'ready',
+						refreshing: false,
+						error: undefined,
+						value: rows,
+					});
+			});
+			expect(reads).toBe(change === 'an unrelated write' ? 2 : 3);
+			expect(shownAfterRemoval).toEqual([]);
+		},
+	);
+
+	it.each(['a', 'b'])('shares joined rows across both windows (was %s)', async (previous) => {
+		const User = entity(
+			'user',
+			schema<{ id: string }>((value) => typeof value?.id === 'string'),
+		);
+		const Book = entity(
+			'book',
+			schema<{ id: string; userId: string }>(
+				(value) => typeof value?.id === 'string' && typeof value.userId === 'string',
+			),
+		);
+		const pages = view({
+			name: 'books',
+			of: Book,
+			with: { user: [User, 'userId'] },
+			order: [['id', 'asc']],
+			limit: 2,
+			tags: ['books'],
+		});
+		const { first, second, requests } = heldReads([pages]);
+		const input = { offset: 0, limit: 2 };
+		const one = first.read(pages);
+		const explicit = first.read(pages, input);
+		const two = second.read(pages, input);
+		closers.push(
+			one.subscribe(() => {}),
+			explicit.subscribe(() => {}),
+		);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+		closers.push(two.subscribe(() => {}));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(3));
+		const books = (id: string) => [{ id, userId: 'x', user: { id: 'x' } }];
+		requests[2]!.resolve({ ok: true, value: books('a') });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toEqual(books('a')));
+		requests[1]!.resolve({ ok: true, value: books(previous) });
+		await vi.waitFor(() => expect(explicit.getSnapshot().status).toBe('ready'));
+		requests[0]!.resolve({ ok: true, value: books(previous) });
+		await vi.waitFor(() => {
+			for (const handle of [one, explicit, two])
+				expect(handle.getSnapshot()).toMatchObject({
+					status: 'ready',
+					refreshing: false,
+					value: books('a'),
+					more: false,
+				});
+		});
+		expect(requests).toHaveLength(3);
+	});
+
+	it.each([
+		[0, 40],
+		[40, 0],
+	])(
+		'shares adjacent pages at offsets %i and %i without reloading',
+		async (firstOffset, secondOffset) => {
+			const pages = { ...todoPages, tags: ['books'] };
+			const rows = Array.from({ length: 100 }, (_, i) => ({
+				id: String(i),
+				title: String(i).padStart(2, '0'),
+				done: false,
+			}));
+			const held = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			let reads = 0;
+			const [first, second] = tabs(
+				async (request) => {
+					const { offset, limit } = request.input as { offset: number; limit: number };
+					await held[reads++]?.promise;
+					return { ok: true, value: rows.slice(offset, offset + limit) };
+				},
+				2,
+				undefined,
+				undefined,
+				[pages],
+			);
+			const offsets = [firstOffset, secondOffset];
+			const windows = (tab: DataStore) =>
+				offsets.map((offset) => tab.read(pages, { offset, limit: 40 }));
+			const one = windows(first!);
+			const two = windows(second!);
+			for (const page of one) closers.push(page.subscribe(() => {}));
+			await vi.waitFor(() => expect(reads).toBe(2));
+			for (const page of two) closers.push(page.subscribe(() => {}));
+			second!.invalidate(['books']);
+			await vi.waitFor(() =>
+				expect(two.map((page) => page.getSnapshot().status)).toEqual(['ready', 'ready']),
+			);
+			// Settle the later request first so the other page sees its newer records.
+			for (const i of [1, 0]) {
+				held[i]!.resolve();
+				await vi.waitFor(() => expect(one[i]!.getSnapshot().status).toBe('ready'));
+			}
+			for (const [i, offset] of offsets.entries()) {
+				for (const page of [one[i]!, two[i]!])
+					expect(page.getSnapshot()).toMatchObject({
+						status: 'ready',
+						refreshing: false,
+						value: rows.slice(offset, offset + 40),
+						more: true,
+					});
+			}
+			expect(reads).toBe(4);
+		},
+	);
+
+	it('shares a view only with the window that asked for those rows', async () => {
+		const server = createServer();
+		for (let i = 1; i <= 22; i++)
+			server.rows.push({ id: String(i), title: `Volume ${i}`, done: false });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hold = false;
+		const [first, second] = tabs(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			if (hold) {
+				hold = false;
+				started.resolve();
+				await release.promise;
+			}
+			return reply;
+		}, 2);
+		// The one-row window asks for 22 rows with its margin. The window
+		// showing 22 needs the next row too, so it can report that more follow.
+		const small = { offset: 0, limit: 1 };
+		const large = { offset: 0, limit: 22 };
+		const shown = await observed(first!.read(todoPages, small));
+		hold = true;
+		const older = first!.prefetch(todoPages, large);
+		await started.promise;
+		server.rows[0]!.title = 'Atoll';
+		await second!.prefetch(todoPages, small);
+		release.resolve();
+		await older;
+		const snapshot = first!.read(todoPages, large).getSnapshot();
+		expect(snapshot.value).toHaveLength(22);
+		expect(snapshot.more).toBe(true);
+		expect(shown()[0]!.title).toBe('Atoll');
+		expect(server.log).toHaveLength(3);
+	});
+
+	it.each([
+		['disjoint views', false],
+		['disjoint views', true],
+		['disjoint views after one edit', false],
+		['disjoint views when a row disappears', false],
+		['disjoint views when a row disappears', true],
+		['overlapping views with an identical row', false],
+		['overlapping views with an identical row', true],
+	] as const)('shares %s (slow validation: %s)', async (scenario, slow) => {
+		const omitSecond = scenario === 'disjoint views when a row disappears';
+		const shared =
+			scenario === 'overlapping views with an identical row'
+				? [{ id: 'both', title: 'Work', done: false, labels: ['urgent'] }]
+				: [];
+		const list = view({
+			name: 'tasks',
+			of: Todo,
+			input: schema<{ id: string }>((value) => typeof value?.id === 'string'),
+			where: (row, input) => row.id === input.id || row.id === 'both',
+			order: [['title', 'asc']],
+		});
+		const inputs = [{ id: 'a' }, { id: 'b' }];
+		const validation = new Map(inputs.map(({ id }) => [id, Promise.withResolvers<void>()]));
+		const output = list.output['~standard'];
+		const receiving = {
+			...list,
+			output: {
+				'~standard': {
+					...output,
+					validate(value: unknown) {
+						const parsed = output.validate(value);
+						const row = (value as TodoItem[])[0];
+						if (!slow || row?.title === 'Tides') return parsed;
+						// Only the second view can return an empty list.
+						return validation.get(row?.id ?? 'b')!.promise.then(() => parsed);
+					},
+				},
+			},
+		};
+		const held: Array<() => void> = [];
+		let title = 'Tides';
+		const rename = write({ name: 'rename', input: Todo.one, output: Todo.one, patches: Todo });
+		let edited: TodoItem | undefined;
+		let reads = 0;
+		let hold = false;
+		const [first, second] = tabs(
+			async (request) => {
+				if (request.kind === 'write') {
+					edited = request.input as TodoItem;
+					return { ok: true, value: edited };
+				}
+				const { id } = request.input as { id: string };
+				const value =
+					omitSecond && id === 'b' && title === 'Atoll'
+						? []
+						: [edited?.id === id ? edited : { id, title, done: false }, ...shared];
+				reads++;
+				if (hold) await new Promise<void>((resolve) => held.push(resolve));
+				return { ok: true, value };
+			},
+			2,
+			undefined,
+			undefined,
+			[list, rename],
+		);
+		// Both tabs must have asked for each view before their refreshes can overlap.
+		const one = inputs.map((input) => first!.read(receiving, input));
+		const two = inputs.map((input) => second!.read(list, input));
+		for (const handle of [...one, ...two]) await observed(handle);
+		reads = 0;
+		hold = true;
+		const older = one.map((handle) => handle.refresh());
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		hold = false;
+		title = 'Atoll';
+		for (const handle of two) await handle.refresh();
+		const edit = scenario === 'disjoint views after one edit';
+		if (edit) await first!.write(rename, { id: 'a', title: 'Reef', done: false });
+		held[1]!();
+		await older[1];
+		held[0]!();
+		await older[0];
+		for (const index of [1, 0]) {
+			const input = inputs[index]!;
+			const row = { ...input, title: edit && index === 0 ? 'Reef' : title, done: false };
+			validation.get(input.id)!.resolve();
+			await vi.waitFor(() => {
+				for (const handle of [one[index]!, two[index]!])
+					expect(handle.getSnapshot()).toMatchObject({
+						value: omitSecond && index === 1 ? [] : [row, ...shared],
+						refreshing: false,
+					});
+			});
+		}
+		expect(reads).toBe(edit ? 5 : 4);
+	});
+
+	it.each([false, true])(
+		'saves a row leaving a view even when it returns to its original contents (starts empty: %s)',
+		async (startsEmpty) => {
+			const cache = {
+				partition: 'ada',
+				key: 'a session secret of at least sixteen bytes',
+				storage: memoryStorage(),
+			};
+			const open = view({
+				name: 'open',
+				of: Todo,
+				where: (row) => !row.done,
+				order: [['title', 'asc']],
+			});
+			const task = { id: 'a', title: 'Tides', done: false };
+			let done = startsEmpty;
+			let reads = 0;
+			const [tab] = tabs(
+				async (request) => {
+					reads++;
+					return { ok: true, value: request.name === open.name && done ? [] : [{ ...task, done }] };
+				},
+				1,
+				undefined,
+				cache,
+				[open, todoPages],
+			);
+			const restored = async () => {
+				const offline = createDataStore({ transport: unshared, persist: cache });
+				try {
+					await offline.prefetch(open, undefined);
+					return offline.read(open).getSnapshot().value;
+				} finally {
+					await offline.dispose();
+				}
+			};
+			const shown = await observed(tab!.read(open));
+			if (startsEmpty) {
+				await expect.poll(restored).toEqual([]);
+				done = false;
+				await tab!.read(todoPages).refresh();
+			}
+			await expect.poll(restored).toEqual([task]);
+			done = true;
+			await tab!.read(todoPages).refresh();
+			expect(shown()).toEqual([]);
+			await expect.poll(restored).toEqual([]);
+			expect(reads).toBe(startsEmpty ? 3 : 2);
+		},
+	);
+
+	it('keeps a later view edit in the cache when a tab catches up', async () => {
+		const cache = {
+			partition: 'ada',
+			key: 'a session secret of at least sixteen bytes',
+			storage: memoryStorage(),
+		};
+		const other = { ...todoPages, name: 'other' };
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let name = 'Tides';
+		let hold = false;
+		let reads = 0;
+		const [first, second] = tabs(
+			async () => {
+				reads++;
+				const value = [{ id: 'a', title: name, done: false }];
+				if (hold) {
+					hold = false;
+					started.resolve();
+					await release.promise;
+				}
+				return { ok: true, value };
+			},
+			2,
+			undefined,
+			cache,
+			[todoPages, other, title],
+		);
+		const saved = async () => {
+			const offline = createDataStore({ transport: unshared, persist: cache });
+			try {
+				await offline.prefetch(todoPages, undefined);
+				await offline.prefetch(title, undefined);
+				return {
+					row: offline.read(todoPages).getSnapshot().value?.[0]?.title,
+					marker: offline.read(title).getSnapshot().value,
+				};
+			} finally {
+				await offline.dispose();
+			}
+		};
+		await observed(first!.read(todoPages));
+		const two = await observed(second!.read(todoPages));
+		reads = 0;
+		hold = true;
+		const older = first!.read(todoPages).refresh();
+		await started.promise;
+		name = 'Atoll';
+		await second!.read(todoPages).refresh();
+		await expect.poll(saved).toMatchObject({ row: 'Atoll' });
+		name = 'Reef';
+		await second!.prefetch(other, undefined);
+		expect(two()[0]!.title).toBe('Reef');
+		await expect.poll(saved).toMatchObject({ row: 'Reef' });
+		release.resolve();
+		await older;
+		// Wait until the cache has processed the first tab's next save.
+		await first!.publish(title, undefined, 'done');
+		await expect.poll(saved).toMatchObject({ marker: 'done' });
+		expect((await saved()).row).toBe('Reef');
+		expect(reads).toBe(3);
+	});
+
 	it.each([
 		['read', todos, 0],
 		['view', todoPages, 0],
@@ -127,19 +688,10 @@ describe('octane/data owner and replicas', () => {
 			const server = createServer();
 			const held: Array<() => void> = [];
 			let hold = false;
-			// The owner saves every tab's values in one cache, which counts the values it has committed.
-			const storage = memoryStorage();
-			let committed = 0;
 			const cache: PersistOptions = {
 				partition: 'ada',
 				key: 'a session secret of at least sixteen bytes',
-				storage: {
-					...storage,
-					async commit(partition, put, remove) {
-						await storage.commit(partition, put, remove);
-						if (put.some((item) => item.value !== undefined)) committed++;
-					},
-				},
+				storage: memoryStorage(),
 			};
 			const [first, second] = tabs(
 				async (request, signal) => {
@@ -152,13 +704,15 @@ describe('octane/data owner and replicas', () => {
 				undefined,
 				cache,
 			);
-			/** What a store starting from the cache, with no network, shows for the read. */
-			const restored = async () => {
-				const offline = createDataStore({ transport: () => new Promise(() => {}), persist: cache });
-				const handle = offline.read(read as typeof todos, undefined);
-				closers.push(handle.subscribe(() => {}));
-				await vi.waitFor(() => expect(handle.getSnapshot().value).toBeDefined());
-				return handle.getSnapshot().value!;
+			/** Each attempt opens the cache as a new offline session would. */
+			const restoredTitle = async () => {
+				const offline = createDataStore({ transport: unshared, persist: cache });
+				try {
+					await offline.prefetch(read as typeof todos, undefined);
+					return offline.read(read as typeof todos).getSnapshot().value?.[0]?.title;
+				} finally {
+					await offline.dispose();
+				}
 			};
 			const one = await observed(first!.read(read as typeof todos, undefined));
 			const two = await observed(second!.read(read as typeof todos, undefined));
@@ -174,28 +728,22 @@ describe('octane/data owner and replicas', () => {
 			// The second tab reloads after the change, so the first tab's request cannot answer it.
 			const newer = second!.read(read as typeof todos, undefined).refresh();
 			await vi.waitFor(() => expect(held).toHaveLength(2));
-			const before = committed;
 			held[1]!();
 			await newer;
 			expect(two()[0]!.title).toBe('Atoll');
-			await vi.waitFor(() => expect(committed).toBeGreaterThan(before));
-			expect((await restored())[0]!.title).toBe('Atoll');
+			await expect.poll(restoredTitle).toBe('Atoll');
 			held[0]!();
 			await older;
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			// The older reply, finishing last, does not take the second tab back.
+			await vi.waitFor(() => expect(one()[0]!.title).toBe('Atoll'));
 			expect(two()[0]!.title).toBe('Atoll');
-			expect(one()[0]!.title).toBe('Tides');
-			// Nor does it take the cache back: the next session starts from the newer value.
-			expect((await restored())[0]!.title).toBe('Atoll');
+			// The next session starts from the same value.
+			expect(await restoredTitle()).toBe('Atoll');
 
-			// The first tab is not left behind: what it reloads next is the newest, and is saved.
+			// A later reload in the first tab is still saved.
 			hold = false;
 			server.rows[0]!.title = 'Reef';
-			const saved = committed;
 			await first!.read(read as typeof todos, undefined).refresh();
-			await vi.waitFor(() => expect(committed).toBeGreaterThan(saved));
-			expect((await restored())[0]!.title).toBe('Reef');
+			await expect.poll(restoredTitle).toBe('Reef');
 		},
 	);
 
@@ -365,12 +913,14 @@ describe('octane/data owner and replicas', () => {
 			const channel = new MessageChannel();
 			channel.port1.onmessage = ({ data }) => {
 				if (data.t === 'hello') channel.port1.postMessage({ t: 'live' });
-				if (data.t === 'request')
-					channel.port1.postMessage({
-						t: 'reply',
-						id: data.id,
-						reply: { ok: true, value: answer() },
-					});
+				if (data.t === 'request') {
+					const value = answer();
+					channel.port1.postMessage(
+						value instanceof Error
+							? { t: 'failed', id: data.id, error: value }
+							: { t: 'reply', id: data.id, reply: { ok: true, value } },
+					);
+				}
 			};
 			const store = createReplica(channel.port2, { ...options, contracts: list2, seed });
 			closers.push(() => {
@@ -381,6 +931,14 @@ describe('octane/data owner and replicas', () => {
 			return { store, post: (message: object) => channel.port1.postMessage(message) };
 		}
 		const titled = (title: string) => [{ id: 'a', title, done: false }];
+
+		it('keeps a failure an older owner cannot order against a competing value', async () => {
+			const { store, post } = playedOwner(() => new Error('connection lost'), [title]);
+			const loading = store.prefetch(title, undefined);
+			post({ t: 'value', name: title.name, input: undefined, value: 'Tides', at: Date.now() + 1 });
+			await loading;
+			expect(store.read(title).getSnapshot().status).toBe('error');
+		});
 
 		it("takes a value from an owner of an older build, which doesn't say when it was read", async () => {
 			const { store, post } = playedOwner(() => [], [...contracts, list], seedOf('Tides', 0));
