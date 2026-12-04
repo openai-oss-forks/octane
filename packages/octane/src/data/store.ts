@@ -667,16 +667,6 @@ export type PersistenceFactory = (
 	collect: (key: string) => Saving | null | undefined,
 	inUse: (key: string) => boolean,
 ) => Persistence;
-let injected: PersistenceFactory | null = null;
-/** Build a store, in `build`, whose `persist` goes through `factory`. */
-export function withPersistence<T>(factory: PersistenceFactory, build: () => T): T {
-	injected = factory;
-	try {
-		return build();
-	} finally {
-		injected = null;
-	}
-}
 
 /** Whether two values of one read select the same records in the same places. */
 function sameRecords(before: EntitySelection[], after: EntitySelection[]): boolean {
@@ -704,8 +694,19 @@ export function selections(read: Read<any, any>, value: unknown): EntitySelectio
 }
 
 export function createDataStore(options: DataStoreOptions): DataStore {
+	return createStore(options);
+}
+
+/** @internal A replica forwards persistence and reload requests to its owner. */
+export function createStore(
+	options: DataStoreOptions,
+	replica?: {
+		persist: PersistenceFactory;
+		transport: Transport;
+	},
+): DataStore {
 	if (options.persist) checkCacheKey(options.persist.key);
-	const { transport } = options;
+	const transport = replica?.transport ?? options.transport;
 	const entries = new Map<string, Entry>();
 	const seeds = new Map<string, SeedEntry>();
 	let staleSeedTags: Set<string> | undefined;
@@ -792,10 +793,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	let retirement: Promise<void> | null = null;
 	let disposal: Promise<void> | null = null;
 	const persisted = options.persist
-		? (injected ?? ((collect, inUse) => createPersistence(options.persist!, collect, inUse)))(
-				saving,
-				(key) => !!entries.get(key)?.subscribers.size,
-			)
+		? (
+				replica?.persist ??
+				((collect, inUse) => createPersistence(options.persist!, collect, inUse))
+			)(saving, (key) => !!entries.get(key)?.subscribers.size)
 		: null;
 	const durable = new Set(options.persist?.journal?.writes);
 	if (options.persist?.journal) void recover(options.persist.journal);
@@ -1721,6 +1722,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		// Read after the feeds' positions, so no change falls between them and a value.
 		if (positions) await positions;
 		assertLive();
+		// Replicas must record even a cancelled request so its replacement asks the owner for a fresh value.
+		if (!replica && payload.kind === 'read' && signal.aborted) throw signal.reason;
 		return transport(payload, signal, preview);
 	}
 

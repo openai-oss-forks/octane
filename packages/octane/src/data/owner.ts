@@ -56,7 +56,7 @@ import {
 import { clearHostTimeout, hostDateNow, postHostTask, setHostTimeout } from '../host-task.js';
 import {
 	canReceiveValue,
-	createDataStore,
+	createStore,
 	DataRetiredError,
 	entryKey,
 	finished,
@@ -68,7 +68,6 @@ import {
 	type DataStoreOptions,
 	type Entry,
 	type PersistenceFactory,
-	withPersistence,
 } from './store.js';
 import {
 	createPersistence,
@@ -1193,7 +1192,10 @@ export function createReplica(
 		});
 
 	const transport: Transport = (request, signal, preview) => {
-		if (!port) return local.transport(request, signal, preview);
+		if (!port) {
+			if (request.kind === 'read' && signal.aborted) throw signal.reason;
+			return local.transport(request, signal, preview);
+		}
 		let fresh = false;
 		if (request.kind !== 'write') {
 			const key = `${request.kind}\n${entryKey(request.name, request.input)}`;
@@ -1323,12 +1325,12 @@ export function createReplica(
 	};
 
 	const listen = local.listen;
-	const store = withPersistence(forwarded, () =>
-		createDataStore({
+	const store = createStore(
+		{
 			...local,
-			transport,
 			listen: listen && ((request, signal) => (port ? viaOwner : listen)(request, signal)),
-		}),
+		},
+		{ persist: forwarded, transport },
 	);
 	const inner = internals.get(store)!;
 	inner.onSettle((op, confirmed, value) => send({ t: 'settle', op, confirmed, value }));
