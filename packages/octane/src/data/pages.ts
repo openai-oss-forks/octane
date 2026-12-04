@@ -250,7 +250,9 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 			}
 			const added = page(next.input);
 			pages.push(added);
-			await (reload ? added.handle.refresh() : store.prefetch(read, next.input));
+			await (reload
+				? added.handle.refresh()
+				: internals.get(store)!.loading(added.handle, 'finished'));
 		}
 	}
 
