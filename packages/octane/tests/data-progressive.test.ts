@@ -587,6 +587,7 @@ describe('octane/data cursor pages', () => {
 		const list = pages(store, search, { q: 'fern' }, byCursor);
 		expect(pages(store, search, { q: 'fern' }, byCursor)).toBe(list);
 		expect(list.getSnapshot()).toMatchObject({ status: 'pending', more: false });
+		await list.loadMore();
 		await quiet();
 		expect(server.calls).toHaveLength(0);
 
@@ -648,6 +649,132 @@ describe('octane/data cursor pages', () => {
 		expect(titles(list)).toEqual(['Fern Atlas', 'Fern Gardens', 'Tree Ferns', 'Water Ferns']);
 		expect(list.getSnapshot().error).toBeUndefined();
 	});
+
+	it.each([false, true])('joins a retry of the first page (second page shown: %s)', async (two) => {
+		const server = catalog();
+		const store = createDataStore({ transport: server.transport });
+		const input = { q: 'fern' };
+		const list = pages(store, search, input, byCursor);
+		try {
+			if (two) {
+				await store.publish(search, input, shelf(['First'], 'B'));
+				await store.publish(search, { ...input, after: 'B' }, shelf(['Second'], 'C'));
+			}
+			list.subscribe(() => {
+				// A subscriber can retry immediately, while the store is still reporting the failure.
+				if (list.getSnapshot().status === 'error') void list.loadMore();
+			});
+			if (two) {
+				await list.loadMore();
+				await store.forget(search, input);
+				void store.read(search, input).refresh();
+			}
+			(await server.call(0)).fail();
+			await vi.waitFor(() => expect(list.getSnapshot().error).toBeInstanceOf(Error));
+			if (two) void list.loadMore();
+			const request = await server.call(1);
+			if (two) request.preview(shelf(['Preview'], 'B'));
+			const done = vi.fn(() => titles(list));
+			const joined = list.loadMore().then(done);
+			await quiet();
+			expect(done).not.toHaveBeenCalled();
+			expect(server.calls.map((call) => call.input)).toEqual([input, input]);
+			request.finish(shelf(['First'], 'B'));
+			expect(await joined).toEqual(two ? ['First', 'Second'] : ['First']);
+		} finally {
+			await store.dispose();
+		}
+	});
+
+	it('loads the next page while a confirmed page refreshes after a failure', async () => {
+		const server = catalog();
+		const store = createDataStore({ transport: server.transport });
+		const input = { q: 'fern' };
+		const list = pages(store, search, input, byCursor);
+		try {
+			list.subscribe(() => {});
+			(await server.call(0)).fail();
+			await vi.waitFor(() => expect(list.getSnapshot().status).toBe('error'));
+			const retry = list.loadMore();
+			(await server.call(1)).finish(shelf(['First'], 'B'));
+			await retry;
+
+			const first = store.read(search, input);
+			const failed = first.refresh();
+			(await server.call(2)).fail();
+			await failed;
+			const refresh = first.refresh();
+			const more = list.loadMore();
+			(await server.call(4)).finish(shelf(['Second']));
+			await more;
+			expect(titles(list)).toEqual(['First', 'Second']);
+			(await server.call(3)).finish(shelf(['Updated'], 'B'));
+			await refresh;
+		} finally {
+			await store.dispose();
+		}
+	});
+
+	it('joins the retry of the first failed page before retrying another', async () => {
+		const { server, store, list } = await firstPage();
+		try {
+			const more = list.loadMore();
+			(await server.call(1)).fail();
+			await more;
+			const input = { q: 'fern' };
+			await store.forget(search, input);
+			const failed = store.read(search, input).refresh();
+			(await server.call(2)).fail();
+			await failed;
+
+			let joined: Promise<string[] | undefined> | undefined;
+			const stop = list.subscribe(() => {
+				stop();
+				joined = list.loadMore().then(() => titles(list));
+			});
+			const retry = list.loadMore();
+			const first = await server.call(3);
+			await quiet();
+			expect(server.calls.slice(3).map((call) => call.input)).toEqual([input]);
+			first.finish(shelf(['First'], 'B'));
+			await retry;
+			expect(await joined).toEqual(['First']);
+			const next = list.loadMore();
+			(await server.call(4)).finish(shelf(['Second']));
+			await next;
+			expect(titles(list)).toEqual(['First', 'Second']);
+		} finally {
+			await store.dispose();
+		}
+	});
+
+	it.each(['pending', 'failed'])(
+		'keeps loading the %s second page after the first is forgotten',
+		async (state) => {
+			const { server, store, list } = await firstPage();
+			try {
+				const more = list.loadMore();
+				const second = await server.call(1);
+				if (state === 'failed') {
+					second.fail();
+					await more;
+				}
+				await store.forget(search, { q: 'fern' });
+				const done = vi.fn(() => titles(list));
+				const joined = list.loadMore().then(done);
+				const request = state === 'failed' ? await server.call(2) : second;
+				await quiet();
+				expect(done).not.toHaveBeenCalled();
+				expect(server.calls.slice(1).map((call) => call.input.after)).toEqual(
+					state === 'failed' ? ['B', 'B'] : ['B'],
+				);
+				request.finish(shelf(['Tree Ferns']));
+				expect(await joined).toEqual(['Tree Ferns']);
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
 
 	it('goes on past an empty page with a new cursor, and stops at one it has followed', async () => {
 		const { server, list } = await firstPage();

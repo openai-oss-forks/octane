@@ -1049,6 +1049,60 @@ describe('octane/data persistent cache', () => {
 		}
 	});
 
+	it('joins a page retry even after storage supplies a saved cursor', async () => {
+		const page = read({
+			name: 'page',
+			input: count.output,
+			output: count.output,
+			restore: 'concurrent',
+			fresh: Infinity,
+		});
+		const storage = memoryStorage();
+		const before = createDataStore({
+			persist: cache(storage, 'ada'),
+			transport: async () => ({ ok: true, value: 1 }),
+		});
+		await before.prefetch(page, 1);
+		await vi.waitFor(() => expect(listPartitions(storage)).toHaveLength(1));
+		await before.dispose();
+
+		const key = Promise.withResolvers<string>();
+		const live = Promise.withResolvers<DataReply>();
+		const offline = new Error('offline');
+		const transport = vi
+			.fn<Transport>(async () => ({ ok: true, value: 2 }))
+			.mockRejectedValueOnce(offline)
+			.mockImplementationOnce(() => live.promise);
+		const store = createDataStore({
+			transport,
+			persist: cache(storage, 'ada', { key: () => key.promise }),
+		});
+		try {
+			const list = pages(store, page, 1, { rows: (n) => [n], next: (n) => (n === 1 ? 2 : null) });
+			list.subscribe(() => {});
+			await vi.waitFor(() => expect(list.getSnapshot().error).toBe(offline));
+			const retry = list.loadMore();
+			await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(2));
+			key.resolve(KEY);
+			await vi.waitFor(() =>
+				expect(list.getSnapshot()).toMatchObject({ value: [1], error: offline, refreshing: true }),
+			);
+			const done = vi.fn(() => list.getSnapshot().value);
+			const joined = list.loadMore().then(done);
+			await saved();
+			expect(done).not.toHaveBeenCalled();
+			expect(transport).toHaveBeenCalledTimes(2);
+			live.resolve({ ok: true, value: 3 });
+			await retry;
+			expect(await joined).toEqual([3]);
+			expect(list.getSnapshot()).toMatchObject({ value: [3], error: undefined });
+		} finally {
+			key.resolve(KEY);
+			live.resolve({ ok: true, value: 3 });
+			await store.dispose();
+		}
+	});
+
 	it('retries live refresh without dropping a concurrent restore after failure', async () => {
 		const storage = memoryStorage();
 		const before = createDataStore({

@@ -21,6 +21,7 @@ import {
 	entryKey,
 	finished,
 	internals,
+	joinLoad,
 	type DataStore,
 	type ReadHandle,
 	type ReadSnapshot,
@@ -164,6 +165,8 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		null;
 	/** The load of `staged` in flight; null once it stops at a page that failed. */
 	let following: Promise<void> | null = null;
+	/** A retry can outlast its error or gain a saved value before the live reply. */
+	let retry: { page: Page; done: Promise<void> | null } | null = null;
 	let parts: ReadSnapshot<any>[] = [];
 	let snapshot: PagesSnapshot<any> | null = null;
 	const listeners = new Set<() => void>();
@@ -243,6 +246,7 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 				const old = stops;
 				stops = listeners.size > 0 ? pages.map(watch) : [];
 				for (const stop of old) stop();
+				if (retry && !pages.includes(retry.page)) retry = null;
 				shown = pages;
 				staged = null;
 				parts = [];
@@ -256,15 +260,13 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		}
 	}
 
-	/**
-	 * What a caller waiting for `added` waits on. An observed list holds its
-	 * pages' loads by observing them, so a read that cancels stops when the list
-	 * is let go, which a `prefetch` would prevent.
-	 */
-	const loading = (added: Page): Promise<void> =>
-		read.cancel && listeners.size > 0
-			? finished(internals.get(store)!.entries.get(added.key)?.inflight)
-			: store.prefetch(read, added.input);
+	// An observed list already holds its loads. Pinning a cancellable one would
+	// prevent it from stopping when the list is let go.
+	const pin = () => !read.cancel || listeners.size === 0;
+	const loading = (item: Page): Promise<void> =>
+		pin()
+			? store.prefetch(read, item.input)
+			: finished(internals.get(store)!.entries.get(item.key)?.inflight);
 
 	function loadMore(): Promise<void> {
 		if (following) return following;
@@ -273,11 +275,24 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 			notify();
 			return advance(true);
 		}
-		const failed = shown.find((item) => item.handle.getSnapshot().status === 'error');
-		if (failed) return failed.handle.refresh();
+		if (retry) {
+			const active = internals.get(store)!.entries.get(retry.page.key)?.inflight;
+			const joined = joinLoad(active, pin(), retry.done);
+			if (joined) return joined;
+			retry = null;
+		}
+		for (const item of shown) {
+			const part = item.handle.getSnapshot();
+			if (part.error === undefined || confirmed(part)) continue;
+			const active = internals.get(store)!.entries.get(item.key)?.inflight;
+			// Refresh can notify a listener that calls loadMore again before it returns.
+			retry = { page: item, done: null };
+			const current = retry;
+			current.done = joinLoad(active, pin()) ?? item.handle.refresh();
+			return current.done;
+		}
 		const last = shown[shown.length - 1]!;
 		const next = nextOf(shown, shown.length - 1);
-		// A page being added is the one to wait for; nothing follows a last page.
 		if (!next) {
 			return shown.length > 1 && !confirmed(last.handle.getSnapshot())
 				? loading(last)

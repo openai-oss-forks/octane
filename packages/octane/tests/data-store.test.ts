@@ -591,6 +591,32 @@ describe('shared reads', () => {
 		}
 	});
 
+	it('joins a page retry through the replacement of an expired reply', async () => {
+		const clock = installTestClock();
+		const brief = { ...count, expire: 60 };
+		const { store, calls } = pendingReads(undefined, brief);
+		try {
+			const list = pages(store, brief, undefined, { rows: (n) => [n], next: () => null });
+			list.subscribe(() => {});
+			await clock.advance(0);
+			calls[0]!.reject(new Error('offline'));
+			await clock.advance(0);
+			const retry = list.loadMore();
+			await clock.advance(90);
+			calls[1]!.resolve({ ok: true, value: 2 });
+			await clock.advance(0);
+			const joined = list.loadMore().then(() => list.getSnapshot().value);
+			await clock.advance(0);
+			calls[2]!.resolve({ ok: true, value: 3 });
+			await clock.advance(0);
+			await retry;
+			expect(await joined).toEqual([3]);
+		} finally {
+			await store.dispose();
+			clock.uninstall();
+		}
+	});
+
 	it('clears an earlier failure when an unobserved retry succeeds after expiry', async () => {
 		const clock = installTestClock();
 		const { store, calls, handle } = pendingReads(undefined, { ...count, expire: 60 });
