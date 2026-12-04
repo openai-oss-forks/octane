@@ -278,8 +278,8 @@ export interface StoreInternals {
 	held(entry: Entry): { name: string; input: unknown; value: unknown; at: number } | null;
 	/** Called after a server render's seed gives a read its value, with the key a load of it is sent under. */
 	onSeed(notify: (entry: Entry, wireKey: string) => void): void;
-	/** The entry a reply for this wire key belongs to. */
-	wireEntry(key: string): Entry | undefined;
+	/** The entries that asked for this wire key, with any direct match first. */
+	wireEntries(key: string): Entry[];
 	/** Reserve a value's place before validating it, then apply it if it is still current. */
 	share(entry: Entry, requestedAt?: number): ((value: unknown) => void) | undefined;
 	/** Show a write another tab sent, without sending it. */
@@ -346,7 +346,7 @@ interface Span {
 	/** Whether the view's last evaluation found rows past its window, or the span goes on past its rows. */
 	more: boolean;
 	/** Once the view changes, even a return to its original rows must reach the cache. */
-	edited?: boolean;
+	edited: boolean;
 	/**
 	 * The view's index into the shared records: every confirmed record within
 	 * the span, by ID. Evaluating the view reads these and the records pending
@@ -510,6 +510,16 @@ function wireKey(entry: Entry): string {
 	return isView(entry.read)
 		? (entry.wireKey ??= entryKey(entry.read.name, wireInput(entry)))
 		: entry.key;
+}
+
+/** The part of the list covered by this reply, including the margins around the shown rows. */
+function windowBounds(entry: Entry, rows: unknown[]): Pick<Span, 'start' | 'first' | 'last'> {
+	const { offset, limit } = wireInput(entry) as { offset: number; limit: number };
+	return {
+		start: offset,
+		first: offset > 0 ? (rows[0] ?? null) : null,
+		last: rows.length < limit ? null : rows[rows.length - 1],
+	};
 }
 
 /** Whether two rows show the same fields, so an unchanged view keeps its array. */
@@ -887,9 +897,13 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		return first !== null && where(value, entry.input) && compare(value, first) < 0;
 	}
 
-	function inSpan(entry: Entry, value: unknown): boolean {
+	function inSpan(
+		entry: Entry,
+		value: unknown,
+		bounds: Pick<Span, 'first' | 'last'> = entry.span!,
+	): boolean {
 		const { where, compare } = (entry.read as View<any, any>).view;
-		const { first, last } = entry.span!;
+		const { first, last } = bounds;
 		return (
 			where(value, entry.input) &&
 			(first === null || compare(first, value) <= 0) &&
@@ -1057,11 +1071,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				(matching ??= new Set()).add(current);
 			}
 		}
-		// The other tab's reply can also omit a row another load added to this view.
+		// A missing row matters only inside the window the other tab loaded.
 		if (isView(entry.read)) {
-			const { of, where } = entry.read.view;
+			const { of } = entry.read.view;
+			const bounds = windowBounds(entry, value as unknown[]);
 			for (const row of records.get(of.name)?.values() ?? [])
-				if (row.seq > since && !matching?.has(row) && where(row.value, entry.input)) return true;
+				if (row.seq > since && !matching?.has(row) && inSpan(entry, row.value, bounds)) return true;
 		}
 		return false;
 	}
@@ -1465,15 +1480,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				asked = keys;
 				rows = rows.map((row) => recordOf(row, joins));
 			}
-			const { offset, limit } = wireInput(entry) as { offset: number; limit: number };
 			entry.span = {
-				...(bounds ?? {
-					start: offset,
-					first: offset > 0 ? (rows[0] ?? null) : null,
-					last: rows.length < limit ? null : rows[rows.length - 1],
-				}),
+				...(bounds ?? windowBounds(entry, rows)),
 				reloaded: false,
 				more: false,
+				edited: false,
 				rows: new Map(),
 				asked,
 			};
@@ -1658,6 +1669,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					...(stored.span as Span),
 					reloaded: false,
 					more: false,
+					edited: false,
 					rows: new Map(),
 					asked: entry.span.asked,
 				};
@@ -2096,7 +2108,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const refreshed = new Set<Entry>();
 		const pending: Promise<() => Entry | undefined>[] = [];
 		for (const item of reply?.refreshed ?? []) {
-			const entry = wireEntry(entryKey(item.name, item.input));
+			const entry = wireEntries(entryKey(item.name, item.input))[0];
 			if (!entry) continue;
 			// Another request, invalidation or write reply overtook this write. The server
 			// gives no ordering between them, so reload rather than publishing an older value.
@@ -2166,16 +2178,17 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		if (durable.has(operation.write)) persisted!.unjournal(operation.id);
 	}
 
-	/** The entry a reply for `key` belongs to: the read, or a view that asked for that window with its margin. */
-	function wireEntry(key: string): Entry | undefined {
+	/** Different displayed windows can ask for the same rows once their margins are included. */
+	function wireEntries(key: string): Entry[] {
 		const entry = entries.get(key);
-		// A view's displayed window can equal a different view's requested window.
-		if (entry && wireKey(entry) === key) return entry;
+		if (entry && !isView(entry.read)) return [entry];
+		const matches = entry && wireKey(entry) === key ? [entry] : [];
 		for (const candidate of entries.values()) {
+			if (candidate === entry) continue;
 			if (!candidate.span && !(candidate.abort && isView(candidate.read))) continue;
-			if (wireKey(candidate) === key) return candidate;
+			if (wireKey(candidate) === key) matches.push(candidate);
 		}
-		return undefined;
+		return matches;
 	}
 
 	function remove(operation: Operation): void {
@@ -2665,7 +2678,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		onSeed(notify) {
 			seededHere = notify;
 		},
-		wireEntry,
+		wireEntries,
 		share(entry, requestedAt) {
 			const at = requestedAt ?? hostDateNow();
 			const older = () => entry.hasBase && at < (entry.requestedAt ?? entry.fetchedAt);

@@ -1530,11 +1530,11 @@ export function createReplica(
 	 */
 	async function offered({ name, input, value, at, validated }: Offer) {
 		const key = entryKey(name, input);
-		let entry = inner.wireEntry(key);
+		let entry = inner.wireEntries(key)[0];
 		// A load under way may finish older than the offer: judge the offer once it lands.
 		if (entry?.inflight) {
 			await entry.inflight;
-			entry = inner.wireEntry(key);
+			entry = inner.wireEntries(key)[0];
 		}
 		if (!entry?.hasBase || entry.inflight || store.retired || at === entry.fetchedAt) return;
 		if (at < entry.fetchedAt) return offer(entry);
@@ -1556,15 +1556,8 @@ export function createReplica(
 	/**
 	 * Take a value another replica loaded unless a later request already answered.
 	 */
-	async function value(
-		name: string,
-		input: unknown,
-		raw: unknown,
-		requestedAt?: number,
-		validated?: boolean,
-	) {
-		const entry = inner.wireEntry(entryKey(name, input));
-		if (!entry || store.retired) return;
+	async function value(entry: Entry, raw: unknown, requestedAt?: number, validated?: boolean) {
+		if (store.retired) return;
 		const apply = inner.share(entry, requestedAt);
 		if (!apply) return;
 		const source = port;
@@ -1635,7 +1628,8 @@ export function createReplica(
 					break;
 				case 'value':
 					if (message.kept) ownerKept(message.value, message.at!);
-					void value(message.name, message.input, message.value, message.at, message.validated);
+					for (const entry of inner.wireEntries(entryKey(message.name, message.input)))
+						void value(entry, message.value, message.at, message.validated);
 					break;
 				case 'offer':
 					void offered(message);

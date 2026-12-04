@@ -125,7 +125,7 @@ describe('octane/data owner and replicas', () => {
 		output: schema<string>((value) => typeof value === 'string'),
 	});
 	/** Each request waits for the test to supply its reply. */
-	function heldTitles(contract = title) {
+	function heldReads(list: Parameters<typeof tabs>[4] = [title]) {
 		const requests: Array<PromiseWithResolvers<DataReply>> = [];
 		const [first, second] = tabs(
 			() => {
@@ -136,13 +136,13 @@ describe('octane/data owner and replicas', () => {
 			2,
 			undefined,
 			undefined,
-			[contract],
+			list,
 		);
 		return { first: first!, second: second!, requests };
 	}
 
 	it('shows both tabs the newer value when the first tab’s initial reply arrives last', async () => {
-		const { first, second, requests } = heldTitles();
+		const { first, second, requests } = heldReads();
 		const one = first.read(title);
 		const two = second.read(title);
 		const log: string[] = [];
@@ -171,7 +171,7 @@ describe('octane/data owner and replicas', () => {
 	});
 
 	it('keeps the last valid value from another tab when both surrounding requests fail', async () => {
-		const { first, second, requests } = heldTitles();
+		const { first, second, requests } = heldReads();
 		const older = first.prefetch(title, undefined);
 		await vi.waitFor(() => expect(requests).toHaveLength(1));
 		const two = second.read(title);
@@ -207,7 +207,7 @@ describe('octane/data owner and replicas', () => {
 					},
 				},
 			});
-			const { first, second, requests } = heldTitles(slow);
+			const { first, second, requests } = heldReads([slow]);
 			const older = first.prefetch(slow, undefined);
 			await vi.waitFor(() => expect(requests).toHaveLength(1));
 			// The second tab is loading when the first value reaches it, but the owner
@@ -323,6 +323,94 @@ describe('octane/data owner and replicas', () => {
 			});
 			expect(reads).toBe(change === 'an unrelated write' ? 2 : 3);
 			expect(shownAfterRemoval).toEqual([]);
+		},
+	);
+
+	it('shares a reply with both the default and explicit windows that asked for it', async () => {
+		const pages = { ...todoPages, tags: ['books'] };
+		const { first, second, requests } = heldReads([pages]);
+		const input = { offset: 0, limit: 2 };
+		const one = first.read(pages);
+		const explicit = first.read(pages, input);
+		const two = second.read(pages, input);
+		closers.push(
+			one.subscribe(() => {}),
+			explicit.subscribe(() => {}),
+		);
+		await vi.waitFor(() => expect(requests).toHaveLength(2));
+		closers.push(two.subscribe(() => {}));
+		second.invalidate(['books']);
+		await vi.waitFor(() => expect(requests).toHaveLength(3));
+		const tides = [{ id: 'a', title: 'Tides', done: false }];
+		const atoll = [{ id: 'a', title: 'Atoll', done: false }];
+		requests[2]!.resolve({ ok: true, value: atoll });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toEqual(atoll));
+		requests[0]!.resolve({ ok: true, value: tides });
+		requests[1]!.resolve({ ok: true, value: tides });
+		await vi.waitFor(() => {
+			for (const handle of [one, explicit, two])
+				expect(handle.getSnapshot()).toMatchObject({
+					status: 'ready',
+					refreshing: false,
+					value: atoll,
+					more: false,
+				});
+		});
+		expect(requests).toHaveLength(3);
+	});
+
+	it.each([
+		[0, 40],
+		[40, 0],
+	])(
+		'shares adjacent pages at offsets %i and %i without reloading',
+		async (firstOffset, secondOffset) => {
+			const pages = { ...todoPages, tags: ['books'] };
+			const rows = Array.from({ length: 100 }, (_, i) => ({
+				id: String(i),
+				title: String(i).padStart(2, '0'),
+				done: false,
+			}));
+			const held = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			let reads = 0;
+			const [first, second] = tabs(
+				async (request) => {
+					const { offset, limit } = request.input as { offset: number; limit: number };
+					await held[reads++]?.promise;
+					return { ok: true, value: rows.slice(offset, offset + limit) };
+				},
+				2,
+				undefined,
+				undefined,
+				[pages],
+			);
+			const offsets = [firstOffset, secondOffset];
+			const windows = (tab: DataStore) =>
+				offsets.map((offset) => tab.read(pages, { offset, limit: 40 }));
+			const one = windows(first!);
+			const two = windows(second!);
+			for (const page of one) closers.push(page.subscribe(() => {}));
+			await vi.waitFor(() => expect(reads).toBe(2));
+			for (const page of two) closers.push(page.subscribe(() => {}));
+			second!.invalidate(['books']);
+			await vi.waitFor(() =>
+				expect(two.map((page) => page.getSnapshot().status)).toEqual(['ready', 'ready']),
+			);
+			// Settle the later request first so the other page sees its newer records.
+			for (const i of [1, 0]) {
+				held[i]!.resolve();
+				await vi.waitFor(() => expect(one[i]!.getSnapshot().status).toBe('ready'));
+			}
+			for (const [i, offset] of offsets.entries()) {
+				for (const page of [one[i]!, two[i]!])
+					expect(page.getSnapshot()).toMatchObject({
+						status: 'ready',
+						refreshing: false,
+						value: rows.slice(offset, offset + 40),
+						more: true,
+					});
+			}
+			expect(reads).toBe(4);
 		},
 	);
 
