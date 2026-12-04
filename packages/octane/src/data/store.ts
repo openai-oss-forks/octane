@@ -724,6 +724,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	const touched = new Map<string, number>();
 	/** Writes and feed events can affect even a row the table has never held. */
 	const recordEdits = new Map<string, number>();
+	/** A patch that returned its record can be checked against the rows in a view. */
+	const patches = new Map<string, number>();
 	/** A view can leave out a previously held row. Only a missing row needs this check. */
 	const lastDrop = new Map<string, number>();
 	let operations: Operation[] = [];
@@ -1057,26 +1059,32 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 	/** A newer copy from another view only conflicts if the two replies disagree. */
 	function crossedChange(entry: Entry, value: unknown, since: number): boolean {
+		const view = isView(entry.read) ? entry.read.view : undefined;
+		const bounds = view && windowBounds(entry, value as unknown[]);
 		let matching: Set<StoredRecord> | undefined;
 		for (const { entity, source } of selections(entry.read, value)) {
 			if ((recordEdits.get(entity.name) ?? 0) > since) return true;
+			// Only the view's own rows include joined fields, even when it joins to itself.
+			const primary = source === value ? view : undefined;
+			// A patch above a lower window can shift it without changing any returned row.
+			if ((patches.get(entity.name) ?? 0) > since && (!primary || bounds!.start > 0)) return true;
 			const table = records.get(entity.name);
 			if (!table) continue;
 			const missing = lastDrop.get(entity.name) ?? 0;
 			for (const row of Array.isArray(source) ? source : [source]) {
 				const current = table.get(entity.id(row));
 				if ((current?.seq ?? missing) <= since) continue;
-				if (!current || (!sameRow(current.value, row) && !sameWireValue(current.value, row)))
-					return true;
-				(matching ??= new Set()).add(current);
+				if (!current) return true;
+				const record = primary?.joins.length ? recordOf(row, primary.joins) : row;
+				if (!sameRow(current.value, record) && !sameWireValue(current.value, record)) return true;
+				if (primary) (matching ??= new Set()).add(current);
 			}
 		}
 		// A missing row matters only inside the window the other tab loaded.
-		if (isView(entry.read)) {
-			const { of } = entry.read.view;
-			const bounds = windowBounds(entry, value as unknown[]);
-			for (const row of records.get(of.name)?.values() ?? [])
-				if (row.seq > since && !matching?.has(row) && inSpan(entry, row.value, bounds)) return true;
+		if (view) {
+			for (const row of records.get(view.of.name)?.values() ?? [])
+				if (row.seq > since && !matching?.has(row) && inSpan(entry, row.value, bounds!))
+					return true;
 		}
 		return false;
 	}
@@ -1109,7 +1117,15 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			// And while a row an edit has pointed at it is held, which only `joining` knows.
 			let kept = joined.has(id) || joining.has(`${name}\n${id}`);
 			for (const entry of held) if (kept || (kept = entry.span!.rows.has(id))) break;
-			if (!kept) table.delete(id);
+			if (!kept) {
+				table.delete(id);
+				// Once records leave the table we can no longer check all patches against a reply.
+				const patch = patches.get(name);
+				if (patch !== undefined) {
+					recordEdits.set(name, Math.max(recordEdits.get(name) ?? 0, patch));
+					patches.delete(name);
+				}
+			}
 		}
 	}
 
@@ -2096,7 +2112,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const reload = new Set<Entry>();
 		const { effect } = write;
 		let local = false;
-		if (effect) recordEdits.set(effect.entity.name, operation.settledSeq);
+		if (effect) {
+			const edits =
+				effect.kind === 'patch' && write.record && output !== undefined ? patches : recordEdits;
+			edits.set(effect.entity.name, operation.settledSeq);
+		}
 		if (effect?.kind === 'remove') {
 			deleteRecord(effect.entity, operation.entityId, reload);
 			local = true;

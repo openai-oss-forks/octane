@@ -14,6 +14,7 @@ import {
 	createReplica,
 	DataRetiredError,
 	DataUncertainError,
+	entity,
 	listen,
 	memoryStorage,
 	read,
@@ -326,8 +327,25 @@ describe('octane/data owner and replicas', () => {
 		},
 	);
 
-	it('shares a reply with both the default and explicit windows that asked for it', async () => {
-		const pages = { ...todoPages, tags: ['books'] };
+	it.each(['a', 'b'])('shares joined rows across both windows (was %s)', async (previous) => {
+		const User = entity(
+			'user',
+			schema<{ id: string }>((value) => typeof value?.id === 'string'),
+		);
+		const Book = entity(
+			'book',
+			schema<{ id: string; userId: string }>(
+				(value) => typeof value?.id === 'string' && typeof value.userId === 'string',
+			),
+		);
+		const pages = view({
+			name: 'books',
+			of: Book,
+			with: { user: [User, 'userId'] },
+			order: [['id', 'asc']],
+			limit: 2,
+			tags: ['books'],
+		});
 		const { first, second, requests } = heldReads([pages]);
 		const input = { offset: 0, limit: 2 };
 		const one = first.read(pages);
@@ -341,18 +359,18 @@ describe('octane/data owner and replicas', () => {
 		closers.push(two.subscribe(() => {}));
 		second.invalidate(['books']);
 		await vi.waitFor(() => expect(requests).toHaveLength(3));
-		const tides = [{ id: 'a', title: 'Tides', done: false }];
-		const atoll = [{ id: 'a', title: 'Atoll', done: false }];
-		requests[2]!.resolve({ ok: true, value: atoll });
-		await vi.waitFor(() => expect(two.getSnapshot().value).toEqual(atoll));
-		requests[0]!.resolve({ ok: true, value: tides });
-		requests[1]!.resolve({ ok: true, value: tides });
+		const books = (id: string) => [{ id, userId: 'x', user: { id: 'x' } }];
+		requests[2]!.resolve({ ok: true, value: books('a') });
+		await vi.waitFor(() => expect(two.getSnapshot().value).toEqual(books('a')));
+		requests[1]!.resolve({ ok: true, value: books(previous) });
+		await vi.waitFor(() => expect(explicit.getSnapshot().status).toBe('ready'));
+		requests[0]!.resolve({ ok: true, value: books(previous) });
 		await vi.waitFor(() => {
 			for (const handle of [one, explicit, two])
 				expect(handle.getSnapshot()).toMatchObject({
 					status: 'ready',
 					refreshing: false,
-					value: atoll,
+					value: books('a'),
 					more: false,
 				});
 		});
@@ -452,11 +470,12 @@ describe('octane/data owner and replicas', () => {
 	it.each([
 		['disjoint views', false],
 		['disjoint views', true],
+		['disjoint views after one edit', false],
 		['disjoint views when a row disappears', false],
 		['disjoint views when a row disappears', true],
 		['overlapping views with an identical row', false],
 		['overlapping views with an identical row', true],
-	] as const)('shares %s without another request (slow validation: %s)', async (scenario, slow) => {
+	] as const)('shares %s (slow validation: %s)', async (scenario, slow) => {
 		const omitSecond = scenario === 'disjoint views when a row disappears';
 		const shared =
 			scenario === 'overlapping views with an identical row'
@@ -489,15 +508,21 @@ describe('octane/data owner and replicas', () => {
 		};
 		const held: Array<() => void> = [];
 		let title = 'Tides';
+		const rename = write({ name: 'rename', input: Todo.one, output: Todo.one, patches: Todo });
+		let edited: TodoItem | undefined;
 		let reads = 0;
 		let hold = false;
 		const [first, second] = tabs(
 			async (request) => {
+				if (request.kind === 'write') {
+					edited = request.input as TodoItem;
+					return { ok: true, value: edited };
+				}
 				const { id } = request.input as { id: string };
 				const value =
 					omitSecond && id === 'b' && title === 'Atoll'
 						? []
-						: [{ id, title, done: false }, ...shared];
+						: [edited?.id === id ? edited : { id, title, done: false }, ...shared];
 				reads++;
 				if (hold) await new Promise<void>((resolve) => held.push(resolve));
 				return { ok: true, value };
@@ -505,7 +530,7 @@ describe('octane/data owner and replicas', () => {
 			2,
 			undefined,
 			undefined,
-			[list],
+			[list, rename],
 		);
 		// Both tabs must have asked for each view before their refreshes can overlap.
 		const one = inputs.map((input) => first!.read(receiving, input));
@@ -518,22 +543,25 @@ describe('octane/data owner and replicas', () => {
 		hold = false;
 		title = 'Atoll';
 		for (const handle of two) await handle.refresh();
+		const edit = scenario === 'disjoint views after one edit';
+		if (edit) await first!.write(rename, { id: 'a', title: 'Reef', done: false });
 		held[1]!();
 		await older[1];
 		held[0]!();
 		await older[0];
 		for (const index of [1, 0]) {
 			const input = inputs[index]!;
+			const row = { ...input, title: edit && index === 0 ? 'Reef' : title, done: false };
 			validation.get(input.id)!.resolve();
 			await vi.waitFor(() => {
 				for (const handle of [one[index]!, two[index]!])
 					expect(handle.getSnapshot()).toMatchObject({
-						value: omitSecond && index === 1 ? [] : [{ ...input, title, done: false }, ...shared],
+						value: omitSecond && index === 1 ? [] : [row, ...shared],
 						refreshing: false,
 					});
 			});
 		}
-		expect(reads).toBe(4);
+		expect(reads).toBe(edit ? 5 : 4);
 	});
 
 	it.each([false, true])(
