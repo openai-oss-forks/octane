@@ -160,6 +160,70 @@ describe('octane/data owner and replicas', () => {
 		expect(two()[0]!.title).toBe('Lagoon');
 	});
 
+	it('starts a fresh owner request when a new subscriber invalidates in the same turn', async () => {
+		const server = createServer();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const transport = vi.fn(server.transport).mockImplementationOnce(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			started.resolve();
+			await release.promise;
+			return reply;
+		});
+		const [first, second] = tabs(transport, 2);
+		try {
+			closers.push(first!.read(todos).subscribe(() => {}));
+			await started.promise;
+			server.rows[0]!.title = 'Atoll';
+			const handle = second!.read({ ...todos, tags: ['books'] });
+			closers.push(handle.subscribe(() => {}));
+			second!.invalidate(['books']);
+			await vi.waitFor(() => expect(handle.getSnapshot().value?.[0]?.title).toBe('Atoll'));
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it('replaces a cancelled receipt and keeps the outcome when the old request fails late', async () => {
+		const receipt = read({
+			name: 'receipt',
+			tags: ['receipt'],
+			input: schema<{ operationId: string }>(() => true),
+			output: schema<{ applied: boolean }>(() => true),
+		});
+		const started = Promise.withResolvers<void>();
+		const old = Promise.withResolvers<DataReply>();
+		const transport = vi
+			.fn<Transport>(async () => {
+				throw new Error('offline');
+			})
+			.mockImplementationOnce(() => {
+				started.resolve();
+				return old.promise;
+			})
+			.mockResolvedValueOnce({ ok: true, value: { applied: true } });
+		const [store] = tabs(transport, 1, undefined, {
+			partition: 'ada',
+			key: 'a session secret of at least sixteen bytes',
+			storage: memoryStorage(),
+			journal: { writes: [], receipt },
+		});
+		const handle = store!.read(receipt, { operationId: 'x' });
+		try {
+			const refresh = handle.refresh();
+			closers.push(handle.subscribe(() => {}));
+			await started.promise;
+			store!.invalidate(['receipt']);
+			await vi.waitFor(() => expect(handle.getSnapshot().value).toEqual({ applied: true }));
+			await refresh;
+			old.reject(new Error('cancelled'));
+			await handle.refresh();
+			expect(handle.getSnapshot()).toMatchObject({ value: { applied: true }, error: undefined });
+		} finally {
+			old.resolve({ ok: true, value: { applied: false } });
+		}
+	});
+
 	it.each([
 		['read', todos, 0],
 		['view', todoPages, 0],

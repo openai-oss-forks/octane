@@ -56,7 +56,7 @@ import {
 import { clearHostTimeout, hostDateNow, postHostTask, setHostTimeout } from '../host-task.js';
 import {
 	canReceiveValue,
-	createDataStore,
+	createStore,
 	DataRetiredError,
 	entryKey,
 	finished,
@@ -68,7 +68,6 @@ import {
 	type DataStoreOptions,
 	type Entry,
 	type PersistenceFactory,
-	withPersistence,
 } from './store.js';
 import {
 	createPersistence,
@@ -869,10 +868,13 @@ export function createDataOwner(options: {
 			if (receipt) {
 				receipts.set(key, started);
 				// An answer that is not an outcome is asked for again; the oldest outcomes are forgotten.
-				started.then(
-					(reply) => reply.ok || receipts.delete(key),
-					() => receipts.delete(key),
-				);
+				const forget = () => {
+					if (receipts.get(key) === started) receipts.delete(key);
+				};
+				asking.abort.signal.addEventListener('abort', forget, { once: true });
+				started.then((reply) => {
+					if (!reply.ok) forget();
+				}, forget);
 				if (receipts.size > 256) receipts.delete(receipts.keys().next().value!);
 			}
 			if (payload.kind === 'read') {
@@ -1193,7 +1195,10 @@ export function createReplica(
 		});
 
 	const transport: Transport = (request, signal, preview) => {
-		if (!port) return local.transport(request, signal, preview);
+		if (!port) {
+			if (request.kind === 'read' && signal.aborted) throw signal.reason;
+			return local.transport(request, signal, preview);
+		}
 		let fresh = false;
 		if (request.kind !== 'write') {
 			const key = `${request.kind}\n${entryKey(request.name, request.input)}`;
@@ -1323,12 +1328,12 @@ export function createReplica(
 	};
 
 	const listen = local.listen;
-	const store = withPersistence(forwarded, () =>
-		createDataStore({
+	const store = createStore(
+		{
 			...local,
-			transport,
 			listen: listen && ((request, signal) => (port ? viaOwner : listen)(request, signal)),
-		}),
+		},
+		{ persist: forwarded, transport },
 	);
 	const inner = internals.get(store)!;
 	inner.onSettle((op, confirmed, value) => send({ t: 'settle', op, confirmed, value }));
@@ -1490,7 +1495,7 @@ export function createReplica(
 	};
 
 	/** Settle another replica's write the way it settled. */
-	async function outcome(op: string, reply: DataReply | null) {
+	async function outcome(op: string, reply: DataReply | null, receivedAt: number) {
 		followed.delete(op);
 		const operation = inner.operation(op);
 		if (!operation || store.retired) return;
@@ -1509,7 +1514,7 @@ export function createReplica(
 			} catch {
 				output = undefined;
 			}
-			if (!store.retired) inner.confirm(operation, reply, output);
+			if (!store.retired) inner.confirm(operation, reply, output, receivedAt);
 		}
 	}
 
@@ -1654,10 +1659,12 @@ export function createReplica(
 				case 'write':
 					inOrder(() => follow(message.op, message.name, message.raw));
 					break;
-				case 'outcome':
+				case 'outcome': {
+					const receivedAt = hostDateNow();
 					if (message.validated) trust(message.reply);
-					inOrder(() => outcome(message.op, message.reply));
+					inOrder(() => outcome(message.op, message.reply, receivedAt));
 					break;
+				}
 				case 'settle':
 					inOrder(() => {
 						followed.delete(message.op);

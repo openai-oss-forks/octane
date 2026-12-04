@@ -135,7 +135,7 @@ export function pausedSubscription(handle: ReadHandle<unknown>, options: ReadSna
  * while the store is fenced.
  */
 export function loading(store: DataStore, handle: ReadHandle<unknown>): Promise<void> {
-	return internals.get(store)!.loading(handle);
+	return internals.get(store)!.loading(handle, 'ready');
 }
 
 /** The write may have reached the server. Its edit stays visible until `settle`. */
@@ -299,6 +299,7 @@ export interface StoreInternals {
 		operation: Operation,
 		reply: (DataReply & { ok: true }) | undefined,
 		output: unknown,
+		receivedAt: number,
 	): void;
 	/** Roll back a write another tab sent, which the server refused. */
 	remove(operation: Operation): void;
@@ -309,8 +310,8 @@ export interface StoreInternals {
 	onSettle(notify: (id: string, confirmed: boolean, value: unknown) => void): void;
 	/** Show every read as pending, or show them again. */
 	fence(on: boolean): void;
-	/** A suspended reader can use a saved value. */
-	loading(handle: ReadHandle<unknown>): Promise<void>;
+	/** A suspended reader can use a saved value. A replacement page needs the live result. */
+	loading(handle: ReadHandle<unknown>, wait: 'ready' | 'finished'): Promise<void>;
 	/**
 	 * Reload `reload`, then notify the readers of `changed` and of every read a changed record
 	 * reached. A reply that predates this change to `names` is treated as overtaken.
@@ -425,6 +426,18 @@ function waiter() {
 export function finished(read: PendingRead | null | undefined): Promise<void> {
 	if (!read) return Promise.resolve();
 	return (read.finished ??= waiter()).promise;
+}
+
+/** @internal Join a load that can still answer. A saved fallback alone must not block a retry. */
+export function joinLoad(
+	read: PendingRead | null | undefined,
+	pin: boolean,
+	expected?: Promise<void> | null,
+): Promise<void> | null {
+	if (!read?.work || read.work === 'failed' || read.work === 'cache') return null;
+	if (expected && read.finished?.promise !== expected) return null;
+	if (pin) read.pinned = true;
+	return finished(read);
 }
 
 /** @internal */
@@ -667,16 +680,6 @@ export type PersistenceFactory = (
 	collect: (key: string) => Saving | null | undefined,
 	inUse: (key: string) => boolean,
 ) => Persistence;
-let injected: PersistenceFactory | null = null;
-/** Build a store, in `build`, whose `persist` goes through `factory`. */
-export function withPersistence<T>(factory: PersistenceFactory, build: () => T): T {
-	injected = factory;
-	try {
-		return build();
-	} finally {
-		injected = null;
-	}
-}
 
 /** Whether two values of one read select the same records in the same places. */
 function sameRecords(before: EntitySelection[], after: EntitySelection[]): boolean {
@@ -704,8 +707,19 @@ export function selections(read: Read<any, any>, value: unknown): EntitySelectio
 }
 
 export function createDataStore(options: DataStoreOptions): DataStore {
+	return createStore(options);
+}
+
+/** @internal A replica forwards persistence and reload requests to its owner. */
+export function createStore(
+	options: DataStoreOptions,
+	replica?: {
+		persist: PersistenceFactory;
+		transport: Transport;
+	},
+): DataStore {
 	if (options.persist) checkCacheKey(options.persist.key);
-	const { transport } = options;
+	const transport = replica?.transport ?? options.transport;
 	const entries = new Map<string, Entry>();
 	const seeds = new Map<string, SeedEntry>();
 	let staleSeedTags: Set<string> | undefined;
@@ -792,10 +806,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	let retirement: Promise<void> | null = null;
 	let disposal: Promise<void> | null = null;
 	const persisted = options.persist
-		? (injected ?? ((collect, inUse) => createPersistence(options.persist!, collect, inUse)))(
-				saving,
-				(key) => !!entries.get(key)?.subscribers.size,
-			)
+		? (
+				replica?.persist ??
+				((collect, inUse) => createPersistence(options.persist!, collect, inUse))
+			)(saving, (key) => !!entries.get(key)?.subscribers.size)
 		: null;
 	const durable = new Set(options.persist?.journal?.writes);
 	if (options.persist?.journal) void recover(options.persist.journal);
@@ -1721,6 +1735,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		// Read after the feeds' positions, so no change falls between them and a value.
 		if (positions) await positions;
 		assertLive();
+		// Replicas must record even a cancelled request so its replacement asks the owner for a fresh value.
+		if (!replica && payload.kind === 'read' && signal.aborted) throw signal.reason;
 		return transport(payload, signal, preview);
 	}
 
@@ -2138,9 +2154,9 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		operation: Operation,
 		reply?: DataReply & { ok: true },
 		output?: unknown,
+		receivedAt = hostDateNow(),
 		dispatchedAt = sequence,
 	): void {
-		const receivedAt = hostDateNow();
 		const { write } = operation;
 		if (write.effect?.kind === 'create' && write.serverId) {
 			if (output === undefined) {
@@ -2467,6 +2483,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					operation.gate?.reject(new DependencyError());
 					throw new DataError(reply.code, reply.data, reply.issues);
 				}
+				const receivedAt = hostDateNow();
 				let output: unknown;
 				try {
 					output =
@@ -2475,11 +2492,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 							: reply.value;
 				} catch (error) {
 					// The server applied the write; only its reply is unreadable.
-					if (!retired) confirm(operation, reply, undefined, dispatchedAt);
+					if (!retired) confirm(operation, reply, undefined, receivedAt, dispatchedAt);
 					throw error;
 				}
 				if (retired) throw new DataRetiredError();
-				confirm(operation, reply, output, dispatchedAt);
+				confirm(operation, reply, output, receivedAt, dispatchedAt);
 				return output;
 			},
 			(error) => {
@@ -2498,7 +2515,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 	/** Each handle's entry, so a reader holding only the handle can wait for its load. */
 	const handles = new WeakMap<ReadHandle<unknown>, Entry>();
-	function prefetch(read: Read<any, any>, input: unknown, ready = false): Promise<void> {
+	function prefetch(
+		read: Read<any, any>,
+		input: unknown,
+		wait?: 'ready' | 'finished',
+	): Promise<void> {
 		if (retired) return NEVER;
 		// A suspended reader waits for the account to be confirmed, then shows what is held.
 		if (fenced) return fenced.lifted;
@@ -2507,13 +2528,16 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		// as a seed a hydrating route prefetches, is not reloaded for its age.
 		const current = entry.hasBase && !entry.stale && !(entry.served && isStale(entry));
 		const work = entry.inflight?.work;
-		if (current && !validatingWrite(work)) return Promise.resolve();
+		const join = validatingWrite(work) || (wait === 'finished' && work === 'concurrent');
+		if (current && !join) return Promise.resolve();
 		const active = pending(entry);
 		active.pinned = true;
 		const started = load(entry);
 		// After a live failure, a new caller can only join the pending restore.
 		const done =
-			ready || work === 'failed' ? (active.ready ??= waiter()).promise : finished(active);
+			wait === 'ready' || work === 'failed'
+				? (active.ready ??= waiter()).promise
+				: finished(active);
 		if (started) touch(entry);
 		return done;
 	}
@@ -2795,10 +2819,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		onSettle(notify) {
 			settled = notify;
 		},
-		loading(handle) {
+		loading(handle, wait) {
 			const entry = handles.get(handle);
 			if (!entry) return NEVER;
-			return prefetch(entry.read, entry.input, true);
+			return prefetch(entry.read, entry.input, wait);
 		},
 		fence(on) {
 			if (on === !!fenced) return;
