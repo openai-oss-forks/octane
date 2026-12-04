@@ -279,6 +279,101 @@ describe('octane/data owner and replicas', () => {
 		},
 	);
 
+	it.each([
+		['standalone', false],
+		['standalone', true],
+		['shared', false],
+		['shared', true],
+	] as const)(
+		'rechecks an offset page only for a returned author (%s, matching %s)',
+		async (mode, matching) => {
+			const user = entity(
+				'user',
+				schema<{ id: string }>(() => true),
+			);
+			const message = entity(
+				'message',
+				schema<{ id: string; authorId: string }>(() => true),
+			);
+			const page = view({
+				name: 'messages',
+				of: message,
+				with: { author: [user, 'authorId'] },
+				order: [['id', 'asc']],
+			});
+			const remove = write({ name: 'removeUser', input: user.schema, removes: user });
+			const messages = Array.from({ length: 100 }, (_, i) => ({
+				id: String(i).padStart(3, '0'),
+				authorId: `u${i}`,
+			}));
+			const deleted = new Set<string>();
+			const offsets: number[] = [];
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let hold = false;
+			const transport: Transport = async (request) => {
+				if (request.kind === 'write') {
+					deleted.add((request.input as { id: string }).id);
+					return { ok: true, value: undefined };
+				}
+				const { offset, limit } = request.input as { offset: number; limit: number };
+				offsets.push(offset);
+				const value = messages.slice(offset, offset + limit).map((row) => ({
+					...row,
+					author: deleted.has(row.authorId) ? undefined : { id: row.authorId },
+				}));
+				if (hold) {
+					started.resolve();
+					await release.promise;
+				}
+				return { ok: true, value };
+			};
+			const owner = createDataOwner({ transport });
+			const tab = () =>
+				connectedTab(owner, { transport: unshared, contracts: [page, remove] }).store;
+			const store = mode === 'shared' ? tab() : createDataStore({ transport });
+			const input = { offset: 40, limit: 10 };
+			try {
+				const list = store.read(page, input);
+				const rows = await observed(list);
+				const peer = mode === 'shared' ? tab().read(page, input) : list;
+				const other = peer === list ? rows : await observed(peer);
+				// The held reply is the first place either reader can see this author.
+				messages[input.offset]!.authorId = 'new-author';
+				offsets.length = 0;
+				hold = true;
+				const refresh = list.refresh();
+				await started.promise;
+				expect(offsets[0]).toBeGreaterThan(0);
+				if (matching) await store.write(remove, { id: 'new-author' });
+				else for (let i = 0; i < 12; i++) await store.write(remove, { id: `unrelated-${i}` });
+				const seen: string[] = [];
+				if (matching) {
+					for (const handle of new Set([list, peer]))
+						closers.push(
+							handle.subscribe(
+								() => {
+									const author = handle.getSnapshot().value?.[0]?.author;
+									if (author) seen.push(author.id);
+								},
+								{ fetch: false },
+							),
+						);
+				}
+				release.resolve();
+				await refresh;
+				if (!matching) expect(offsets).toHaveLength(1);
+				expect(rows()[0]!.authorId).toBe('new-author');
+				expect(rows()[0]!.author?.id).toBe(matching ? undefined : 'new-author');
+				await vi.waitFor(() => expect(other()).toEqual(rows()));
+				expect(seen).not.toContain('new-author');
+			} finally {
+				release.resolve();
+				await store.dispose();
+			}
+		},
+	);
+
 	it('shares a refreshed view when it contains none of the deleted rows', async () => {
 		const server = createServer();
 		const transport = vi.fn(server.transport);
