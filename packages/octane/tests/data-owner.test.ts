@@ -160,6 +160,30 @@ describe('octane/data owner and replicas', () => {
 		expect(two()[0]!.title).toBe('Lagoon');
 	});
 
+	it('starts a fresh owner request when a new subscriber invalidates in the same turn', async () => {
+		const server = createServer();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const transport = vi.fn(server.transport).mockImplementationOnce(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			started.resolve();
+			await release.promise;
+			return reply;
+		});
+		const [first, second] = tabs(transport, 2);
+		try {
+			closers.push(first!.read(todos).subscribe(() => {}));
+			await started.promise;
+			server.rows[0]!.title = 'Atoll';
+			const handle = second!.read({ ...todos, tags: ['books'] });
+			closers.push(handle.subscribe(() => {}));
+			second!.invalidate(['books']);
+			await vi.waitFor(() => expect(handle.getSnapshot().value?.[0]?.title).toBe('Atoll'));
+		} finally {
+			release.resolve();
+		}
+	});
+
 	it.each([
 		['read', todos, 0],
 		['view', todoPages, 0],
