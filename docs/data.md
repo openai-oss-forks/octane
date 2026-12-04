@@ -493,14 +493,16 @@ dependency that shows every edit at once is not built in.
   `persist`, when `owner` is `null`, its worker fails to load, the owner refuses its build, cannot record
   the account, or is lost and cannot be reopened.
 - The owner sends each write once. Other replicas show it from the moment it is
-  sent and settle it the same way. Equal reads in flight are one request,
-  except a replica's reload never joins a request that may predate it. One
-  upstream connection serves every replica listening to a feed with the same
-  parameters.
+  sent and settle it the same way. If a replica disconnects, the owner still
+  checks the account and processes writes, saves and sign-out requests it
+  already received.
+- Equal reads in flight are one request, except a replica's reload never joins
+  a request that may predate it. One upstream connection serves every replica
+  listening to a feed with the same parameters.
 - A read's request runs while a replica waits on it. A replica lets go when
   its store aborts the request's signal, and the owner aborts its transport's
   signal once the last replica waiting has let go. Each preview reaches every
-  replica waiting on the request, and one that joins it starts from the
+  active replica waiting on the request, and one that joins it starts from the
   newest.
 - `serveDataOwner(options)` is the data worker module's entry. The `dataWorker`
   option of `octane()` from `octane/compiler/vite` or `@octanejs/vite-plugin`,
@@ -525,7 +527,8 @@ dependency that shows every edit at once is not built in.
   `hello` naming the account. A different account signing in retires every
   replica of the old one: values clear, pending requests reject with
   `DataRetiredError`, feeds end, and nothing in flight reaches a replica.
-- `dispose()` on a replica detaches only that window, stops its heartbeat and preserves its peers and owner persistence.
+- `dispose()` on a replica detaches only that window, stops its heartbeat and
+  preserves its peers and owner persistence. It releases the replica’s reads and feed subscriptions.
 - `retire()` on a legacy-fenced replica signs its account out in every tab and repeats the
   request every 5 seconds until the owner confirms. Retries can keep the store
   and port alive after a local `dispose()`, even if the port throws when sending
