@@ -211,7 +211,6 @@ describe('octane/data owner and replicas', () => {
 		const handle = store!.read(receipt, { operationId: 'x' });
 		try {
 			const refresh = handle.refresh();
-			closers.push(handle.subscribe(() => {}));
 			await started.promise;
 			store!.invalidate(['receipt']);
 			await vi.waitFor(() => expect(handle.getSnapshot().value).toEqual({ applied: true }));
@@ -221,6 +220,40 @@ describe('octane/data owner and replicas', () => {
 			expect(handle.getSnapshot()).toMatchObject({ value: { applied: true }, error: undefined });
 		} finally {
 			old.resolve({ ok: true, value: { applied: false } });
+		}
+	});
+
+	it('does not join another tab’s older request after invalidation during restore', async () => {
+		const server = createServer();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const transport = vi.fn(server.transport).mockImplementationOnce(async (request, signal) => {
+			const reply = await server.transport(request, signal);
+			started.resolve();
+			await release.promise;
+			return reply;
+		});
+		const [first, second] = tabs(transport, 2, undefined, {
+			partition: 'ada',
+			key: 'a session secret of at least sixteen bytes',
+			storage: memoryStorage(),
+		});
+		const list = { ...todos, tags: ['books'] };
+		const older = first!.read(list).refresh();
+		try {
+			await started.promise;
+			server.rows[0]!.title = 'Atoll';
+			const handle = second!.read(list);
+			const refresh = handle.refresh().then(() => handle.getSnapshot());
+			second!.invalidate(['books']);
+			// A second caller joins the replacement before it reaches the owner.
+			const again = handle.refresh();
+			await vi.waitFor(() => expect(handle.getSnapshot().value?.[0]?.title).toBe('Atoll'));
+			expect((await refresh).value?.[0]?.title).toBe('Atoll');
+			await again;
+		} finally {
+			release.resolve();
+			await older;
 		}
 	});
 

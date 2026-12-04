@@ -1194,15 +1194,21 @@ export function createReplica(
 			send({ t: 'request', id, request, fresh, receipt, keep: saves });
 		});
 
-	const transport: Transport = (request, signal, preview) => {
+	const transport = (
+		request: DataRequest,
+		signal: AbortSignal,
+		preview?: (value: unknown) => void,
+		replacement = false,
+	) => {
 		if (!port) {
 			if (request.kind === 'read' && signal.aborted) throw signal.reason;
 			return local.transport(request, signal, preview);
 		}
-		let fresh = false;
+		// Invalidation can replace a cache restore before this tab has asked the owner.
+		let fresh = replacement;
 		if (request.kind !== 'write') {
 			const key = `${request.kind}\n${entryKey(request.name, request.input)}`;
-			fresh = askedFor.delete(key);
+			fresh = askedFor.delete(key) || fresh;
 			askedFor.add(key);
 			if (askedFor.size > 512) askedFor.delete(askedFor.values().next().value!);
 		}

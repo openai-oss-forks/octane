@@ -313,6 +313,81 @@ describe('shared reads', () => {
 		},
 	);
 
+	it.each([false, true])(
+		'shows the whole feed edit to subscribers and abort listeners (also invalidates: %s)',
+		async (invalidate) => {
+			const list = read({ name: 'list', output: Todo.list, tags: ['todo'] });
+			const other = { ...list, name: 'other', tags: [] };
+			const row = { id: 'a', title: 'old', done: false };
+			const updated = { ...row, title: 'new' };
+			const seen: unknown[] = [];
+			const store = createDataStore({
+				transport(_, signal) {
+					signal.addEventListener('abort', aborted);
+					return new Promise(() => {});
+				},
+			});
+			const one = store.read(list);
+			const two = store.read(other);
+			const observe = () => seen.push([one.getSnapshot().value, two.getSnapshot().value]);
+			const aborted = vi.fn(observe);
+			const notified = vi.fn(observe);
+			try {
+				await store.publish(list, undefined, [row]);
+				await store.publish(other, undefined, [row]);
+				one.subscribe(notified, { fetch: false });
+				const refresh = one.refresh();
+				store.invalidate(['todo']);
+				await settled();
+				seen.length = 0;
+				notified.mockClear();
+				receive(store, [
+					{ put: Todo, value: updated },
+					...(invalidate ? [{ invalidates: ['todo'] }] : []),
+				]);
+				expect(notified).toHaveBeenCalled();
+				expect(aborted).toHaveBeenCalled();
+				for (const pair of seen) expect(pair).toEqual([[updated], [updated]]);
+				receive(store, [{ read: list, value: [updated] }]);
+				await refresh;
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
+	it.each([false, true])(
+		'keeps the usual feed fallback after the last reader leaves a replacement (cancel: %s)',
+		async (cancel) => {
+			const list = read({ name: 'list', output: Todo.list, tags: ['todo'], cancel });
+			const row = { id: 'a', title: 'old', done: false };
+			const updated = { ...row, title: 'new' };
+			const offline = new Error('offline');
+			const store = createDataStore({
+				transport: async () => {
+					throw offline;
+				},
+			});
+			try {
+				await store.publish(list, undefined, [row]);
+				const handle = store.read(list);
+				const stop = handle.subscribe(() => {});
+				const refresh = handle.refresh();
+				store.invalidate(['todo']);
+				stop();
+				receive(store, [{ put: Todo, value: updated }]);
+				await refresh;
+				expect(handle.getSnapshot()).toMatchObject({
+					value: [cancel ? updated : row],
+					stale: true,
+					error: offline,
+				});
+			} finally {
+				await store.dispose();
+			}
+		},
+	);
+
 	it.each(['put', 'remove'])(
 		'keeps a feed %s during cancellation of a related read',
 		async (edit) => {
@@ -574,6 +649,49 @@ describe('shared reads', () => {
 		},
 	);
 
+	describe.each(['start', 'reply'])('when a subscriber throws on refresh %s', (when) => {
+		it.each(['none', 'prefetch', 'refresh'])(
+			'keeps only the work requested by %s',
+			async (join) => {
+				const { store, calls, handle } = pendingReads();
+				const error = new Error('notification failed');
+				let next: Promise<void> | undefined;
+				let notified = false;
+				if (when === 'start') await store.publish(count, undefined, 1);
+				const stop = handle.subscribe(
+					() => {
+						if (notified || handle.getSnapshot().value !== 1) return;
+						notified = true;
+						if (when === 'reply') store.invalidate(['todo']);
+						if (join === 'prefetch') next = store.prefetch(count, undefined);
+						if (join === 'refresh') next = handle.refresh();
+						throw error;
+					},
+					{ fetch: false },
+				);
+				try {
+					if (when === 'start') expect(() => handle.refresh()).toThrow(error);
+					else {
+						const first = handle.refresh();
+						await settled();
+						calls[0]!.resolve({ ok: true, value: 1 });
+						await expect(first).rejects.toBe(error);
+					}
+					stop();
+					expect(handle.getSnapshot().refreshing).toBe(join !== 'none');
+					store.invalidate(['todo']);
+					await settled();
+					expect(handle.getSnapshot().refreshing).toBe(join === 'refresh');
+					if (join === 'refresh') calls.at(-1)!.resolve({ ok: true, value: 2 });
+					await next;
+					expect(handle.getSnapshot().value).toBe(join === 'refresh' ? 2 : 1);
+				} finally {
+					await store.dispose();
+				}
+			},
+		);
+	});
+
 	it.each(['unsubscribe', 'invalidate', 'forget', 'publish', 'feed'])(
 		'lets an abort listener refresh the read during %s',
 		async (action) => {
@@ -595,6 +713,37 @@ describe('shared reads', () => {
 			calls[1]!.resolve({ ok: true, value: 5 });
 			await settled();
 			expect(result).toBe(5);
+			await store.dispose();
+		},
+	);
+
+	it.each(['value', 'error', 'failure without a reason'])(
+		'waits for the replacement %s after a feed invalidation',
+		async (outcome) => {
+			const { store, calls, handle } = pendingReads();
+			await store.publish(count, undefined, 1);
+			handle.subscribe(() => {}, { fetch: false });
+			const inspect = vi.fn(() => handle.getSnapshot());
+			const refresh = handle.refresh().then(inspect);
+			await settled();
+			receive(store, [{ invalidates: ['todo'] }]);
+			calls[0]!.resolve({ ok: true, value: 2 });
+			await settled();
+			expect(inspect).not.toHaveBeenCalled();
+			expect(handle.getSnapshot()).toMatchObject({ value: 1, stale: true, refreshing: true });
+
+			const error = new Error('offline');
+			if (outcome === 'value') calls[1]!.resolve({ ok: true, value: 3 });
+			else calls[1]!.reject(outcome === 'error' ? error : undefined);
+			const snapshot = await refresh;
+			expect(snapshot.value).toBe(outcome === 'value' ? 3 : 1);
+			if (outcome === 'failure without a reason') expect(snapshot.error).toBeInstanceOf(Error);
+			else expect(snapshot.error).toBe(outcome === 'error' ? error : undefined);
+			expect(snapshot.refreshing).toBe(false);
+			expect(snapshot.stale).toBe(outcome !== 'value');
+			store.invalidate(['todo']);
+			await settled();
+			expect(calls).toHaveLength(2);
 			await store.dispose();
 		},
 	);
@@ -685,6 +834,21 @@ describe('shared reads', () => {
 			await store.dispose();
 			clock.uninstall();
 		}
+	});
+
+	it('follows successive invalidations of a cold read even when old requests ignore cancellation', async () => {
+		const { store, calls, handle } = pendingReads();
+		const inspect = vi.fn(() => handle.getSnapshot());
+		const refresh = handle.refresh().then(inspect);
+		await settled();
+		store.invalidate(['todo']);
+		await settled();
+		store.invalidate(['todo']);
+		await settled();
+		expect(inspect).not.toHaveBeenCalled();
+		calls.at(-1)!.resolve({ ok: true, value: 3 });
+		expect(await refresh).toMatchObject({ status: 'ready', value: 3 });
+		await store.dispose();
 	});
 
 	it('follows a new read even when cancellation delivers a value and rejects the old read', async () => {
@@ -801,6 +965,46 @@ describe('shared reads', () => {
 			await store.dispose();
 		},
 	);
+
+	it('keeps the replacement running when the last fetching reader leaves', async () => {
+		const { store, calls, handle } = pendingReads();
+		await store.publish(count, undefined, 1);
+		const stop = handle.subscribe(() => {});
+		const refresh = handle.refresh();
+		await settled();
+		stop();
+		expect(handle.getSnapshot().refreshing).toBe(true);
+		const leave = handle.subscribe(() => {});
+		store.invalidate(['todo']);
+		await settled();
+		leave();
+		expect(handle.getSnapshot()).toMatchObject({ value: 1, stale: true, refreshing: true });
+		calls[1]!.resolve({ ok: true, value: 3 });
+		await refresh;
+		expect(handle.getSnapshot()).toMatchObject({ value: 3, stale: false, refreshing: false });
+		await store.dispose();
+	});
+
+	it('reloads an unobserved refresh invalidated by a write', async () => {
+		const change = write({ name: 'change', input: count.output, invalidates: ['todo'] });
+		let first = true;
+		const store = createDataStore({
+			async transport(request) {
+				if (request.kind === 'write') {
+					expect(request.refresh).toEqual([]);
+					return { ok: true, value: null };
+				}
+				if (!first) return { ok: true, value: 2 };
+				first = false;
+				return new Promise(() => {});
+			},
+		});
+		const handle = store.read(count);
+		const refresh = handle.refresh().then(() => handle.getSnapshot());
+		await store.write(change, 1);
+		expect(await refresh).toMatchObject({ value: 2, refreshing: false });
+		await store.dispose();
+	});
 
 	it('waits for the whole feed change when it both replaces and invalidates a read', async () => {
 		const { store, calls, handle } = pendingReads();
@@ -2041,51 +2245,70 @@ describe('octane/data server-assigned IDs and server transactions', () => {
 		expect(count.getSnapshot().value).toEqual({ done: 1 });
 	});
 
-	it('rechecks the whole read if a partial feed edit overtakes a validating write refresh', async () => {
-		let resume!: () => void;
-		let hold = false;
-		const listRead = read({
-			name: todos.name,
-			entities: (list: TodoItem[]) => Todo.from(list),
-			output: {
-				'~standard': {
-					version: 1,
-					vendor: 'test',
-					validate: async (value: unknown) => {
-						if (hold) {
-							hold = false;
-							await new Promise<void>((resolve) => (resume = resolve));
-						}
-						return { value: value as TodoItem[] };
+	it.each(['subscriber', 'refresh', 'refresh with a different row'])(
+		'reloads the whole list after a partial feed edit overtakes a write reply (%s)',
+		async (reader) => {
+			let resume!: () => void;
+			let hold = false;
+			const listRead = read({
+				name: todos.name,
+				entities: (list: TodoItem[]) => Todo.from(list),
+				output: {
+					'~standard': {
+						version: 1,
+						vendor: 'test',
+						validate: async (value: unknown) => {
+							if (hold) {
+								hold = false;
+								await new Promise<void>((resolve) => (resume = resolve));
+							}
+							return { value: value as TodoItem[] };
+						},
 					},
 				},
-			},
-		});
-		const add = write({ name: addTodo.name, input: addTodo.input, invalidates: ['todo'] });
-		const server = createServer();
-		const transport = vi.fn(server.transport);
-		const store = createDataStore({ transport });
-		const list = store.read(listRead, undefined);
-		await observe(list);
-		hold = true;
-		await store.write(add, { title: 'New book' });
-		await vi.waitFor(() => expect(resume).toBeDefined());
-		for (const title of ['First', 'Second', 'Third']) {
-			server.rows[0]!.title = title;
-			receive(store, [{ put: Todo, value: { ...server.rows[0]! } }]);
-			await settled();
-			expect(list.getSnapshot().value?.[0]?.title).toBe(title);
-		}
-		expect(transport).toHaveBeenCalledTimes(2);
-		resume();
-		await vi.waitFor(() => expect(list.getSnapshot().value).toEqual(server.rows));
-		expect(transport.mock.calls.map(([request]) => request.kind)).toEqual([
-			'read',
-			'write',
-			'read',
-		]);
-		await store.dispose();
-	});
+			});
+			const add = write({ name: addTodo.name, input: addTodo.input, invalidates: ['todo'] });
+			const server = createServer();
+			const transport = vi.fn(server.transport);
+			const store = createDataStore({ transport });
+			const list = store.read(listRead, undefined);
+			const { stop } = await observe(list);
+			if (reader !== 'subscriber') transport.mockImplementationOnce(() => new Promise(() => {}));
+			const refresh =
+				reader !== 'subscriber' ? list.refresh().then(() => list.getSnapshot()) : null;
+			hold = true;
+			await store.write(add, { title: 'New book' });
+			await vi.waitFor(() => expect(resume).toBeDefined());
+			try {
+				if (refresh) {
+					if (reader === 'refresh with a different row') stop();
+					const row = reader === 'refresh with a different row' ? server.rows[1]! : server.rows[0]!;
+					row.title = 'Renamed';
+					receive(store, [{ put: Todo, value: { ...row } }]);
+					// The caller can take the replacement even while the old validator is blocked.
+					expect(await refresh).toMatchObject({ value: server.rows, refreshing: false });
+				} else {
+					for (const title of ['First', 'Second', 'Third']) {
+						server.rows[0]!.title = title;
+						receive(store, [{ put: Todo, value: { ...server.rows[0]! } }]);
+						await settled();
+						expect(list.getSnapshot().value?.[0]?.title).toBe(title);
+					}
+					expect(transport).toHaveBeenCalledTimes(2);
+					resume();
+					await vi.waitFor(() => expect(list.getSnapshot().value).toEqual(server.rows));
+					expect(transport.mock.calls.map(([request]) => request.kind)).toEqual([
+						'read',
+						'write',
+						'read',
+					]);
+				}
+			} finally {
+				resume();
+				await store.dispose();
+			}
+		},
+	);
 
 	it.each(['prefetch', 'subscribe', 'expiry'])(
 		'rechecks a bundled answer overtaken by a feed removal on %s',

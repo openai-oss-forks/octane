@@ -17,7 +17,6 @@
 import { clearHostTimeout, setHostTimeout } from '../host-task.js';
 import { parse, type Entity, type Feed, type FeedChange, type FeedFrame } from './contracts.js';
 import {
-	canReceiveValue,
 	DataRetiredError,
 	entryKey,
 	internals,
@@ -212,6 +211,7 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 		entries,
 		reloadPending,
 		holding,
+		editable,
 		persisted,
 		invalidate,
 		invalidateSeeds,
@@ -267,8 +267,7 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 		names.add(entity.name);
 		if (viewed(entity, id, value ?? undefined)) record(entity, id, value, reload);
 		reloadPending(entity.name, reload);
-		for (const entry of holding(entity, id))
-			if (canReceiveValue(entry)) edit(entry, entity, id, value);
+		for (const entry of holding(entity, id)) if (editable(entry)) edit(entry, entity, id, value);
 	}
 
 	/** Put or remove the record in a read the server ordered, which views do not cover. */

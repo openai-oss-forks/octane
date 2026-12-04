@@ -107,6 +107,7 @@ export interface ReadHandle<T> {
 	 * can still fetch. Resubscribe to change the option.
 	 */
 	subscribe(notify: () => void, options?: { readonly fetch?: boolean }): () => void;
+	/** Reload and wait for any replacement, even without subscribers. Check the snapshot for errors. */
 	refresh(): Promise<void>;
 }
 
@@ -173,7 +174,7 @@ export interface DataStore {
 	write<I, O>(write: Write<I, O>, input: I): Promise<O>;
 	/** A form for a write that declares `form` fields; `key` separates instances, such as rows. */
 	form<I, O>(write: Write<I, O>, key?: string): FormHandle<I, O>;
-	/** Mark reads with one of these tags or entity names stale; observed ones reload. */
+	/** Mark matching reads stale. A fetching subscriber or pending refresh requests a reload. */
 	invalidate(tags: readonly string[]): void;
 	/**
 	 * Name the outcome of an uncertain write, once a receipt lookup has
@@ -258,6 +259,8 @@ export interface StoreInternals {
 	reloadPending(name: string, reload: Set<Entry>): void;
 	/** Snapshot the readers before editing any of them changes the index. */
 	holding(entity: Entity<any>, id: string): Entry[];
+	/** Whether the held copy should take a partial feed edit. */
+	editable(entry: Entry): boolean;
 	/** Whether a view holds the record `id`, or would show `value` or move its rows for it. */
 	viewed(entity: Entity<any>, id: string, value?: unknown): boolean;
 	/** Take a record into the views, newer than every load already started; `null` removes it. */
@@ -395,9 +398,10 @@ interface PendingRead {
 		| 'publish'
 		| BundledRead
 		| null;
+	/** Keep this attempt running independently of an invalidated refresh. */
 	pinned: boolean;
-	/** An explicit refresh still needs a live result after a cache hit. */
-	refresh: boolean;
+	/** A pending refresh requests replacements even after the last subscriber leaves. */
+	refresh: { waiter: ReturnType<typeof waiter>; replacement: boolean } | null;
 	/** A nested commit must leave the decision to the outer callback that started it. */
 	commits: number;
 	/** The background commit that must report any error to its original callers. */
@@ -736,7 +740,12 @@ export function createStore(
 	options: DataStoreOptions,
 	replica?: {
 		persist: PersistenceFactory;
-		transport: Transport;
+		transport(
+			request: DataRequest,
+			signal: AbortSignal,
+			preview?: (value: unknown) => void,
+			replacement?: boolean,
+		): Promise<DataReply>;
 	},
 ): DataStore {
 	if (options.persist) checkCacheKey(options.persist.key);
@@ -1089,7 +1098,7 @@ export function createStore(
 			removed: undefined,
 			work: null,
 			pinned: false,
-			refresh: false,
+			refresh: null,
 			commits: 0,
 			notifying: null,
 			ready: null,
@@ -1427,6 +1436,10 @@ export function createStore(
 					if (ready || finished) reported = true;
 					ready?.reject(failure.error);
 					finished?.reject(failure.error);
+					// A new prefetch can keep this attempt alive, but only a new refresh
+					// can request replacements after the original caller has left.
+					if (entry.inflight === read && read.refresh && read.refresh.waiter !== read.finished)
+						dropRefresh(entry, read);
 				} else if (entry.inflight !== read) {
 					ready?.resolve();
 					finished?.resolve();
@@ -1457,6 +1470,7 @@ export function createStore(
 					read.finished.reject(issue.error);
 				} else read.finished.resolve();
 				read.finished = null;
+				read.refresh = null;
 			} else if (read.ready && entry.snapshot?.status === 'ready' && !entry.snapshot.preview) {
 				read.ready.resolve();
 				read.ready = null;
@@ -1753,13 +1767,14 @@ export function createStore(
 		payload: DataRequest,
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
+		replacement = false,
 	): Promise<DataReply> {
 		await undefined;
 		// Read after the feeds' positions, so no change falls between them and a value.
 		if (positions) await positions;
 		assertLive();
-		// Replicas must record even a cancelled request so its replacement asks the owner for a fresh value.
-		if (!replica && payload.kind === 'read' && signal.aborted) throw signal.reason;
+		if (replica) return replica.transport(payload, signal, preview, replacement);
+		if (payload.kind === 'read' && signal.aborted) throw signal.reason;
 		return transport(payload, signal, preview);
 	}
 
@@ -1877,6 +1892,7 @@ export function createStore(
 	/** Return whether a new attempt needs a snapshot. Joining an existing one changes nothing. */
 	function load(entry: Entry, live = false): boolean {
 		const pendingRead = pending(entry);
+		if (!entry.read.cancel && hasDemand(entry)) pendingRead.pinned = true;
 		const work = pendingRead.work;
 		// A feed edit can make a bundled answer obsolete before its validator returns.
 		const recheck = validatingWrite(work) && work.recheck;
@@ -1932,7 +1948,12 @@ export function createStore(
 						// An invalid preview shows nothing; the reply still decides the read.
 					}
 				};
-		void request({ kind: 'read', name: read.name, input: wireInput(entry) }, abort.signal, preview)
+		void request(
+			{ kind: 'read', name: read.name, input: wireInput(entry) },
+			abort.signal,
+			preview,
+			pendingRead.refresh?.replacement,
+		)
 			.then((reply) => {
 				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
 				requestedAt = requestTimes.get(reply);
@@ -1985,24 +2006,50 @@ export function createStore(
 			displace(entry, read);
 			read.work = null;
 			read.pinned = false;
-			read.refresh = false;
 		}
 		return (entry.attempt = ++sequence);
 	}
 
-	/** Select the replacement before notifying readers or aborting the displaced request. */
-	function invalidateEntry(entry: Entry, refresh = false): void {
-		entry.stale = true;
-		if (!refresh && entry.inflight?.work === 'cache') return;
-		const keepRestore = refresh && typeof entry.storage === 'object';
-		supersede(entry, keepRestore);
-		if (refresh) {
-			entry.inflight!.pinned = true;
-			entry.inflight!.refresh = true;
+	function dropRefresh(entry: Entry, read: PendingRead): void {
+		read.refresh = null;
+		try {
+			cancelUnused(entry);
+		} catch {
+			// Keep the original notification error if cancellation also notifies a subscriber.
 		}
+	}
+
+	function cancelUnused(entry: Entry): void {
+		if (
+			(entry.abort || entry.inflight?.work === 'failed') &&
+			entry.read.cancel &&
+			!hasDemand(entry) &&
+			!entry.inflight?.pinned &&
+			!entry.inflight?.refresh
+		) {
+			supersede(entry);
+			restoreCached(entry);
+			touch(entry);
+		}
+	}
+
+	/** Select the replacement before notifying readers or aborting the displaced request. */
+	function invalidateEntry(entry: Entry, initial = false): void {
+		entry.stale = true;
+		const read = entry.inflight;
+		if (!read?.refresh && read?.work === 'cache') return;
+		const keepRestore = !!read?.refresh && typeof entry.storage === 'object';
+		supersede(entry, keepRestore);
 		// Marking an unread entry would persist a deletion.
 		if (!keepRestore && !needsStorage(entry)) persisted?.mark(entry.key);
-		if (refresh || hasDemand(entry)) load(entry, keepRestore);
+		if (initial) load(entry, keepRestore);
+		else replace(entry, keepRestore);
+	}
+
+	function replace(entry: Entry, live = false): void {
+		const read = entry.inflight;
+		if (read?.refresh) read.refresh.replacement = true;
+		if (read?.refresh || hasDemand(entry)) load(entry, live);
 		else restoreCached(entry);
 	}
 
@@ -2079,16 +2126,7 @@ export function createStore(
 					return () => {
 						if (!created.subscribers.delete(notify)) return;
 						if (retired) return;
-						if (
-							(created.abort || created.inflight?.work === 'failed') &&
-							read.cancel &&
-							!hasDemand(created) &&
-							!created.inflight?.pinned
-						) {
-							supersede(created);
-							restoreCached(created);
-							touch(created);
-						}
+						cancelUnused(created);
 						idle(created);
 					};
 				},
@@ -2096,14 +2134,33 @@ export function createStore(
 					if (retired) return NEVER;
 					const current = entryFor(read, input);
 					const active = pending(current);
-					if (active.work === 'concurrent') {
-						active.pinned = true;
-						return finished(active);
+					const join = active.work === 'concurrent';
+					if (!join) displace(current, active);
+					const requested = (active.finished ??= waiter());
+					const previous = active.refresh;
+					const refresh = (active.refresh = {
+						waiter: requested,
+						replacement: previous?.replacement ?? false,
+					});
+					if (join) active.pinned = true;
+					else {
+						try {
+							invalidateEntry(current, true);
+							const attempt = current.attempt;
+							touch(current);
+							if (current.attempt === attempt) active.pinned = true;
+						} catch (error) {
+							// A subscriber may have started another refresh before throwing.
+							if (current.inflight === active && active.refresh === refresh) {
+								if (previous) {
+									previous.replacement = refresh.replacement;
+									active.refresh = previous;
+								} else dropRefresh(current, active);
+							}
+							throw error;
+						}
 					}
-					invalidateEntry(current, true);
-					const done = finished(active);
-					touch(current);
-					return done;
+					return requested.promise;
 				},
 			},
 			tags: tagsFor(read.tags, input),
@@ -2692,8 +2749,7 @@ export function createStore(
 						if (current()) {
 							entry.inflight!.work = null;
 							if (entry.hasBase) entry.stale = true;
-							if (hasDemand(entry)) load(entry);
-							else restoreCached(entry);
+							replace(entry);
 							commitReached([entry]);
 						}
 						throw error;
@@ -2781,6 +2837,13 @@ export function createStore(
 			}
 		},
 		holding: (entity, id) => [...selectors(`${entity.name}\n${id}`)],
+		// Keep editing the held copy while only an invalidated refresh needs the load.
+		editable: (entry) =>
+			canReceiveValue(entry) ||
+			(!!entry.abort &&
+				!!entry.inflight?.refresh?.replacement &&
+				!entry.inflight.pinned &&
+				!hasDemand(entry)),
 		viewed: (entity, id, value) =>
 			!!records.get(entity.name)?.has(id) ||
 			joining.has(`${entity.name}\n${id}`) ||
