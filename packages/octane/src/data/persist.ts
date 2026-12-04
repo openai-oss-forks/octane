@@ -158,6 +158,8 @@ async function deviceHints(): Promise<DeviceHints> {
 
 /** A saved value: the read's confirmed value and, for a view, the part of its order it held. */
 export interface Stored {
+	/** Session order supplied by an owner on restore. Never written to disk. */
+	readonly after?: number;
 	readonly value: unknown;
 	readonly savedAt: number;
 	readonly stale: boolean;
@@ -185,8 +187,15 @@ export function persistedRead(read: Read<any, any>): PersistedRead {
 	return persisted;
 }
 
+/** A lagging copy outside this history must recheck if it edits independently. */
+export const RECENT_EDITS = 32;
+
 /** A value to save, and the read it belongs to. */
 export type Saving = {
+	/** Session identity for the exact value the owner submitted, also returned on restore. */
+	readonly revision?: string | undefined;
+	/** The previous content this save derives from. A complete replacement needs no predecessor. */
+	readonly previous?: string | undefined;
 	readonly stored: Stored;
 	readonly read: PersistedRead;
 	/**
@@ -194,6 +203,12 @@ export type Saving = {
 	 * that shares one. The owner keeps the value of the newest.
 	 */
 	readonly requestedAt?: number | undefined;
+	/** A custom selection can omit names that the previous saved value depended on. */
+	readonly dynamic?: boolean | undefined;
+	/** Last owner message known before a local publish started. Seeds use zero. */
+	readonly after?: number | undefined;
+	/** Shared edits, in application order. Zero means this copy changed independently. */
+	readonly edit?: readonly (number | string)[] | undefined;
 };
 
 export interface Persistence {
@@ -204,7 +219,7 @@ export interface Persistence {
 	/** Collect `key`'s marked value now, before its read is evicted, so it is saved, not deleted. */
 	release(key: string): void;
 	/** Drop a saved value that failed validation or expired. */
-	discard(key: string, revision?: string): void;
+	discard(key: string, revision?: string, before?: number): void;
 	/** Save a durable write; resolves once it is stored, or once storage has failed. */
 	journal(write: Journaled): Promise<void>;
 	/** Remove a write from the journal once its outcome is known. */
@@ -215,7 +230,7 @@ export interface Persistence {
 	 */
 	recover(): Promise<Array<Journaled & { order: [number, number]; input?: unknown }>>;
 	/** Values saved before now that hold one of these tags are restored stale. */
-	invalidated(tags: readonly (string | null)[]): void;
+	invalidated(tags: readonly (string | null)[], at?: number): void;
 	/** The cursor a feed last saved, by its key; null when there is none. */
 	cursor(key: string): Promise<string | null>;
 	/** Save a feed's cursor, after every value already marked to save. */
@@ -379,7 +394,8 @@ export function createPersistence(
 	/** The value to save for `key`: null deletes it, undefined leaves the saved one. */
 	collect: (key: string) => Saving | null | undefined,
 	inUse: (key: string) => boolean,
-): Persistence {
+	obsolete?: (saving: Saving, key: string) => boolean,
+): Persistence & { invalidateKey(key: string, alreadyStale: boolean): void } {
 	const { storage } = options;
 	let cipher!: Awaited<ReturnType<typeof createCipher>>;
 	let partition = '';
@@ -422,6 +438,7 @@ export function createPersistence(
 	let initialized = false;
 	let closing: Map<string, Saving | null | undefined> | null = null;
 	const dirty = new Set<string>();
+	let conflicts: Set<string> | undefined;
 	const touched = new Set<string>();
 	const removed = new Set<string>();
 	let scheduled = false;
@@ -566,9 +583,52 @@ export function createPersistence(
 		}
 	}
 
+	// A conflicting edit may name none of the tags held by the saved copy.
+	// Keep that exact value and its age, but require a recheck after restart.
+	async function markStale(name: string) {
+		const meta = metas.get(name);
+		if (!meta) return;
+		const revision = revisionOf(meta);
+		const text = prepared.get(name)?.value ?? (await storage.get(partition, name));
+		const stored =
+			text === undefined
+				? undefined
+				: await cipher
+						.open(text, name)
+						.then(decodeStored)
+						.catch(() => undefined);
+		if (!stored) {
+			// As on restore, discard an unreadable value before committing a cursor.
+			if (currentRevision(name, revision)) forget(name);
+			return;
+		}
+		if (stored.stale) return;
+		const value = await cipher.seal(encodeStored({ ...stored, stale: true }), name);
+		const current = currentRevision(name, revision);
+		if (!current) return;
+		const updated = { ...current, size: value.length };
+		revisions.set(updated, revision);
+		metas.set(name, updated);
+		prepared.set(name, { meta: updated, value });
+	}
+
 	async function flush(mayRetry: boolean): Promise<void> {
 		await ready;
 		if (cleared) return;
+		// A queued value already checks its revision below. Otherwise prepare
+		// the saved copy before taking the cursor checkpoint, even on retry.
+		if (conflicts)
+			for (const key of conflicts) {
+				if (!dirty.has(key) && !collected.has(key)) {
+					try {
+						await markStale(await nameOf(key));
+					} catch {
+						retryOnce(mayRetry);
+						return;
+					}
+				}
+				conflicts.delete(key);
+			}
 		const now = hostDateNow();
 		const at = Math.max(now, markTime);
 		const keys = [...new Set([...collected.keys(), ...dirty])];
@@ -577,6 +637,12 @@ export function createPersistence(
 		const saves = keys.map((key) =>
 			closing?.has(key) ? closing.get(key) : dirty.has(key) ? collect(key) : collected.get(key),
 		);
+		// A delayed save can have been collected before an owner change in this checkpoint.
+		if (obsolete)
+			for (const [i, saving] of saves.entries()) {
+				if (saving && obsolete(saving, keys[i]!))
+					saves[i] = { ...saving, stored: { ...saving.stored, stale: true } };
+			}
 		collected.clear();
 		dirty.clear();
 		// Later frames can arrive while encryption or storage is pending. Their
@@ -605,6 +671,7 @@ export function createPersistence(
 				lastUsed: now,
 				version: await versionOf(read),
 			};
+			if (saving.revision) revisions.set(meta, saving.revision);
 			metas.set(name, meta);
 			removed.delete(name);
 			prepared.set(name, { meta, value });
@@ -686,6 +753,7 @@ export function createPersistence(
 		prepared.clear();
 		marks.clear();
 		cursors.clear();
+		conflicts?.clear();
 		dirty.clear();
 		touched.clear();
 		removed.clear();
@@ -725,6 +793,12 @@ export function createPersistence(
 				if (currentRevision(name, revision)) forget(name);
 				return undefined;
 			}
+		},
+		invalidateKey(key, alreadyStale) {
+			// A repeated conflict can retry a failed read or commit, but the
+			// same revision only needs to be opened and marked stale once.
+			if (!alreadyStale) (conflicts ??= new Set()).add(key);
+			schedule();
 		},
 		mark(key) {
 			dirty.add(key);

@@ -484,6 +484,56 @@ function connectReplica(port: MessagePort) {
 }
 ```
 
+- After a host changes data, call `owner.invalidate(tags)` once before
+  reporting success. For example, after completing a task, call
+  `owner.invalidate(['tasks'])`. The owner immediately
+  stops sharing older matching requests and marks saved results stale. A
+  window that opens now gets a new request or joins one started after the
+  change. Connected windows receive the invalidation over their ports and
+  share overlapping reloads. The call returns before windows finish reloading.
+  A second change requires another request.
+  Unrelated requests stay available. Pages that request the same rows with
+  different tags use separate requests. Only the latest request for those
+  rows is available to share, so switching tags can require another fetch.
+  If a custom `entities` selector needs
+  the result to identify its records, the owner conservatively stops sharing
+  that pending request. A window already waiting checks the result and
+  reloads only if it selects a changed entity. Windows that already know
+  which entities they selected can share a matching reload. A custom result
+  can omit an entity the previous saved value selected. If a tag changes
+  while that result is pending, restoring it can require another read even
+  when the tag was unrelated.
+  A repeat read normally starts a separate request. While a window still
+  needs a replacement for a shared change, it can join a request that began
+  after that change. This also applies if it cancelled its first attempt
+  and then reopened the read. Explicit local refreshes and calls to
+  `store.invalidate(tags)` still request a separate load.
+  A fenced owner throws if it has no account. In explicit mode, await
+  `owner.activate(account)` first. In legacy mode, wait until the owner
+  handles a request from a replica for the current account.
+  A tab can display its seed or publish a value before admission. On
+  admission it checks both against earlier host changes and reloads affected reads.
+  If a local `publish` starts before admission, the owner may need another
+  read to establish which value belongs in the cache.
+  A returning window receives the tags it missed while suspended. The owner
+  keeps the latest change for up to 16,384 tags. If it has dropped a tag,
+  it can require an extra read or ask the window to refresh all held reads.
+- A matching host change takes precedence over an earlier event still
+  being checked. A partial edit can update a stale value while its replacement
+  loads, but cannot overwrite that replacement. Order mixed edits and changes
+  across streams at the source. Include tags for every view a change can
+  affect. A tab holding overlapping views can use the order in which the
+  owner started the reads. A row missing from a newer page can still
+  belong in another view. The tab may need to recheck that view separately.
+  If two windows edit the same saved copy independently, the owner can
+  keep one result and mark it stale so the next reader checks it again.
+  A window that falls behind the recent edit history can also need this check.
+  If a tag changes while a write is in transit, a bundled value for that
+  tag can be ambiguous. The tab checks it again when a reader needs it.
+- Rebuild the owner and replicas together for worker protocol 11.
+  `sharedOwner` includes the protocol version in the worker name, so older
+  tabs keep their own worker. If you supply ports yourself, connect only
+  owners and replicas that use the same protocol.
 - With `contracts`, every read, write and feed the app uses (the data worker
   imports them from `octane/data/manifest`), the owner validates what the
   server sends with the build's schemas when its contracts' identity is the
@@ -511,11 +561,9 @@ function connectReplica(port: MessagePort) {
   sent and settle it the same way. If a replica disconnects, the owner still
   checks the account and processes writes, saves and sign-out requests it
   already received.
-- A replica can join only the latest request for the same read and input,
-  and only if its tags match. For example, if three tabs request the same
-  rows with tags A, B and A in that order, each starts a request. An
-  independent reload starts a new request. One upstream connection serves
-  every replica listening to a feed with the same parameters.
+- Equal reads with the same tags share an in-flight request. An independent
+  reload starts a new request. One upstream connection serves every replica
+  listening to a feed with the same parameters.
 - A read's request runs while a replica waits on it. A replica lets go when
   its store aborts the request's signal, and the owner aborts its transport's
   signal once the last replica waiting has let go. Each preview reaches every
@@ -572,10 +620,6 @@ function connectReplica(port: MessagePort) {
   stay open.
 - While a replica is fenced, `prefetch` waits for the fence to lift, so a
   suspended reader shows the confirmed value rather than none.
-- Rebuild the owner and replicas together for worker protocol 10.
-  `sharedOwner` includes the protocol version in the worker name, so older
-  tabs keep their own worker. If you supply ports yourself, connect only
-  owners and replicas that use the same protocol.
 - `createDataOwner({ persist: (account) => PersistOptions })`, which
   `serveDataOwner` passes through, makes the owner the only writer of the
   account's encrypted cache and write journal. A replica with `persist`
@@ -589,7 +633,8 @@ function connectReplica(port: MessagePort) {
   for it, and is not saved over the newer value.
 - The owner usually keeps a copy of a reply until a tab saves it or every
   recipient releases it. A tab that accepts the same object can then save
-  it without copying it back. The tab sends the value back if it changes or two earlier
+  it without copying it back, even if an unrelated change arrived during
+  the read. The tab sends the value back if it changes or two earlier
   replies are still waiting to be saved. The owner never keeps a read
   with `persist: false`. A view saves its rows as before.
 - A durable write in flight to an owner that crashes settles by itself: once
@@ -605,9 +650,10 @@ function connectReplica(port: MessagePort) {
 - A replica hydrates from its page's seed without waiting on the owner, then
   offers each seeded read (not view) to the other tabs with its load time.
   Tabs compare seeds only when the read, input and tags match. Tabs with
-  different tags can keep different values for the same input. When the tags
-  match, a tab holding an older value takes the seed. A tab holding a newer
-  value offers its own back. Joining a feed connection that stands
+  different tags can keep different values for the same input. A tab holding
+  a fresh but older value takes it. A tab with a newer value offers its own
+  back. A stale read still needs a reload because a seed can predate the change.
+  Joining a feed connection that stands
   at another position than the seed's cursor is a gap: the replica reloads
   what the feed covers.
 
