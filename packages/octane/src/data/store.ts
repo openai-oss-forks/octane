@@ -427,6 +427,18 @@ export function finished(read: PendingRead | null | undefined): Promise<void> {
 	return (read.finished ??= waiter()).promise;
 }
 
+/** @internal Join a load that can still answer. A saved fallback alone must not block a retry. */
+export function joinLoad(
+	read: PendingRead | null | undefined,
+	pin: boolean,
+	expected?: Promise<void> | null,
+): Promise<void> | null {
+	if (!read?.work || read.work === 'failed' || read.work === 'cache') return null;
+	if (expected && read.finished?.promise !== expected) return null;
+	if (pin) read.pinned = true;
+	return finished(read);
+}
+
 /** @internal */
 export interface Entry {
 	readonly read: Read<any, any>;
