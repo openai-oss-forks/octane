@@ -28,6 +28,7 @@ import {
 	type Listener,
 	type OwnerPort,
 	type PersistOptions,
+	type Read,
 	type ReadHandle,
 	type StandardSchema,
 	type Transport,
@@ -50,6 +51,34 @@ afterEach(() => {
 	for (const close of closers.splice(0)) close();
 });
 
+/** Check what survives a restart without writing the probe's access times into the shared cache. */
+async function savedSnapshot<I, O>(persist: PersistOptions, read: Read<I, O>, input: I) {
+	const offline = createDataStore({
+		persist: { ...persist, storage: { ...persist.storage, async commit() {} } },
+		transport: async () => ({ ok: false, code: 'offline' }),
+	});
+	try {
+		await offline.prefetch(read, input);
+		return offline.read(read, input).getSnapshot();
+	} finally {
+		await offline.dispose();
+	}
+}
+
+async function waitForSaved<I, O>(
+	persist: PersistOptions,
+	read: Read<I, O>,
+	input: I,
+	value: O,
+	stale?: boolean,
+) {
+	await vi.waitFor(async () => {
+		const snapshot = await savedSnapshot(persist, read, input);
+		expect(snapshot.value).toEqual(value);
+		if (stale !== undefined) expect(snapshot.stale).toBe(stale);
+	});
+}
+
 /** Every contract the tabs use: a tab of a build with other contracts is refused. */
 const contracts = [todos, todoPages, addTodo, setDone, removeTodo, todoChanges];
 /** A tab falls back to its own transport only when it cannot share: here, that would be a bug. */
@@ -59,10 +88,14 @@ const unsharedListener: Listener = () => {
 };
 const replicaOptions = { transport: unshared, listen: unsharedListener, contracts };
 
-function connectedTab(owner: DataOwner) {
+function connectedTab(
+	owner: DataOwner,
+	options: Parameters<typeof createReplica>[1] = replicaOptions,
+	wrap: (port: MessagePort, incoming: boolean) => OwnerPort = (port) => port,
+) {
 	const { port1, port2 } = new MessageChannel();
-	owner.connect(port1);
-	const store = createReplica(port2, replicaOptions);
+	owner.connect(wrap(port1, true));
+	const store = createReplica(wrap(port2, false), options);
 	closers.push(() => (void store.dispose(), port1.close(), port2.close()));
 	return { store, port1, port2 };
 }
@@ -306,19 +339,10 @@ describe('octane/data owner and replicas', () => {
 			const server = createServer();
 			const held: Array<() => void> = [];
 			let hold = false;
-			// The owner saves every tab's values in one cache, which counts the values it has committed.
-			const storage = memoryStorage();
-			let committed = 0;
 			const cache: PersistOptions = {
 				partition: 'ada',
 				key: 'a session secret of at least sixteen bytes',
-				storage: {
-					...storage,
-					async commit(partition, put, remove) {
-						await storage.commit(partition, put, remove);
-						if (put.some((item) => item.value !== undefined)) committed++;
-					},
-				},
+				storage: memoryStorage(),
 			};
 			const [first, second] = tabs(
 				async (request, signal) => {
@@ -331,14 +355,6 @@ describe('octane/data owner and replicas', () => {
 				undefined,
 				cache,
 			);
-			/** What a store starting from the cache, with no network, shows for the read. */
-			const restored = async () => {
-				const offline = createDataStore({ transport: () => new Promise(() => {}), persist: cache });
-				const handle = offline.read(read as typeof todos, undefined);
-				closers.push(handle.subscribe(() => {}));
-				await vi.waitFor(() => expect(handle.getSnapshot().value).toBeDefined());
-				return handle.getSnapshot().value!;
-			};
 			const one = await observed(first!.read(read as typeof todos, undefined));
 			const two = await observed(second!.read(read as typeof todos, undefined));
 			// Writes do not push the read out of what the tab remembers asking for.
@@ -353,12 +369,10 @@ describe('octane/data owner and replicas', () => {
 			// The second tab reloads after the change, so the first tab's request cannot answer it.
 			const newer = second!.read(read as typeof todos, undefined).refresh();
 			await vi.waitFor(() => expect(held).toHaveLength(2));
-			const before = committed;
 			held[1]!();
 			await newer;
 			expect(two()[0]!.title).toBe('Atoll');
-			await vi.waitFor(() => expect(committed).toBeGreaterThan(before));
-			expect((await restored())[0]!.title).toBe('Atoll');
+			await waitForSaved(cache, read as typeof todos, undefined, two());
 			held[0]!();
 			await older;
 			await new Promise((resolve) => setTimeout(resolve, 50));
@@ -366,15 +380,14 @@ describe('octane/data owner and replicas', () => {
 			expect(two()[0]!.title).toBe('Atoll');
 			expect(one()[0]!.title).toBe('Tides');
 			// Nor does it take the cache back: the next session starts from the newer value.
-			expect((await restored())[0]!.title).toBe('Atoll');
+			await waitForSaved(cache, read as typeof todos, undefined, two());
 
 			// The first tab is not left behind: what it reloads next is the newest, and is saved.
 			hold = false;
 			server.rows[0]!.title = 'Reef';
-			const saved = committed;
 			await first!.read(read as typeof todos, undefined).refresh();
-			await vi.waitFor(() => expect(committed).toBeGreaterThan(saved));
-			expect((await restored())[0]!.title).toBe('Reef');
+			expect(one()[0]!.title).toBe('Reef');
+			await waitForSaved(cache, read as typeof todos, undefined, one());
 		},
 	);
 
@@ -3470,5 +3483,127 @@ describe('octane/data journal recovered through the owner', () => {
 		session();
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(log).toEqual([]);
+	});
+});
+
+describe('owner invalidation', () => {
+	const text = schema<string>((value) => typeof value === 'string');
+	const tasks = read({
+		name: 'tasks',
+		input: text,
+		output: text,
+		tags: (project) => [project],
+		fresh: 60_000,
+	});
+	const contracts = [tasks];
+	function cache(delay = 0): PersistOptions {
+		return {
+			partition: 'tasks',
+			key: 'a session secret of at least sixteen bytes',
+			storage: memoryStorage(),
+			delay,
+		};
+	}
+
+	function connect(
+		owner: DataOwner,
+		persist?: PersistOptions,
+		using: Parameters<typeof createReplica>[1]['contracts'] = contracts,
+	) {
+		let failures: Error[] = [];
+		const { store } = connectedTab(
+			owner,
+			{ ...replicaOptions, contracts: using, persist },
+			(port, incoming) => {
+				return {
+					addEventListener: (_, receive) => port.addEventListener('message', receive),
+					start: () => port.start(),
+					postMessage(message) {
+						if (!incoming && failures.length) throw failures.shift()!;
+						port.postMessage(message);
+					},
+				};
+			},
+		);
+		return {
+			store,
+			failSends(...errors: Error[]) {
+				failures = errors;
+			},
+		};
+	}
+
+	async function savedPeers() {
+		const persist = cache();
+		const owner = createDataOwner({
+			transport: async () => ({ ok: true, value: 'saved' }),
+			persist: () => persist,
+		});
+		const first = connect(owner, persist);
+		const peer = connect(owner, persist).store;
+		await first.store.prefetch(tasks, 'one');
+		await peer.prefetch(tasks, 'one');
+		await waitForSaved(persist, tasks, 'one', 'saved');
+		return { first, peer };
+	}
+
+	it.each(['retire', 'dispose'] as const)(
+		'finishes %s when sending the last stale mark fails',
+		async (action) => {
+			const { first, peer } = await savedPeers();
+			const failure = new Error('send failed');
+			first.failSends(failure);
+			first.store.invalidate(['other']);
+			expect(() => first.store[action]()).toThrow(failure);
+			expect(first.store.retired).toBe(true);
+			expect(first.store.read(tasks, 'one').getSnapshot().value).toBeUndefined();
+			if (action === 'retire') await vi.waitFor(() => expect(peer.retired).toBe(true));
+			else {
+				await peer.read(tasks, 'one').refresh();
+				expect(peer.read(tasks, 'one').getSnapshot().value).toBe('saved');
+			}
+		},
+	);
+
+	it('can retry disposal to release the last reader after disconnect fails', async () => {
+		const item = read({ name: 'item', output: text, cancel: true });
+		const started = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		const owner = createDataOwner({
+			transport: async (_, signal) => {
+				started.resolve(signal);
+				await release.promise;
+				return { ok: true, value: 'done' };
+			},
+		});
+		const tab = connect(owner, undefined, [item]);
+		closers.push(tab.store.read(item).subscribe(() => {}));
+		try {
+			const signal = await started.promise;
+			const failure = new Error('disconnect failed');
+			tab.failSends(failure);
+			expect(() => tab.store.dispose()).toThrow(failure);
+			await tab.store.dispose();
+			await vi.waitFor(() => expect(signal.aborted).toBe(true));
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it('reports both failed sends and still retries sign-out', async () => {
+		const { first, peer } = await savedPeers();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+		try {
+			const errors = [new Error('save failed'), new Error('sign-out failed')];
+			first.failSends(...errors);
+			first.store.invalidate(['other']);
+			expect(() => first.store.retire()).toThrow(expect.objectContaining({ errors }));
+			expect(first.store.retired).toBe(true);
+			await vi.advanceTimersByTimeAsync(30_000);
+			await vi.waitFor(() => expect(peer.retired).toBe(true));
+		} finally {
+			first.failSends();
+			vi.useRealTimers();
+		}
 	});
 });

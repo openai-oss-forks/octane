@@ -1534,17 +1534,41 @@ export function createReplica(
 						})
 					: (ownPersistence() as any)[op](...args),
 		);
-	const persistTell = (op: PersistOp, args: readonly unknown[]) =>
-		void served.then(() => {
-			if (!disposed)
-				port ? send({ t: 'persist', id: 0, op, args }) : (ownPersistence() as any)[op](...args);
-		});
+	// Disposal can run before the admission promise delivers a queued stale mark.
+	// Drain these notifications before the final values and cursors on that port.
+	const notifications = new Set<() => void>();
+	function persistTell(op: PersistOp, args: readonly unknown[]) {
+		const deliver = () => {
+			if (!notifications.delete(deliver) || disposed) return;
+			if (port) send({ t: 'persist', id: 0, op, args });
+			else (ownPersistence() as any)[op](...args);
+		};
+		notifications.add(deliver);
+		void served.then(deliver);
+	}
 	const marked = new Set<string>();
+	const cursors = new Map<string, string>();
+	let scheduled = false;
+	function scheduleSave() {
+		if (scheduled) return;
+		scheduled = true;
+		void served.then(() => postHostTask(flush));
+	}
+	function dropPending() {
+		notifications.clear();
+		marked.clear();
+		released.clear();
+		cursors.clear();
+	}
 	/** Send what changed once per host task, as a local store saves once per task. */
 	const flush = () => {
-		if (disposed) return (marked.clear(), released.clear());
+		scheduled = false;
+		for (const deliver of notifications) deliver();
+		if (disposed) return dropPending();
 		const keys = [...marked];
+		const positions = [...cursors];
 		marked.clear();
+		cursors.clear();
 		for (const key of keys) {
 			if (!port) {
 				ownPersistence().mark(key);
@@ -1563,6 +1587,11 @@ export function createReplica(
 			const unchanged = { ...saving, stored: { ...saving!.stored, value: undefined } };
 			send({ t: 'persist', id: 0, op: 'save', args: [key, unchanged, true] });
 		}
+		// Never let a durable cursor pass the values from the same batch.
+		for (const [key, cursor] of positions) {
+			if (port) send({ t: 'persist', id: 0, op: 'keepCursor', args: [key, cursor] });
+			else ownPersistence().keepCursor(key, cursor);
+		}
 	};
 	/** Marked values collected before their reads were evicted, for the next flush. */
 	const released = new Map<string, ReturnType<Parameters<PersistenceFactory>[0]>>();
@@ -1578,7 +1607,7 @@ export function createReplica(
 			restore: (key, read) => persistAsk('restore', [key, read]),
 			mark(key) {
 				if (disposed) return;
-				if (marked.size === 0) void served.then(() => postHostTask(flush));
+				scheduleSave();
 				marked.add(key);
 				released.delete(key);
 			},
@@ -1591,7 +1620,11 @@ export function createReplica(
 			recover: () => persistAsk('recover', []),
 			invalidated: (tags) => persistTell('invalidated', [tags]),
 			cursor: (key) => persistAsk('cursor', [key]),
-			keepCursor: (key, cursor) => persistTell('keepCursor', [key, cursor]),
+			keepCursor(key, cursor) {
+				if (disposed) return;
+				scheduleSave();
+				cursors.set(key, cursor);
+			},
 			forget: (key) => persistAsk('forget', [key]),
 			dispose: () => own?.dispose() ?? Promise.resolve(),
 			clear: () => persistAsk('clear', []),
@@ -1632,29 +1665,48 @@ export function createReplica(
 			throw delivery;
 		}
 	};
-	store.retire = () => {
-		if (!store.retired) flush();
-		// Send before notifying subscribers: one may close the tab as soon as it retires.
-		if (!store.retired && asking === undefined) signOut();
-		return retireHere();
-	};
-	store.dispose = () => {
-		if (store.retired) return disposeHere();
-		flush();
-		disposed = true;
-		send({ t: 'disconnect' });
-		clearHostTimeout(asking);
-		clearHostTimeout(beat);
-		port?.close?.();
-		port = null;
-		decide(false);
-		for (const pending of replies.values()) pending.reject(new DataRetiredError());
-		replies.clear();
-		for (const call of asked.values()) call.resolve(nothing(call.op));
-		asked.clear();
-		for (const feed of feeds.values()) feed.end();
-		return disposeHere();
-	};
+	// The account can outlive this tab. Send pending changes first, but
+	// still run the normal shutdown and its retries when a send fails.
+	function afterFlush(close: () => Promise<void>): Promise<void> {
+		if (!store.retired) {
+			try {
+				flush();
+			} catch (save) {
+				// A scheduled flush must not advance the cursor past the failed save.
+				dropPending();
+				try {
+					void close().catch(() => {});
+				} catch (cleanup) {
+					throw new AggregateError([save, cleanup], 'octane/data: could not close replica');
+				}
+				throw save;
+			}
+		}
+		return close();
+	}
+	store.retire = () =>
+		afterFlush(() => {
+			// Send before notifying subscribers: one may close the tab as soon as it retires.
+			if (!store.retired && asking === undefined) signOut();
+			return retireHere();
+		});
+	store.dispose = () =>
+		afterFlush(() => {
+			if (store.retired) return disposeHere();
+			disposed = true;
+			send({ t: 'disconnect' });
+			clearHostTimeout(asking);
+			clearHostTimeout(beat);
+			port?.close?.();
+			port = null;
+			decide(false);
+			for (const pending of replies.values()) pending.reject(new DataRetiredError());
+			replies.clear();
+			for (const call of asked.values()) call.resolve(nothing(call.op));
+			asked.clear();
+			for (const feed of feeds.values()) feed.end();
+			return disposeHere();
+		});
 
 	/**
 	 * Stop waiting on the owner's port: a write already sent to it may have
@@ -1695,6 +1747,7 @@ export function createReplica(
 	function retired() {
 		disposed = true;
 		marked.clear();
+		cursors.clear();
 		clearHostTimeout(asking);
 		clearHostTimeout(beat);
 		port = null;
