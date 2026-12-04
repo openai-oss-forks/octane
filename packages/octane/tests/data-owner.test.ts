@@ -121,6 +121,37 @@ function holdReef() {
 }
 
 describe('octane/data owner and replicas', () => {
+	it.each(['addEventListener', 'start'])(
+		'can retry a port after %s fails during setup',
+		async (step) => {
+			const server = createServer();
+			const owner = createDataOwner({ transport: server.transport });
+			const { port1, port2 } = new MessageChannel();
+			closers.push(() => (port1.close(), port2.close()));
+			const failure = new Error('port not ready');
+			let ready = false;
+			const port: OwnerPort = {
+				addEventListener(type, listener) {
+					if (!ready && step === 'addEventListener') throw failure;
+					port1.addEventListener(type, listener);
+				},
+				start() {
+					if (!ready) throw failure;
+					port1.start();
+				},
+				postMessage: (message) => port1.postMessage(message),
+			};
+			expect(() => owner.connect(port)).toThrow(failure);
+			ready = true;
+			owner.connect(port);
+			const store = createReplica(port2, replicaOptions);
+			closers.push(() => void store.dispose());
+			expect((await observed(store.read(todos)))()).toEqual(server.rows);
+			await store.write(addTodo, { title: 'Lagoon' });
+			expect(server.rows.map((row) => row.title)).toEqual(['Tides', 'Lagoon']);
+		},
+	);
+
 	it('makes one request for a read two tabs load at once, and shows one tab’s reload in the other', async () => {
 		const server = createServer();
 		// A little latency, so the second tab asks while the first tab's read is in flight.
@@ -1952,6 +1983,59 @@ describe('octane/data in a SharedWorker', () => {
 		const list = await observed(replacement.store.read(todos));
 		expect(list().map((todo) => todo.title)).toEqual(['Tides']);
 	});
+
+	it.each([false, true])(
+		'keeps buffered requests when starting a port fails with fence %s',
+		async (fence) => {
+			let receive!: (event: { data: unknown }) => void;
+			let deliver!: typeof receive;
+			const buffered: unknown[] = [];
+			let ready = false;
+			let running = false;
+			const host: OwnerPort = {
+				addEventListener: (_, listener) => {
+					receive = listener;
+				},
+				postMessage: (data) => deliver({ data }),
+				start() {
+					for (const data of buffered.splice(0)) receive({ data });
+					if (!ready) throw new Error('interrupted');
+					running = true;
+				},
+			};
+			vi.stubGlobal(
+				'SharedWorker',
+				class extends EventTarget {
+					port: OwnerPort = {
+						addEventListener: (_, listener) => {
+							deliver = listener;
+						},
+						postMessage(data) {
+							if (running) receive({ data });
+							else buffered.push(data);
+						},
+					};
+				},
+			);
+			const owner = createDataOwner({
+				fence,
+				transport: async ({ name }) => ({
+					ok: true,
+					value: [{ id: name, title: name, done: false }],
+				}),
+			});
+			const store = createReplica(sharedOwner('ada'), replicaOptions);
+			closers.push(() => void store.dispose());
+			const first = store.read(todos);
+			closers.push(first.subscribe(() => {}));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(() => owner.connect(host)).toThrow('interrupted');
+			ready = true;
+			owner.connect(host);
+			expect((await observed(store.read({ ...todos, name: 'second' })))()[0]!.title).toBe('second');
+			await vi.waitFor(() => expect(first.getSnapshot().value?.[0]?.title).toBe(todos.name));
+		},
+	);
 
 	it('serves each tab that connects to the worker', async () => {
 		const server = createServer();

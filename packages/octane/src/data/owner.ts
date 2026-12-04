@@ -87,15 +87,29 @@ import { jsonExact } from './codec.js';
 /** The part of a `MessagePort` the owner and its replicas use. */
 export interface OwnerPort {
 	postMessage(message: unknown): void;
-	addEventListener(type: 'message', listener: (event: { readonly data: unknown }) => void): void;
+	addEventListener(type: 'message', listener: PortListener): void;
 	start?(): void;
 	close?(): void;
 }
+
+type PortListener = (event: { readonly data: unknown }) => void;
 
 /** Each admission belongs to one lifetime of the account, even if its recorded generation is reused. */
 interface Grant {
 	readonly account: string | null;
 	readonly ready: Promise<number>;
+}
+
+interface Connection {
+	port: OwnerPort | null;
+	receive: PortListener | null;
+	retryStart: boolean;
+	greeted: boolean;
+}
+
+// Even if the host keeps a closed port, its listener must release the owner.
+function listenerFor(connection: Connection): PortListener {
+	return (event) => connection.receive?.(event);
 }
 
 /** What a replica sends its owner. */
@@ -439,6 +453,7 @@ export function createDataOwner(options: {
 	};
 	/** The replicas of the signed-in account. A replica of a retired one is never served again. */
 	const replicas = new Set<OwnerPort>();
+	const connections = new WeakMap<OwnerPort, Connection>();
 	/** Reads in flight, by wire key, so equal reads share one request. */
 	const reading = new Map<string, Promise<DataReply>>();
 	const upstreams = new Map<string, Upstream>();
@@ -1081,6 +1096,20 @@ export function createDataOwner(options: {
 			return activation;
 		},
 		connect(port) {
+			const existing = connections.get(port);
+			if (existing) {
+				if (existing.retryStart) {
+					existing.port?.start?.();
+					existing.retryStart = false;
+				}
+				return;
+			}
+			const connection: Connection = {
+				port,
+				receive: null,
+				retryStart: false,
+				greeted: false,
+			};
 			/** A replica is served once its build matches and its account is recorded, in the order it asked. */
 			let joined: Promise<void> | null = null;
 			const handle = (message: ToOwner) => {
@@ -1107,9 +1136,11 @@ export function createDataOwner(options: {
 				else if (message.t === 'persist') persist(port, message);
 				else if (message.t !== 'hello') others(port, message);
 			};
-			port.addEventListener('message', ({ data }) => {
+			connection.receive = ({ data }) => {
 				const message = data as ToOwner;
 				if (message.t === 'hello') {
+					if (connection.greeted) return;
+					connection.greeted = true;
 					if (message.text) readsText.add(port);
 					// The first build served decides which builds share this owner.
 					if (identity === undefined) {
@@ -1126,8 +1157,21 @@ export function createDataOwner(options: {
 					}
 				} else if (joined) joined = joined.then(() => handle(message));
 				else handle(message);
-			});
-			port.start?.();
+			};
+			connections.set(port, connection);
+			try {
+				port.addEventListener('message', listenerFor(connection));
+				port.start?.();
+			} catch (error) {
+				// A buffered start may have delivered requests. Keep their admission on retry.
+				if (connection.greeted) connection.retryStart = true;
+				else if (connection.port) {
+					connection.port = null;
+					connection.receive = null;
+					connections.delete(port);
+				}
+				throw error;
+			}
 		},
 	};
 }
