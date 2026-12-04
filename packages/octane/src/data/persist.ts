@@ -414,6 +414,14 @@ export function createPersistence(
 	/** Each feed's last cursor, kept with the marks so both commit together. */
 	const cursors = new Map<string, string>();
 	let marksChanged = false;
+	// A shared owner can save a change before the listening tab accepts the cursor.
+	// Keep the exact marks separately so advancing just the cursor need not seal them again.
+	let detailKey: Promise<string> | undefined;
+	function detailName() {
+		return (detailKey ??= cipher.name(`mark-tags\n${options.partition}`));
+	}
+	let generation: string | undefined;
+	let hasDetail = false;
 	/** Saved values' metadata, by hashed name. */
 	let metas = new Map<string, StoredMeta>();
 	/** Recency changes keep content identity; a save creates a new identity. */
@@ -473,9 +481,25 @@ export function createPersistence(
 		if (saved !== undefined) {
 			const record = devalue.parse(await cipher.open(saved, marksPartition));
 			// Saved before cursors were, the record is the marks alone.
-			const [savedMarks, savedCursors] = Array.isArray(record)
+			let [savedMarks, savedCursors] = Array.isArray(record)
 				? [record, []]
 				: [record.marks, record.cursors];
+			if (record.generation) {
+				hasDetail = true;
+				try {
+					const key = await detailName();
+					const text = await storage.get(marksPartition, key);
+					if (text !== undefined) {
+						const detail = devalue.parse(await cipher.open(text, key));
+						if (detail.generation === record.generation) {
+							savedMarks = detail.marks;
+							generation = record.generation;
+						}
+					}
+				} catch {
+					// A missing or unreadable companion leaves the conservative mark and exact cursor.
+				}
+			}
 			// Seed the logical clock before applying invalidations queued during startup.
 			for (const [tag, at] of savedMarks) {
 				marks.set(tag, at);
@@ -583,6 +607,31 @@ export function createPersistence(
 		}
 	}
 
+	async function sealed(key: string, data: unknown, now: number) {
+		const value = await cipher.seal(devalue.stringify(data), key);
+		const meta = {
+			key,
+			size: value.length,
+			savedAt: now,
+			expiresAt: null,
+			lastUsed: now,
+			version: '',
+		};
+		return { meta, value };
+	}
+
+	function checkpointForSave() {
+		if (!marksChanged) return;
+		const positions = [...cursors];
+		if (!obsolete || !marks.size || !positions.length)
+			return { main: { marks: [...marks], cursors: positions }, detail: undefined };
+		// Older readers know this all-tags mark. They may recheck more values,
+		// but resume at the exact cursor and never replay an edit over its replacement.
+		const id = generation ?? crypto.randomUUID();
+		const detail = generation ? undefined : { generation: id, marks: [...marks] };
+		return { main: { marks: [[null, markTime]], cursors: positions, generation: id }, detail };
+	}
+
 	// A conflicting edit may name none of the tags held by the saved copy.
 	// Keep that exact value and its age, but require a recheck after restart.
 	async function markStale(name: string) {
@@ -647,7 +696,8 @@ export function createPersistence(
 		dirty.clear();
 		// Later frames can arrive while encryption or storage is pending. Their
 		// checkpoints belong to the next batch, with the values they changed.
-		const checkpoint = marksChanged ? { marks: [...marks], cursors: [...cursors] } : null;
+		const checkpointTime = markTime;
+		const checkpoint = checkpointForSave();
 		marksChanged = false;
 		const settled = ended.size ? [...ended] : null;
 		for (let i = 0; i < keys.length; i++) {
@@ -698,17 +748,15 @@ export function createPersistence(
 			}
 		}
 		if (!cleared && checkpoint) {
-			const value = await cipher.seal(devalue.stringify(checkpoint), marksPartition);
-			const meta = {
-				key: marksPartition,
-				size: value.length,
-				savedAt: now,
-				expiresAt: null,
-				lastUsed: now,
-				version: '',
-			};
 			try {
-				await storage.commit(marksPartition, [{ meta, value }], []);
+				const put = [await sealed(marksPartition, checkpoint.main, now)];
+				if (checkpoint.detail) put.push(await sealed(await detailName(), checkpoint.detail, now));
+				const split = 'generation' in checkpoint.main;
+				await storage.commit(marksPartition, put, !split && hasDetail ? [await detailName()] : []);
+				hasDetail = split;
+				// A change during encryption needs its own generation in the next flush.
+				if (checkpoint.detail && checkpointTime === markTime)
+					generation = checkpoint.detail.generation;
 			} catch {
 				marksChanged = true;
 				retryOnce(mayRetry);
@@ -885,6 +933,7 @@ export function createPersistence(
 				if (cleared) return;
 				// A later invalidation must outrank earlier saves, even in the same millisecond.
 				markTime = Math.max(markTime + 1, hostDateNow() + 1);
+				generation = undefined;
 				for (const tag of tags) marks.set(tag, markTime);
 				marksChanged = true;
 				schedule();
