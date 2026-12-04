@@ -1184,8 +1184,13 @@ export function createReplica(
 				() => {
 					// Unless it was answered, or asked again of another owner under a new ID.
 					if (!replies.delete(id)) return;
-					send({ t: 'cancel', id });
 					reject(signal.reason);
+					try {
+						send({ t: 'cancel', id });
+					} catch (error) {
+						// Retirement already clears this tab and retries sign-out.
+						if (!store.retired) throw error;
+					}
 				},
 				{ once: true },
 			);
@@ -1350,12 +1355,27 @@ export function createReplica(
 	const disposeHere = store.dispose;
 	let asking: unknown;
 	const signOut = () => {
-		send({ t: 'retire' });
-		asking = setHostTimeout(signOut, SIGN_OUT_RETRY_MS);
+		if (!port) return;
+		const retry = asking !== undefined;
+		try {
+			// An immediate reply can cancel the retry. A failed delivery still needs it.
+			asking = setHostTimeout(signOut, SIGN_OUT_RETRY_MS);
+			send({ t: 'retire' });
+		} catch (delivery) {
+			// Only the first attempt has a caller to notify and a tab to clear.
+			if (retry) return;
+			try {
+				void retireHere();
+			} catch (cleanup) {
+				throw new AggregateError([delivery, cleanup], 'octane/data: retirement failed');
+			}
+			throw delivery;
+		}
 	};
 	store.retire = () => {
 		if (!store.retired) flush();
-		if (port && !store.retired) signOut();
+		// Send before notifying subscribers: one may close the tab as soon as it retires.
+		if (!store.retired && asking === undefined) signOut();
 		return retireHere();
 	};
 	store.dispose = () => {
