@@ -59,6 +59,7 @@ import {
 	createStore,
 	DataRetiredError,
 	entryKey,
+	entryWireKey,
 	finished,
 	internals,
 	requestTimes,
@@ -67,6 +68,8 @@ import {
 	type DataStore,
 	type DataStoreOptions,
 	type Entry,
+	scopeKey,
+	type ReadScope,
 	type PersistenceFactory,
 } from './store.js';
 import {
@@ -155,6 +158,8 @@ type ToOwner =
 			readonly fresh: boolean;
 			/** This reader cannot join a load already this old. */
 			readonly expire?: number | undefined;
+			/** Tags and entity names this read can select. Older replicas omit them. */
+			readonly scope?: ReadScope | undefined;
 			/** A write's receipt, which every tab asking for it shares. */
 			readonly receipt: boolean;
 			/** This tab saves the read's value, so the owner keeps its reply to save for it. */
@@ -182,6 +187,7 @@ type ToOwner =
  */
 interface Offer {
 	readonly t: 'offer';
+	readonly scope?: string | undefined;
 	readonly name: string;
 	readonly input: unknown;
 	readonly value: unknown;
@@ -239,6 +245,7 @@ type ToReplica =
 	| {
 			readonly t: 'value';
 			readonly loadedAt?: number;
+			readonly scope?: string | undefined;
 			readonly name: string;
 			readonly input: unknown;
 			readonly value: unknown;
@@ -282,6 +289,7 @@ interface Copy {
 
 /** One request the owner made, shared by every replica that asked for it while it ran. */
 interface Asking {
+	readonly scope: string;
 	readonly key: string;
 	/** When it started. */
 	readonly at: number;
@@ -305,8 +313,16 @@ interface Upstream {
 	cursor: string | null;
 }
 
-function readKey(request: DataRequest, key = entryKey(request.name, request.input)): string {
-	return `${request.kind}\n${key}`;
+function requestKey(kind: string, key: string) {
+	return kind + '\n' + key;
+}
+// Equal wire requests compete for one shared reply. Local intent and
+// queued waiters still belong to the specific set of tags they requested.
+function scoped(scope: string, key: string) {
+	return scope + '\n' + key;
+}
+function repeatKey(entry: Entry) {
+	return scoped(scopeKey(entry.owner!.scope), requestKey('read', entryWireKey(entry)));
 }
 
 interface Interests {
@@ -330,7 +346,7 @@ function indexInterest(index: Interests, message: ToOwner, at: number): void {
 	) {
 		const key = entryKey(message.request.name, message.request.input);
 		index.keys[at] = key;
-		const read = readKey(message.request, key);
+		const read = scoped(scopeKey(message.scope), requestKey(message.request.kind, key));
 		if (!message.receipt && message.expire !== undefined)
 			index.previous[at] = index.latest.get(read);
 		index.latest.set(message.receipt ? `receipt\n${read}` : read, at);
@@ -960,12 +976,17 @@ export function createDataOwner(options: {
 		}
 	}
 
-	function sharedRead(key: string, { receipt, fresh, expire }: Extract<ToOwner, { t: 'request' }>) {
+	function sharedRead(
+		key: string,
+		scope: string,
+		{ receipt, fresh, expire }: Extract<ToOwner, { t: 'request' }>,
+	) {
 		if (receipt) return receipts.get(key);
 		if (fresh === true) return;
 		const shared = reading.get(key);
 		if (!shared) return;
 		const pending = asked.get(shared)!;
+		if (pending.scope !== scope) return;
 		// Only this reader needs newer work. An earlier queued reader can still join.
 		if (expire !== undefined && hostDateNow() - pending.loadedAt >= expire) return null;
 		return shared;
@@ -976,7 +997,7 @@ export function createDataOwner(options: {
 		message: Extract<ToOwner, { t: 'request' }>,
 		indexedKey?: string,
 	): void {
-		const { id, request: payload, receipt, keep } = message;
+		const { id, request: payload, receipt, keep, scope } = message;
 		const fail = (error: unknown) => post(from.port, { t: 'failed', id, error });
 		if (payload.kind === 'write') {
 			// A departed writer’s outcome still belongs to the replicas of its original account.
@@ -1011,13 +1032,15 @@ export function createDataOwner(options: {
 		}
 		/** The key a tab saves the read under. */
 		const cacheKey = indexedKey ?? entryKey(payload.name, payload.input);
-		const key = readKey(payload, cacheKey);
-		let shared = sharedRead(key, message);
+		const key = requestKey(payload.kind, cacheKey);
+		const selection = scopeKey(scope);
+		let shared = sharedRead(key, selection, message);
 		if (!shared) {
 			const loadedAt = hostDateNow();
 			const at = (lastStart = Math.max(lastStart + 1, loadedAt));
 			const asking: Asking = {
 				key,
+				scope: selection,
 				at,
 				loadedAt,
 				waiting: [],
@@ -1092,6 +1115,7 @@ export function createDataOwner(options: {
 						const value: ToReplica = {
 							t: 'value',
 							loadedAt,
+							scope: selection,
 							name: payload.name,
 							input: payload.input,
 							value: reply.value,
@@ -1154,7 +1178,7 @@ export function createDataOwner(options: {
 				if (asking) {
 					const message = queue[at]!;
 					if (message.t !== 'request') break;
-					const shared = sharedRead(asking.key, message);
+					const shared = sharedRead(asking.key, asking.scope, message);
 					if (shared === null) continue;
 					if (!shared || asked.get(shared) !== asking) break;
 				}
@@ -1167,8 +1191,10 @@ export function createDataOwner(options: {
 
 	function stopRead(asking: Asking): void {
 		if (asking.waiting.length) return;
-		if (joining.size && (queued(asking.key, asking) || queued(`receipt\n${asking.key}`, asking)))
-			return;
+		if (joining.size) {
+			const key = scoped(asking.scope, asking.key);
+			if (queued(key, asking) || queued(`receipt\n${key}`, asking)) return;
+		}
 		asking.abort.abort();
 	}
 
@@ -1557,11 +1583,14 @@ export function createReplica(
 			);
 			const receipt = request.kind === 'read' && request.name === receiptName;
 			const saves = request.kind === 'read' && saved.has(request.name);
+			// A receipt is immutable for an operation. Recovery and a normal
+			// read share its key even though only the normal read has a scope.
 			send({
 				t: 'request',
 				id,
 				request,
 				fresh,
+				scope: receipt ? undefined : entry?.owner?.scope,
 				expire: entry?.read.expire === Infinity ? undefined : entry?.read.expire,
 				receipt,
 				keep: saves,
@@ -1581,8 +1610,8 @@ export function createReplica(
 		}
 		// Invalidation can replace a cache restore before this tab has asked the owner.
 		let fresh = replacement;
-		if (request.kind !== 'write') {
-			const key = readKey(request);
+		if (entry) {
+			const key = repeatKey(entry);
 			fresh = askedFor.delete(key) || fresh;
 			askedFor.add(key);
 			if (askedFor.size > 512) askedFor.delete(askedFor.values().next().value!);
@@ -1979,11 +2008,16 @@ export function createReplica(
 	/** Offer the others what this tab holds for `entry`. */
 	const offer = (entry: Entry) => {
 		const held = inner.held(entry);
-		if (held) send({ t: 'offer', ...held, validated: cloneable(held.value) });
+		if (held)
+			send({
+				t: 'offer',
+				scope: scopeKey(entry.owner?.scope),
+				...held,
+				validated: cloneable(held.value),
+			});
 	};
-	inner.onSeed((entry, wireKey) => {
-		// A reload of a seeded read must not join a request that may predate what it reloads for.
-		askedFor.add(`read\n${wireKey}`);
+	inner.onSeed((entry) => {
+		askedFor.add(repeatKey(entry));
 		offer(entry);
 	});
 
@@ -1991,12 +2025,13 @@ export function createReplica(
 	 * Take a value another replica holds, if it loaded later than the one held
 	 * here; offer this one back if it loaded later.
 	 */
-	async function offered({ name, input, value, at, validated }: Offer) {
-		const entry = inner.wireEntry(entryKey(name, input));
+	async function offered({ name, input, value, at, validated, scope }: Offer) {
+		const source = port;
+		const entry = inner.wireEntry(entryKey(name, input), scope);
 		if (!entry) return;
 		// Check again after either wait. A newer answer may now be ours to offer back.
 		for (;;) {
-			if (store.retired || inner.entries.get(entry.key) !== entry) return;
+			if (store.retired || source !== port || inner.entries.get(entry.key) !== entry) return;
 			if (!canReceiveValue(entry, at)) {
 				await finished(entry.inflight);
 				continue;
@@ -2027,11 +2062,12 @@ export function createReplica(
 		raw: unknown,
 		requestedAt?: number,
 		validated?: boolean,
+		scope?: string,
 		loadedAt?: number,
 	) {
 		const source = port;
 		const at = loadedAt ?? requestedAt ?? hostDateNow();
-		const entry = inner.wireEntry(entryKey(name, input));
+		const entry = inner.wireEntry(entryKey(name, input), scope);
 		if (!entry || !canReceiveValue(entry, at) || store.retired) return;
 		const older = () =>
 			(entry.read.expire !== Infinity && hostDateNow() - at >= entry.read.expire) ||
@@ -2134,6 +2170,7 @@ export function createReplica(
 						message.value,
 						message.at,
 						message.validated,
+						message.scope,
 						message.loadedAt,
 					);
 					if (message.kept) {
@@ -2188,7 +2225,7 @@ export function createReplica(
  * sharedOwner includes this version in the worker name. Bump it whenever
  * either side needs a message or field that an older peer can omit or ignore.
  */
-const PROTOCOL = 9;
+const PROTOCOL = 10;
 const RETIRED: ToReplica = { t: 'retired' };
 /** What a persistence call answers when there is nothing: no entries to recover, no cursor, no value. */
 const nothing = (op: PersistOp) => (op === 'recover' ? [] : op === 'cursor' ? null : undefined);
