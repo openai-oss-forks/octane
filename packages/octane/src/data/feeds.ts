@@ -17,6 +17,8 @@
 import { clearHostTimeout, setHostTimeout } from '../host-task.js';
 import {
 	FEED_HISTORY,
+	invalidatedTags,
+	sameTags,
 	parse,
 	type Entity,
 	type Feed,
@@ -112,11 +114,12 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 				const changes = feed.changes(event, params);
 				// The connection signal also aborts synchronously when the store retires.
 				if (signal.aborted) return;
-				applyChanges(
-					store,
-					Array.isArray(changes) ? changes : [changes as never],
-					sharedFrames.get(frame),
-				);
+				const change = sharedFrames.get(frame);
+				const tags = change && invalidatedTags(changes);
+				// Two builds can share a schema but map the event differently.
+				if (change?.tags && tags?.length && sameTags(tags, change.tags))
+					source.invalidateFromOwner(tags, change.at);
+				else applyChanges(store, Array.isArray(changes) ? changes : [changes as never], change?.at);
 			} catch {
 				if (signal.aborted) return;
 				// An event the store cannot read or apply is one it missed.

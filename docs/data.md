@@ -518,7 +518,14 @@ function connectReplica(port: MessagePort) {
   A returning window receives the tags it missed while suspended. The owner
   keeps the latest change for up to 16,384 tags. If it has dropped a tag,
   it can require an extra read or ask the window to refresh all held reads.
-- A matching host change takes precedence over an earlier event still
+- For a feed, give the owner the same `contracts` as the replicas. When it
+  validates an event and `changes` returns only tag invalidations, it stops
+  sharing older matching requests before forwarding the event. Listening
+  windows can then share a replacement, including when readers reopen.
+  Keep `changes` pure because the worker and each listener can call it.
+  When the owner cannot determine the tags or the event also edits data,
+  each listener still applies the changes locally and can reload separately.
+  A matching host change takes precedence over an earlier event still
   being checked. A partial edit can update a stale value while its replacement
   loads, but cannot overwrite that replacement. Order mixed edits and changes
   across streams at the source. Include tags for every view a change can
@@ -529,8 +536,10 @@ function connectReplica(port: MessagePort) {
   keep one result and mark it stale so the next reader checks it again.
   A window that falls behind the recent edit history can also need this check.
   If a tag changes while a write is in transit, a bundled value for that
-  tag can be ambiguous. The tab checks it again when a reader needs it.
-- Rebuild the owner and replicas together for worker protocol 11.
+  tag can be ambiguous. The tab checks it again when a reader needs it,
+  even if only another tab listened to the feed. Other bundled values
+  can still apply.
+- Rebuild the owner and replicas together for worker protocol 12.
   `sharedOwner` includes the protocol version in the worker name, so older
   tabs keep their own worker. If you supply ports yourself, connect only
   owners and replicas that use the same protocol.

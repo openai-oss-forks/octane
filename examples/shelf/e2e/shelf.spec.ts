@@ -417,7 +417,7 @@ async function dataWorker(keeper: Page, namespace: string) {
 			type: 'module',
 			name,
 		});
-	}, `octane-data:11:${namespace}:ada`);
+	}, `octane-data:12:${namespace}:ada`);
 	const cdp = await keeper.context().browser()!.newBrowserCDPSession();
 	let targetId = '';
 	await expect

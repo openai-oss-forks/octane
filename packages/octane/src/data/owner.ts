@@ -43,6 +43,7 @@
 import {
 	parse,
 	FEED_HISTORY,
+	invalidatedTags,
 	TagChanges,
 	type Feed,
 	type FeedFrame,
@@ -115,6 +116,8 @@ interface Connection {
 	receive: PortListener | null;
 	retryStart: boolean;
 	greeted: boolean;
+	effects: ReadonlySet<string> | undefined;
+	feedsThrough: number;
 	/** Messages already delivered while checking the account or sending missed changes. */
 	pending: ToOwner[] | null;
 	next: number;
@@ -180,6 +183,7 @@ type ToOwner =
 	 */
 	| {
 			readonly t: 'hello';
+			readonly effects?: readonly string[];
 			readonly account: string | undefined;
 			readonly identity: string;
 			/** The tab reads a message sent as JSON text, which an earlier one does not. */
@@ -275,6 +279,7 @@ type ToReplica =
 			readonly validated?: boolean;
 	  }
 	| (RequestOrder & {
+			readonly crossed?: string;
 			readonly t: 'reply';
 			readonly id: number;
 			readonly reply: DataReply;
@@ -296,6 +301,7 @@ type ToReplica =
 			readonly id: number;
 			readonly frame: FeedFrame;
 			readonly at?: number;
+			readonly tags?: readonly string[];
 			readonly validated?: boolean;
 	  }
 	| { readonly t: 'end'; readonly id: number; readonly error?: unknown }
@@ -319,6 +325,7 @@ type ToReplica =
 	| { readonly t: 'write'; readonly op: string; readonly name: string; readonly raw: unknown }
 	/** How a write another replica sent ended: its reply, or uncertain. */
 	| (RequestOrder & {
+			readonly crossed?: string;
 			readonly t: 'outcome';
 			readonly op: string;
 			readonly reply: DataReply | null;
@@ -706,6 +713,7 @@ export function createDataOwner(options: {
 	let sweeping: unknown;
 
 	let changes = new TagChanges();
+	const writing = new Set<{ started: number }>();
 	let sleeping = new WeakMap<OwnerPort, number>();
 	function watch(port: OwnerPort): void {
 		heard.set(port, hostDateNow());
@@ -1041,6 +1049,7 @@ export function createDataOwner(options: {
 		earlier.clear();
 		changes = new TagChanges();
 		sleeping = new WeakMap();
+		writing.clear();
 		history.clear();
 		kept.clear();
 		shown.clear();
@@ -1219,6 +1228,46 @@ export function createDataOwner(options: {
 		return shared;
 	}
 
+	// Compatible replicas can apply different effects. A tab with a bundled
+	// read or record effect may need marks from feeds it never subscribed to.
+	// Attach each mark to its first such reply and retain it only for write
+	// checks. A waking tab needs at most the oldest outstanding write's marks.
+	function writeSender(
+		name: string,
+		oldest: number,
+		message: Extract<ToReplica, { t: 'reply' | 'outcome' }>,
+	) {
+		const send = sender(message);
+		let latest = 0;
+		let deliveries: Map<number, typeof send> | undefined;
+		return (port: OwnerPort) => {
+			const peer = connections.get(port)!;
+			if (
+				!message.reply?.ok ||
+				message.started === undefined ||
+				(!message.reply.refreshed?.length && peer.effects?.has(name) === false)
+			)
+				return send(port);
+			const through = changes.latest;
+			if (through <= message.started || through <= peer.feedsThrough) return send(port);
+			// Reuse the encoded reply for peers missing the same marks. A
+			// synchronous delivery can introduce another change between peers.
+			if (through !== latest) {
+				deliveries?.clear();
+				latest = through;
+			}
+			const since = Math.max(oldest, peer.feedsThrough);
+			let deliver = deliveries?.get(since);
+			if (!deliver) {
+				const crossed = changes.feedsSince(since);
+				deliver = crossed ? sender({ ...message, crossed }) : send;
+				(deliveries ??= new Map()).set(since, deliver);
+			}
+			deliver(port);
+			peer.feedsThrough = Math.max(peer.feedsThrough, through);
+		};
+	}
+
 	function request(
 		from: Connection,
 		message: Extract<ToOwner, { t: 'request' }>,
@@ -1232,6 +1281,8 @@ export function createDataOwner(options: {
 			const op = payload.operationId!;
 			const started = lastTime;
 			inOrder(() => {
+				const pending = { started };
+				writing.add(pending);
 				let sent: Promise<DataReply>;
 				try {
 					notifyPeers(from.port, { t: 'write', op, name: payload.name, raw: payload.input });
@@ -1242,27 +1293,33 @@ export function createDataOwner(options: {
 					// A queued write must report failure to its own tab.
 					sent = Promise.reject(error);
 				}
-				sent.then(
-					async (raw) => {
-						// Stamp before validation, which can finish after a later change.
-						const received = raw.ok ? stamp() : undefined;
-						const reply = await checkWrite(payload.name, raw);
-						if (serving !== grant) return;
-						const result = {
-							reply,
-							validated: validated.has(reply),
-							...(received === undefined ? {} : { started, at: received }),
-						};
-						inOrder(() => {
-							post(from.port, { t: 'reply', id, ...result });
-							if (serving === grant) notifyPeers(from.port, { t: 'outcome', op, ...result });
-						});
-					},
-					(error) => {
-						fail(error);
-						if (serving === grant) others(from.port, { t: 'outcome', op, reply: null });
-					},
-				);
+				sent
+					.then(
+						async (raw) => {
+							// Stamp before validation, which can finish after a later change.
+							const received = raw.ok ? stamp() : undefined;
+							const reply = await checkWrite(payload.name, raw);
+							if (serving !== grant) return;
+							const oldest = writing.values().next().value!.started;
+							const result = {
+								reply,
+								validated: validated.has(reply),
+								...(received === undefined ? {} : { started, at: received }),
+							};
+							inOrder(() => {
+								if (from.port && replicas.has(from.port))
+									writeSender(payload.name, oldest, { t: 'reply', id, ...result })(from.port);
+								const send = writeSender(payload.name, oldest, { t: 'outcome', op, ...result });
+								for (const port of replicas)
+									if (port !== from.port && serving === grant) send(port);
+							});
+						},
+						(error) => {
+							fail(error);
+							if (serving === grant) others(from.port, { t: 'outcome', op, reply: null });
+						},
+					)
+					.finally(() => writing.delete(pending));
 			});
 			return;
 		}
@@ -1479,9 +1536,9 @@ export function createDataOwner(options: {
 		for (const tag of tags) stop(tag);
 	}
 
-	function invalidate(tags: readonly string[]): number {
+	function invalidate(tags: readonly string[], host = false): number {
 		const at = stamp();
-		changes.record(tags, at);
+		changes.record(tags, at, host);
 		const current = serving;
 		const mark = () => {
 			if (current !== serving) return;
@@ -1496,12 +1553,26 @@ export function createDataOwner(options: {
 		return at;
 	}
 
-	function feedOrder(key: string, frame: FeedFrame, received: number) {
+	/** Identify tag-only events before any listener can ask for a replacement. */
+	function feedChange(key: string, payload: FeedRequest, frame: FeedFrame, received: number) {
 		if (!('event' in frame)) return;
+		let tags: readonly string[] | undefined;
+		if (validated.has(frame)) {
+			try {
+				tags = invalidatedTags(
+					feedContracts.get(payload.name)!.changes(frame.event, payload.params),
+				);
+			} catch {
+				// A tab can still apply the event or recover a gap when mapping fails here.
+			}
+		}
+		if (tags) tags = [...tags];
 		const seen = history.get(key);
 		const previous = frame.id === undefined ? undefined : seen?.get(frame.id);
-		if (previous !== undefined) return previous;
-		const at = received;
+		if (previous !== undefined) return { tags, at: previous };
+		// A tag change starts when we know its scope. A supplied value is already
+		// as old as the frame that arrived before validation.
+		const at = tags?.length ? invalidate(tags) : received;
 		if (frame.id !== undefined) {
 			const ids = seen ?? new Map<string, number>();
 			ids.set(frame.id, at);
@@ -1509,7 +1580,7 @@ export function createDataOwner(options: {
 			if (!seen) history.set(key, ids);
 			if (history.size > FEED_HISTORY) history.delete(history.keys().next().value!);
 		}
-		return at;
+		return { tags, at };
 	}
 
 	function subscribe(from: OwnerPort, id: number, payload: FeedRequest, indexedKey?: string): void {
@@ -1554,19 +1625,23 @@ export function createDataOwner(options: {
 					const frame = await checkFrame(payload.name, raw);
 					if (current.abort.signal.aborted) return;
 					if (frame.cursor !== undefined) current.cursor = frame.cursor;
-					const at = feedOrder(key, frame, received);
+					const change = feedChange(key, payload, frame, received);
 					const fields = {
 						t: 'frame' as const,
 						frame,
 						validated: validated.has(frame),
-						...(at === undefined ? {} : { at }),
+						...(change?.tags && { tags: change.tags }),
+						...(change && { at: change.at }),
 					};
 					// Every window gets the same frame beside its own numeric subscription ID.
+					// A copied list of strings cannot share an object with the validated frame.
 					let prefix: string | false | undefined;
 					const encode = (id: number) => {
 						if (!Number.isSafeInteger(id) || Object.is(id, -0)) return false;
 						if (prefix === undefined) {
-							const known = exact.has(frame);
+							const known =
+								exact.has(frame) &&
+								(!change?.tags || change.tags.every((tag) => typeof tag === 'string'));
 							prefix =
 								(known || jsonExact(fields, new Set())) && JSON.stringify(fields).slice(0, -1);
 						}
@@ -1678,6 +1753,7 @@ export function createDataOwner(options: {
 	function greet(connection: Connection, message: Extract<ToOwner, { t: 'hello' }>): void {
 		if (connection.greeted || !connection.port) return;
 		connection.greeted = true;
+		if (message.effects) connection.effects = new Set(message.effects);
 		if (message.text) readsText.add(connection.port);
 		// The first build served decides which builds share this owner.
 		if (identity === undefined) {
@@ -1738,7 +1814,7 @@ export function createDataOwner(options: {
 			throw new Error(
 				'octane/data: invalidate needs an account. Wait for a replica to join or activate the account first.',
 			);
-		const at = invalidate(tags);
+		const at = invalidate(tags, true);
 		const send = sender({ t: 'invalidate', tags, at });
 		// A broken adapter must not leave the remaining replicas unaware of the change.
 		let failure: { error: unknown } | undefined;
@@ -1802,6 +1878,8 @@ export function createDataOwner(options: {
 				retryStart: false,
 				copies: undefined,
 				greeted: false,
+				effects: undefined,
+				feedsThrough: 0,
 				grant: null,
 				pending: null,
 				next: 0,
@@ -2560,9 +2638,16 @@ export function createReplica(
 
 	/** Use `next` as this tab's owner: introduce the tab, and hear only that owner from now on. */
 	function connect(next: OwnerPort) {
+		let writeChanges: TagChanges | undefined;
 		function rememberOrder(message: Extract<ToReplica, { t: 'reply' | 'outcome' }>) {
 			if (!message.reply || message.at === undefined) return;
-			requestTimes.set(message.reply, message);
+			if (message.crossed) (writeChanges ??= new TagChanges()).applyFeeds(message.crossed);
+			requestTimes.set(
+				message.reply,
+				message.started !== undefined && writeChanges
+					? { at: message.at, started: message.started, writeChanges }
+					: message,
+			);
 		}
 		port = next;
 		position = undefined;
@@ -2629,7 +2714,8 @@ export function createReplica(
 					replies.get(message.id)?.preview?.(message.value);
 					break;
 				case 'frame':
-					if (message.at !== undefined) sharedFrames.set(message.frame, message.at);
+					if (message.at !== undefined)
+						sharedFrames.set(message.frame, { at: message.at, tags: message.tags });
 					if (message.validated) trust(message.frame);
 					feeds.get(message.id)?.push(message.frame);
 					break;
@@ -2679,6 +2765,7 @@ export function createReplica(
 		next.start?.();
 		next.postMessage({
 			t: 'hello',
+			effects: [...byName.values()].filter((write) => write.effect).map((write) => write.name),
 			account: opened.get(next)?.account,
 			identity,
 			text: true,
@@ -2699,7 +2786,7 @@ export function createReplica(
  * sharedOwner includes this version in the worker name. Bump it whenever
  * either side needs a message or field that an older peer can omit or ignore.
  */
-const PROTOCOL = 11;
+const PROTOCOL = 12;
 const RETIRED: ToReplica = { t: 'retired' };
 /** What a persistence call answers when there is nothing: no entries to recover, no cursor, no value. */
 const nothing = (op: PersistOp) => (op === 'recover' ? [] : op === 'cursor' ? null : undefined);
