@@ -153,6 +153,8 @@ type ToOwner =
 			readonly request: DataRequest;
 			/** A reload: it must not join a request already in flight. */
 			readonly fresh: boolean;
+			/** This reader cannot join a load already this old. */
+			readonly expire?: number | undefined;
 			/** A write's receipt, which every tab asking for it shares. */
 			readonly receipt: boolean;
 			/** This tab saves the read's value, so the owner keeps its reply to save for it. */
@@ -210,6 +212,7 @@ type ToReplica =
 			readonly t: 'reply';
 			readonly id: number;
 			readonly reply: DataReply;
+			readonly loadedAt?: number;
 			/** When a read's request started; a write's reply and an owner from an older build leave it out. */
 			readonly at?: number;
 			/** The owner kept the value: a tab that validates it unchanged saves it without sending it back. */
@@ -235,6 +238,7 @@ type ToReplica =
 	/** Another replica loaded a read. */
 	| {
 			readonly t: 'value';
+			readonly loadedAt?: number;
 			readonly name: string;
 			readonly input: unknown;
 			readonly value: unknown;
@@ -281,6 +285,7 @@ interface Asking {
 	readonly key: string;
 	/** When it started. */
 	readonly at: number;
+	readonly loadedAt: number;
 	/** Each replica still waiting on it, with the ID it asked under; the rest are told a read's value. */
 	waiting: Array<readonly [Connection, number]>;
 	/** Whether a tab that asked saves the read's value. */
@@ -305,8 +310,10 @@ function readKey(request: DataRequest, key = entryKey(request.name, request.inpu
 }
 
 interface Interests {
-	/** Only the last joinable request matters. Once the queue passes it, no request remains. */
+	/** Last queued listener or potential reader for each scope. */
 	readonly latest: Map<string, number>;
+	/** A later reader can require a newer change or a shorter lifetime. */
+	readonly previous: (number | undefined)[];
 	/** Reuse the encoded inputs when dispatching the indexed messages. */
 	readonly keys: string[];
 }
@@ -324,6 +331,8 @@ function indexInterest(index: Interests, message: ToOwner, at: number): void {
 		const key = entryKey(message.request.name, message.request.input);
 		index.keys[at] = key;
 		const read = readKey(message.request, key);
+		if (!message.receipt && message.expire !== undefined)
+			index.previous[at] = index.latest.get(read);
 		index.latest.set(message.receipt ? `receipt\n${read}` : read, at);
 	}
 }
@@ -951,8 +960,15 @@ export function createDataOwner(options: {
 		}
 	}
 
-	function sharedRead(key: string, message: Extract<ToOwner, { t: 'request' }>) {
-		return message.receipt ? receipts.get(key) : message.fresh ? undefined : reading.get(key);
+	function sharedRead(key: string, { receipt, fresh, expire }: Extract<ToOwner, { t: 'request' }>) {
+		if (receipt) return receipts.get(key);
+		if (fresh === true) return;
+		const shared = reading.get(key);
+		if (!shared) return;
+		const pending = asked.get(shared)!;
+		// Only this reader needs newer work. An earlier queued reader can still join.
+		if (expire !== undefined && hostDateNow() - pending.loadedAt >= expire) return null;
+		return shared;
 	}
 
 	function request(
@@ -998,10 +1014,12 @@ export function createDataOwner(options: {
 		const key = readKey(payload, cacheKey);
 		let shared = sharedRead(key, message);
 		if (!shared) {
-			const at = (lastStart = Math.max(lastStart + 1, hostDateNow()));
+			const loadedAt = hostDateNow();
+			const at = (lastStart = Math.max(lastStart + 1, loadedAt));
 			const asking: Asking = {
 				key,
 				at,
+				loadedAt,
 				waiting: [],
 				keep: false,
 				copy: undefined,
@@ -1073,6 +1091,7 @@ export function createDataOwner(options: {
 						// Every replica holding this read takes the value; the ones that asked already have it.
 						const value: ToReplica = {
 							t: 'value',
+							loadedAt,
 							name: payload.name,
 							input: payload.input,
 							value: reply.value,
@@ -1105,6 +1124,8 @@ export function createDataOwner(options: {
 					id,
 					reply,
 					at,
+					// A cached journal receipt is immutable and can be read again at any age.
+					loadedAt: receipt ? hostDateNow() : asking.loadedAt,
 					kept: offerCopy(from, cacheKey, asking),
 					validated: validated.has(reply),
 				}),
@@ -1120,21 +1141,26 @@ export function createDataOwner(options: {
 			const queue = peer.pending!;
 			let index = indexed;
 			if (!index) {
-				index = { latest: new Map(), keys: [] };
+				index = { latest: new Map(), previous: [], keys: [] };
 				for (let i = peer.next; i < queue.length; i++) indexInterest(index, queue[i]!, i);
 				joining.set(peer, index);
 			}
-			const at = index.latest.get(key);
-			if (at === undefined || at < peer.next) continue;
-			// The request a queued read can join may have changed since it arrived.
-			if (asking) {
-				const message = queue[at]!;
-				if (message.t !== 'request') continue;
-				const shared = sharedRead(asking.key, message);
-				if (!shared || asked.get(shared) !== asking) continue;
+			for (
+				let at = index.latest.get(key);
+				at !== undefined && at >= peer.next;
+				at = index.previous[at]
+			) {
+				// The request a queued read can join may have changed since it arrived.
+				if (asking) {
+					const message = queue[at]!;
+					if (message.t !== 'request') break;
+					const shared = sharedRead(asking.key, message);
+					if (shared === null) continue;
+					if (!shared || asked.get(shared) !== asking) break;
+				}
+				deferred = true;
+				return true;
 			}
-			deferred = true;
-			return true;
 		}
 		return false;
 	}
@@ -1448,6 +1474,7 @@ export function createReplica(
 		{
 			readonly request: DataRequest;
 			readonly fresh: boolean;
+			readonly entry: Entry | undefined;
 			readonly signal: AbortSignal;
 			readonly preview: ((value: unknown) => void) | undefined;
 			resolve(reply: DataReply): void;
@@ -1499,11 +1526,20 @@ export function createReplica(
 		fresh: boolean,
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
+		entry?: Entry,
 	) =>
 		new Promise<DataReply>((resolve, reject) => {
 			if (signal.aborted) return reject(signal.reason);
 			const id = ++next;
-			replies.set(id, { request, fresh, signal, preview, resolve, reject });
+			replies.set(id, {
+				request,
+				fresh,
+				entry,
+				signal,
+				preview,
+				resolve,
+				reject,
+			});
 			signal.addEventListener(
 				'abort',
 				() => {
@@ -1521,7 +1557,15 @@ export function createReplica(
 			);
 			const receipt = request.kind === 'read' && request.name === receiptName;
 			const saves = request.kind === 'read' && saved.has(request.name);
-			send({ t: 'request', id, request, fresh, receipt, keep: saves });
+			send({
+				t: 'request',
+				id,
+				request,
+				fresh,
+				expire: entry?.read.expire === Infinity ? undefined : entry?.read.expire,
+				receipt,
+				keep: saves,
+			});
 		});
 
 	const transport = (
@@ -1529,6 +1573,7 @@ export function createReplica(
 		signal: AbortSignal,
 		preview?: (value: unknown) => void,
 		replacement = false,
+		entry?: Entry,
 	) => {
 		if (!port) {
 			if (request.kind === 'read' && signal.aborted) throw signal.reason;
@@ -1542,7 +1587,7 @@ export function createReplica(
 			askedFor.add(key);
 			if (askedFor.size > 512) askedFor.delete(askedFor.values().next().value!);
 		}
-		return ask(request, fresh, signal, preview);
+		return ask(request, fresh, signal, preview, entry);
 	};
 
 	const viaOwner: Listener = (request, signal) => ({
@@ -1791,7 +1836,10 @@ export function createReplica(
 		for (const item of pending) {
 			if (item.request.kind === 'write' && !refused) item.reject(new Error(LOST));
 			else
-				again(item.request, item.fresh, item.signal, item.preview).then(item.resolve, item.reject);
+				again(item.request, item.fresh, item.signal, item.preview, item.entry).then(
+					item.resolve,
+					item.reject,
+				);
 		}
 		for (const feed of feeds.values()) feed.end(new Error(LOST));
 		// Persistence calls are asked again of whatever serves this tab now.
@@ -1979,11 +2027,19 @@ export function createReplica(
 		raw: unknown,
 		requestedAt?: number,
 		validated?: boolean,
+		loadedAt?: number,
 	) {
-		const at = requestedAt ?? hostDateNow();
-		const entry: Entry | undefined = inner.wireEntry(entryKey(name, input));
-		const older = () => entry!.hasBase && at < entry!.fetchedAt;
-		if (!entry || !canReceiveValue(entry, at) || store.retired || older()) return;
+		const source = port;
+		const at = loadedAt ?? requestedAt ?? hostDateNow();
+		const entry = inner.wireEntry(entryKey(name, input));
+		if (!entry || !canReceiveValue(entry, at) || store.retired) return;
+		const older = () =>
+			(entry.read.expire !== Infinity && hostDateNow() - at >= entry.read.expire) ||
+			(entry.hasBase &&
+				(requestedAt !== undefined && entry.requestedAt !== undefined
+					? requestedAt < entry.requestedAt
+					: at < entry.fetchedAt));
+		if (older()) return;
 		let parsed: unknown = raw;
 		if (!validated) {
 			try {
@@ -1995,6 +2051,7 @@ export function createReplica(
 		// Another value or offer may have landed while this one was validated.
 		if (
 			store.retired ||
+			source !== port ||
 			!canReceiveValue(entry, at) ||
 			inner.entries.get(entry.key) !== entry ||
 			older()
@@ -2077,6 +2134,7 @@ export function createReplica(
 						message.value,
 						message.at,
 						message.validated,
+						message.loadedAt,
 					);
 					if (message.kept) {
 						const release = ownerKept(message.value, message.at!);
@@ -2130,7 +2188,7 @@ export function createReplica(
  * sharedOwner includes this version in the worker name. Bump it whenever
  * either side needs a message or field that an older peer can omit or ignore.
  */
-const PROTOCOL = 8;
+const PROTOCOL = 9;
 const RETIRED: ToReplica = { t: 'retired' };
 /** What a persistence call answers when there is nothing: no entries to recover, no cursor, no value. */
 const nothing = (op: PersistOp) => (op === 'recover' ? [] : op === 'cursor' ? null : undefined);

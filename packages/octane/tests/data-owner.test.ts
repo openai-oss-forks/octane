@@ -3274,8 +3274,8 @@ describe('octane/data in a SharedWorker', () => {
 		expect(server.log).toEqual(['list']);
 		await observed(open('grace').read(todos));
 		expect(workers.map((worker) => worker.name)).toEqual([
-			'octane-data:8:ada',
-			'octane-data:8:grace',
+			'octane-data:9:ada',
+			'octane-data:9:grace',
 		]);
 	});
 
@@ -3366,7 +3366,7 @@ describe('octane/data in a SharedWorker', () => {
 		try {
 			expect(sharedOwner('ada')).toBe(port);
 			expect(constructed).toEqual([
-				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:8:ada' }],
+				['/_octane/data-worker.js', { type: 'module', name: 'octane-data:9:ada' }],
 			]);
 			vi.stubGlobal(
 				'SharedWorker',
@@ -3533,6 +3533,64 @@ describe('owner invalidation', () => {
 		};
 	}
 
+	function held() {
+		const calls: Array<{ project: unknown; finish(value: string): void }> = [];
+		const transport: Transport = ({ input }, _, preview) => {
+			const { promise, resolve } = Promise.withResolvers<DataReply>();
+			calls.push({ project: input, finish: (value) => resolve({ ok: true, value }) });
+			preview?.('reading ' + calls.length);
+			return promise;
+		};
+		return { calls, transport };
+	}
+
+	it('keeps the age of a shared load in the joining window and its saved copy', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		closers.push(() => vi.useRealTimers());
+		const item = read({ name: 'item', output: text, fresh: 5000, expire: 10_000 });
+		const persist = cache();
+		const { calls, transport } = held();
+		const owner = createDataOwner({ transport, persist: () => persist });
+		const first = connect(owner, undefined, [item]).store;
+		const second = connect(owner, persist, [item]).store;
+		const result = second.read(item);
+		closers.push(result.subscribe(() => {}, { fetch: false }));
+		const earlier = first.prefetch(item, undefined);
+		await vi.waitFor(() => expect(calls[0]).toBeDefined());
+		vi.setSystemTime(Date.now() + 4000);
+		const later = second.prefetch(item, undefined);
+		await vi.waitFor(() => expect(result.getSnapshot().preview).toBe(true));
+		expect(calls).toHaveLength(1);
+		vi.setSystemTime(Date.now() + 2000);
+		calls[0]!.finish('shared');
+		await Promise.all([earlier, later]);
+		expect(result.getSnapshot()).toMatchObject({ value: 'shared', stale: true });
+		await waitForSaved(persist, item, undefined, 'shared', true);
+		vi.setSystemTime(Date.now() + 4001);
+		expect((await savedSnapshot(persist, item, undefined)).value).toBeUndefined();
+	});
+
+	it('does not rejoin a request older than an expired local value', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+		closers.push(() => vi.useRealTimers());
+		const item = read({ name: 'item', output: text, expire: 5000, fresh: Infinity });
+		const { calls, transport } = held();
+		const owner = createDataOwner({ transport });
+		const first = connect(owner, undefined, [item]).store.read(item);
+		closers.push(first.subscribe(() => {}));
+		await vi.waitFor(() => expect(first.getSnapshot().preview).toBe(true));
+		const second = connect(owner, undefined, [item]).store;
+		const shown = second.read(item);
+		closers.push(shown.subscribe(() => {}, { fetch: false }));
+		await second.publish(item, undefined, 'local');
+		await vi.advanceTimersByTimeAsync(5001);
+		expect(shown.getSnapshot().value).toBeUndefined();
+		closers.push(shown.subscribe(() => {}));
+		await vi.waitFor(() => expect(shown.getSnapshot().preview).toBe(true));
+		for (const call of calls.slice(1)) call.finish('current');
+		await vi.waitFor(() => expect(shown.getSnapshot().value).toBe('current'));
+	});
+
 	it('saves a large reply without sending it back after rejecting earlier replies', async () => {
 		const persist = cache();
 		const item = read({ name: 'item', fresh: Infinity, output: Todo.one });
@@ -3601,6 +3659,39 @@ describe('owner invalidation', () => {
 		}
 		await vi.waitFor(() => expect(waiting.getSnapshot().value).toEqual(row));
 		await waitForSaved(persist, accept, undefined, row, false);
+	});
+
+	it('accepts a newer broadcast when the previous one finishes validation first', async () => {
+		const pending = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const slow = {
+			...tasks,
+			output: {
+				'~standard': {
+					version: 1 as const,
+					vendor: 'test',
+					async validate(raw: unknown) {
+						const i = Number(raw);
+						started[i]!.resolve();
+						await pending[i]!.promise;
+						return { value: String(raw) };
+					},
+				},
+			},
+		};
+		let next = 0;
+		const owner = createDataOwner({ transport: async () => ({ ok: true, value: String(next++) }) });
+		const receiver = connect(owner, undefined, [slow]).store;
+		const value = receiver.read(slow, 'one');
+		const sender = connect(owner).store;
+		await sender.prefetch(tasks, 'one');
+		await started[0]!.promise;
+		await sender.read(tasks, 'one').refresh();
+		await started[1]!.promise;
+		pending[0]!.resolve();
+		await vi.waitFor(() => expect(value.getSnapshot().value).toBe('0'));
+		pending[1]!.resolve();
+		await vi.waitFor(() => expect(value.getSnapshot().value).toBe('1'));
 	});
 
 	async function savedPeers() {
