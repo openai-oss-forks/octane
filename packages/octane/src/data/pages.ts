@@ -22,7 +22,9 @@ import {
 	finished,
 	internals,
 	joinLoad,
+	loadOwner,
 	type DataStore,
+	type Entry,
 	type ReadHandle,
 	type ReadSnapshot,
 } from './store.js';
@@ -166,7 +168,7 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 	/** The load of `staged` in flight; null once it stops at a page that failed. */
 	let following: Promise<void> | null = null;
 	/** A retry can outlast its error or gain a saved value before the live reply. */
-	let retry: { page: Page; done: Promise<void> | null } | null = null;
+	let retry: { page: Page; read: Entry['inflight'] } | null = null;
 	let parts: ReadSnapshot<any>[] = [];
 	let snapshot: PagesSnapshot<any> | null = null;
 	const listeners = new Set<() => void>();
@@ -277,7 +279,7 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 		}
 		if (retry) {
 			const active = internals.get(store)!.entries.get(retry.page.key)?.inflight;
-			const joined = joinLoad(active, pin(), retry.done);
+			const joined = !retry.read || retry.read === active ? joinLoad(active, pin()) : null;
 			if (joined) return joined;
 			retry = null;
 		}
@@ -286,10 +288,20 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain): Page
 			if (part.error === undefined || confirmed(part)) continue;
 			const active = internals.get(store)!.entries.get(item.key)?.inflight;
 			// Refresh can notify a listener that calls loadMore again before it returns.
-			retry = { page: item, done: null };
+			retry = { page: item, read: null };
 			const current = retry;
-			current.done = joinLoad(active, pin()) ?? item.handle.refresh();
-			return current.done;
+			const clear = () => {
+				if (retry === current) retry = null;
+			};
+			let done: Promise<void> | undefined;
+			try {
+				done = joinLoad(active, pin()) ?? item.handle.refresh();
+			} finally {
+				// A replacement can give new callers a different promise for the same read.
+				current.read = loadOwner(internals.get(store)!.entries.get(item.key), done);
+				if (!current.read) clear();
+			}
+			return done.finally(clear);
 		}
 		const last = shown[shown.length - 1]!;
 		const next = nextOf(shown, shown.length - 1);

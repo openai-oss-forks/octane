@@ -483,14 +483,18 @@ export function finished(read: PendingRead | null | undefined): Promise<void> {
 	return (read.finished ??= waiter()).promise;
 }
 
+/** @internal A synchronous subscriber may already have forgotten the requested load. */
+export function loadOwner(
+	entry: Entry | undefined,
+	done: Promise<void> | undefined,
+): PendingRead | null {
+	const read = entry?.inflight;
+	return read && done && read.finished?.promise === done ? read : null;
+}
+
 /** @internal Join a load that can still answer. A saved fallback alone must not block a retry. */
-export function joinLoad(
-	read: PendingRead | null | undefined,
-	pin: boolean,
-	expected?: Promise<void> | null,
-): Promise<void> | null {
+export function joinLoad(read: PendingRead | null | undefined, pin: boolean): Promise<void> | null {
 	if (!read?.work || read.work === 'failed' || read.work === 'cache') return null;
-	if (expected && read.finished?.promise !== expected) return null;
 	if (pin) read.pinned = true;
 	return finished(read);
 }
