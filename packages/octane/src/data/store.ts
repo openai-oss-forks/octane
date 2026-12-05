@@ -1736,12 +1736,15 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			.then(
 				(value) => {
 					settled = true;
-					releaseCopy?.();
-					if (!current()) return;
-					entry.preview = null;
-					adopt(entry, value, startedSeq, hostDateNow() - startedAt);
-					entry.requestedAt = requestedAt;
-					save(entry);
+					try {
+						if (!current()) return;
+						entry.preview = null;
+						adopt(entry, value, startedSeq, hostDateNow() - startedAt);
+						entry.requestedAt = requestedAt;
+						save(entry);
+					} finally {
+						releaseCopy?.();
+					}
 				},
 				(error) => {
 					settled = true;

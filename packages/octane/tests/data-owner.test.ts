@@ -717,26 +717,36 @@ describe('saving shared replies', () => {
 		expect(JSON.stringify(sent.mock.calls).length).toBeLessThan(large.title.length);
 	});
 
-	it('saves a shared reply when another window rejects it and closes', async () => {
-		const persist = cache();
+	const reject = read({ name: 'item', fresh: Infinity, output: schema<TodoItem>(() => false) });
+
+	function delayedItem() {
 		const checking = Promise.withResolvers<void>(),
 			release = Promise.withResolvers<void>();
 		const accept = read({
 			name: 'item',
 			fresh: Infinity,
+			cancel: true,
 			output: {
 				'~standard': {
 					version: 1 as const,
 					vendor: 'test',
 					async validate(value: unknown) {
-						checking.resolve();
-						await release.promise;
-						return Todo.one['~standard'].validate(value);
+						const result = await Todo.one['~standard'].validate(value);
+						if (!result.issues && result.value.title === row.title) {
+							checking.resolve();
+							await release.promise;
+						}
+						return result;
 					},
 				},
 			},
 		});
-		const reject = read({ name: 'item', fresh: Infinity, output: schema<TodoItem>(() => false) });
+		return { accept, checking, release };
+	}
+
+	it('saves a shared reply when another window rejects it and closes', async () => {
+		const persist = cache();
+		const { accept, checking, release } = delayedItem();
 		const owner = createDataOwner({
 			persist: () => persist,
 			transport: async () => ({ ok: true, value: row }),
@@ -809,10 +819,9 @@ describe('saving shared replies', () => {
 		expect((await restored(persist)).value).toEqual(latest);
 	});
 
-	it('keeps a newer feed value when a tab cancels and rejoins the same read', async () => {
+	async function rejoin(firstRead: typeof item, cancellable: typeof item) {
 		const persist = cache();
 		const release = Promise.withResolvers<void>();
-		const cancellable = read({ name: 'item', fresh: Infinity, cancel: true, output: Todo.one });
 		const page = read({
 			name: 'page',
 			persist: false,
@@ -825,15 +834,15 @@ describe('saving shared replies', () => {
 			async transport(request, _, preview) {
 				if (request.name === 'item') {
 					loads++;
-					preview?.(row);
+					preview?.({ ...row, title: 'preview' });
 					await release.promise;
 				}
 				return { ok: true, value: row };
 			},
 		});
-		const first = tab(owner, persist, [cancellable, page, other]).store;
+		const first = tab(owner, persist, [firstRead, page, other]).store;
 		const peer = tab(owner, persist, [cancellable, page, other]);
-		const loading = first.prefetch(cancellable, undefined);
+		const loading = first.prefetch(firstRead, undefined);
 		const handle = peer.store.read(cancellable);
 		const stop = handle.subscribe(() => {});
 		await vi.waitFor(() => expect(handle.getSnapshot().preview).toBe(true));
@@ -845,6 +854,38 @@ describe('saving shared replies', () => {
 		await vi.waitFor(() => expect(handle.getSnapshot().preview).toBe(true));
 		expect(loads).toBe(1);
 
+		return { persist, first, peer, release, loading, handle, rejoined };
+	}
+
+	it('saves a rejoined read while its cancelled delivery goes unused', async () => {
+		const { accept, checking, release: finish } = delayedItem();
+		const { persist, first, peer, release, loading, handle, rejoined } = await rejoin(
+			reject,
+			accept,
+		);
+		release.resolve();
+		await checking.promise;
+		try {
+			await loading;
+			expect(first.read(reject).getSnapshot().status).toBe('error');
+			await first.dispose();
+			// Wait for the cancelled delivery's release to reach the owner before accepting the other.
+			await peer.store.publish(other, undefined, row);
+			await saved(persist, row, other);
+		} finally {
+			finish.resolve();
+		}
+		await rejoined;
+		expect(handle.getSnapshot()).toMatchObject({ value: row, preview: false });
+		await saved(persist, row);
+	});
+
+	it('keeps a newer feed value when a tab cancels and rejoins the same read', async () => {
+		const cancellable = read({ name: 'item', fresh: Infinity, cancel: true, output: Todo.one });
+		const { persist, first, peer, release, loading, handle, rejoined } = await rejoin(
+			cancellable,
+			cancellable,
+		);
 		const held: unknown[] = [];
 		const delay = vi.spyOn(peer.port1, 'postMessage').mockImplementation((m) => {
 			held.push(m);
