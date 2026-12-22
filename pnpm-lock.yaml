@@ -467,11 +467,11 @@ catalogs:
       specifier: ^2.12.0
       version: 2.12.0
     '@ripple-ts/adapter':
-      specifier: ^0.4.0
-      version: 0.4.0
+      specifier: ^0.5.9
+      version: 0.5.9
     '@ripple-ts/vite-plugin':
-      specifier: ^0.4.0
-      version: 0.4.0
+      specifier: ^0.5.9
+      version: 0.5.9
     '@rolldown/plugin-babel':
       specifier: 0.2.3
       version: 0.2.3
@@ -593,8 +593,8 @@ catalogs:
       specifier: 0.1.6
       version: 0.1.6
     '@tsrx/core':
-      specifier: ^0.13.0
-      version: 0.13.0
+      specifier: ^0.13.3
+      version: 0.13.3
     '@tsrx/oxc':
       specifier: 0.24.0
       version: 0.24.0
@@ -684,7 +684,7 @@ catalogs:
       version: 19.2.18
     '@types/react-dom':
       specifier: ^19.2.3
-      version: 19.2.7
+      version: 19.2.4
     '@types/stylis':
       specifier: ^4.2.7
       version: 4.2.7
@@ -1064,8 +1064,8 @@ catalogs:
       specifier: 5.2.0
       version: 5.2.0
     ripple:
-      specifier: ^0.4.0
-      version: 0.4.0
+      specifier: ^0.5.9
+      version: 0.5.9
     rulesync:
       specifier: ^8.32.0
       version: 8.32.0
@@ -1424,7 +1424,7 @@ packageExtensionsChecksum: sha256-XN5zp/IiFh7oL3uoVIj9kQwS10aRIZS77YifBp5DLNo=
 patchedDependencies:
   '@sveltejs/acorn-typescript@1.0.13': d0b06e4e1c663671981b2a666be1812ef129b83de2adc585bd72171bbc979387
   '@tanstack/virtual-core@3.19.11': 39f5658962917b81f1bad29254b7bc5c61bac4f0d89248f19921c7f237963584
-  '@tsrx/core@0.13.0': de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0
+  '@tsrx/core@0.13.3': aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7
   '@tsrx/oxc@0.24.0': 2bc9ce0f8259870621e3e68fda45a58cd19a3858474abedac4d43a1656cfe94d
   '@vitest/browser-playwright@4.1.10': 1957634122dfa6f4790b66e73a42343637af36d3fb182eb25e07fa261dbc27dd
   '@vitest/browser@4.1.10': d32609637593fc211ed808df6fbea6cb1da80adb049c0b0752bda8e1586d0ae0
@@ -1470,7 +1470,7 @@ importers:
         version: 0.7.22(prettier@3.9.9)
       '@tsrx/typescript-plugin':
         specifier: catalog:default
-        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.0(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
+        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.11(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
       '@types/node':
         specifier: catalog:default
         version: 24.13.3
@@ -1636,11 +1636,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       vite:
         specifier: catalog:default
         version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
@@ -1835,11 +1835,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -2013,11 +2013,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       vite:
         specifier: catalog:default
         version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
@@ -2169,11 +2169,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -2361,11 +2361,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -2459,7 +2459,7 @@ importers:
         version: link:../../packages/rspeedy-plugin-octane
       '@tsrx/typescript-plugin':
         specifier: catalog:default
-        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.0(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
+        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.11(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
       octane:
         specifier: workspace:*
         version: link:../../packages/octane
@@ -2587,11 +2587,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -2740,7 +2740,7 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@tsrx/ripple':
         specifier: catalog:default
@@ -2877,11 +2877,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -3033,11 +3033,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       vite:
         specifier: catalog:default
         version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
@@ -3205,7 +3205,7 @@ importers:
     dependencies:
       '@tsrx/core':
         specifier: catalog:default
-        version: 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+        version: 0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)
       alien-signals:
         specifier: catalog:default
         version: 3.2.1
@@ -3284,11 +3284,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       vite:
         specifier: catalog:default
         version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
@@ -3487,7 +3487,7 @@ importers:
     dependencies:
       '@tsrx/core':
         specifier: catalog:default
-        version: 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+        version: 0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)
       miniflare:
         specifier: catalog:default
         version: 4.20260714.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)
@@ -3709,7 +3709,7 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@tsrx/ripple':
         specifier: catalog:default
@@ -4435,11 +4435,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -4572,11 +4572,11 @@ importers:
     dependencies:
       ripple:
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
     devDependencies:
       '@ripple-ts/vite-plugin':
         specifier: catalog:default
-        version: 0.4.0(typescript@5.9.3)
+        version: 0.5.9(typescript@5.9.3)
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -5195,6 +5195,25 @@ importers:
         specifier: catalog:default
         version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
 
+  examples/slicelab:
+    dependencies:
+      octane:
+        specifier: workspace:*
+        version: link:../../packages/octane
+    devDependencies:
+      '@playwright/test':
+        specifier: ^1.61.1
+        version: 1.61.1
+      '@types/node':
+        specifier: catalog:default
+        version: 24.13.3
+      typescript:
+        specifier: catalog:default
+        version: 5.9.3
+      vite:
+        specifier: catalog:default
+        version: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
+
   examples/storybook:
     dependencies:
       octane:
@@ -5479,7 +5498,7 @@ importers:
     dependencies:
       '@ripple-ts/adapter':
         specifier: catalog:default
-        version: 0.4.0
+        version: 0.5.9
       esbuild:
         specifier: catalog:default
         version: 0.28.1
@@ -7967,7 +7986,7 @@ importers:
     dependencies:
       '@tsrx/core':
         specifier: catalog:default
-        version: 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+        version: 0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)
       '@types/react':
         specifier: catalog:default
         version: 19.2.18
@@ -8043,7 +8062,7 @@ importers:
     devDependencies:
       '@tsrx/core':
         specifier: catalog:default
-        version: 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+        version: 0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)
       '@types/node':
         specifier: catalog:default
         version: 24.13.3
@@ -8072,8 +8091,11 @@ importers:
   packages/octane-mcp-server:
     dependencies:
       '@modelcontextprotocol/sdk':
-        specifier: ^1.21.0
+        specifier: ^1.23.0
         version: 1.29.0(supports-color@10.2.2)(zod@4.4.3)
+      '@octanejs/cli':
+        specifier: workspace:*
+        version: link:../cli
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -8911,7 +8933,7 @@ importers:
         version: 2.1.3(@swc/helpers@0.5.23)
       '@tsrx/typescript-plugin':
         specifier: catalog:default
-        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.0(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
+        version: 0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.11(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)
       '@types/node':
         specifier: catalog:default
         version: 24.13.3
@@ -10872,7 +10894,7 @@ importers:
         version: link:../app-core
       '@ripple-ts/adapter':
         specifier: catalog:default
-        version: 0.4.0
+        version: 0.5.9
     devDependencies:
       '@types/jsdom':
         specifier: catalog:default
@@ -11636,7 +11658,7 @@ importers:
         version: 3.23.0
       '@tsrx/core':
         specifier: catalog:default
-        version: 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+        version: 0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)
       '@tsrx/prettier-plugin':
         specifier: catalog:default
         version: 0.7.22(prettier@3.9.9)
@@ -11646,6 +11668,9 @@ importers:
       '@types/three':
         specifier: catalog:default
         version: 0.172.0
+      '@vercel/og':
+        specifier: 0.11.1
+        version: 0.11.1
       axe-core:
         specifier: 4.12.1
         version: 4.12.1
@@ -18742,12 +18767,24 @@ packages:
   '@reown/appkit@1.7.8':
     resolution: {integrity: sha512-51kTleozhA618T1UvMghkhKfaPcc9JlKwLJ5uV+riHyvSoWPKPRIa5A6M1Wano5puNyW0s3fwywhyqTHSilkaA==}
 
-  '@ripple-ts/adapter@0.4.0':
-    resolution: {integrity: sha512-V+4JQnKJHpnb7um3ImJ0j67bTGpOIJBQRjd+BxIBXTAhCu2OKNm+UoDzGPCvndC7dgMt2WEy15s8/6UV359/sg==}
+  '@resvg/resvg-wasm@2.4.0':
+    resolution: {integrity: sha512-C7c51Nn4yTxXFKvgh2txJFNweaVcfUPQxwEUFw4aWsCmfiBDJsTSwviIF8EcwjQ6k8bPyMWCl1vw4BdxE569Cg==}
+    engines: {node: '>= 10'}
 
-  '@ripple-ts/vite-plugin@0.4.0':
-    resolution: {integrity: sha512-kQB7oF9bhn6dbUS95SHIyqZCHpD9Lmv0JRAJODYHRRCO15jmY3uIP8pLS+KoAixNXQtMgZ3PeWp0Crukr7Ov2A==}
+  '@ripple-ts/adapter@0.5.9':
+    resolution: {integrity: sha512-Ov3NZ6zYFp1y/+Yqmx5O83RTVYyRC4a1JmdtQtbAOcZfPWa16qkchRu1XHi1i8qzbnZ74XUcVuu9gmdpufcQiA==}
+
+  '@ripple-ts/vite-plugin@0.5.9':
+    resolution: {integrity: sha512-xSv9VfUIl/OyBKuly4esEq6wbheoMPqnn6xN8Ykk0F8Nfbb0BpZMMD45NFdm3YLMudE0JB9gK9Y9EsHs/UU6UQ==}
     hasBin: true
+    peerDependencies:
+      '@stylexjs/stylex': ^0.19.1
+      '@stylexjs/unplugin': ^0.19.1
+    peerDependenciesMeta:
+      '@stylexjs/stylex':
+        optional: true
+      '@stylexjs/unplugin':
+        optional: true
 
   '@rolldown/binding-android-arm64@1.1.5':
     resolution: {integrity: sha512-lZg8fqIv2v7FF237bwMgzGZEJvGL79/s5knJ/i6FmsGF4XXlzccZ4jb+TrFIxtSSxFtIpdsgrPZeMk1I9AFcyQ==}
@@ -19620,6 +19657,11 @@ packages:
 
   '@shikijs/vscode-textmate@10.0.2':
     resolution: {integrity: sha512-83yeghZ2xxin3Nj8z1NMd/NCuca+gsYXswywDy5bHvwlWL8tpTQmzGeUuHd9FC3E/SBEMvzJRwWEOz5gGes9Qg==}
+
+  '@shuding/opentype.js@1.4.0-beta.0':
+    resolution: {integrity: sha512-3NgmNyH3l/Hv6EvsWJbsvpcpUba6R8IREQ83nH83cyakCw7uM1arZKNfHwv1Wz6jgqrF/j4x5ELvR6PnK9nTcA==}
+    engines: {node: '>= 8.0.0'}
+    hasBin: true
 
   '@sideway/address@4.1.5':
     resolution: {integrity: sha512-IqO/DUQHUkPeixNQ8n0JA6102hT9CmaljNTPmQ1u8MEhBo/R4Q8eKLN/vGZxuebwOroDB4cbpjheD4+/sKFK4Q==}
@@ -21896,8 +21938,8 @@ packages:
   '@tsrx/core@0.13.0':
     resolution: {integrity: sha512-gndEVpeI/q6NLGhNzhdAT75ICzpQpP58XCsigT3SrlONaFAyUoqv0ruBu01ZV6J/vd9LeYjn8J21IKsjbALCFA==}
 
-  '@tsrx/core@0.2.0':
-    resolution: {integrity: sha512-IuzVAVOtGNxJnI1nnExyUoLErUpVjtHd0Hlaf4wlfVU2ENUNzrWnyrKBz2ogvV3vbgeNSdjSnJPhCRYTaayKAw==}
+  '@tsrx/core@0.13.3':
+    resolution: {integrity: sha512-FWHgRiADKsSTy4NWuZjsknh33IwvzHhBc2+HJxUH6qdl5uTgWvgWvCwFxHE1oW0RbYNHjnsQqfLLNWC5YBBlGg==}
 
   '@tsrx/core@0.3.3':
     resolution: {integrity: sha512-7DafQrpMFRSACmGGeqm0fU1Va0QTdun85Te6o4MKBIJrT+kpslB2ahm9X8oq0167UgJCNN1//0zv1kRXOCxsCA==}
@@ -21974,14 +22016,6 @@ packages:
     peerDependencies:
       react: '>=18'
 
-  '@tsrx/ripple@0.2.0':
-    resolution: {integrity: sha512-zgQ9Q77XF545yPPheOllwXXF4nIuAaBY+Q63JLCRKyP0NjdV4PaDLxmHWZfW4MBPVmYDF7z6+Gsji46Nj/+Blw==}
-    peerDependencies:
-      typescript: '>=5.9.3'
-    peerDependenciesMeta:
-      typescript:
-        optional: true
-
   '@tsrx/ripple@0.2.11':
     resolution: {integrity: sha512-MtmGin82M8nWdRswmjFAjkl0iENTrMTlZStU49cQSgHtsCeacgSbiIyVy6iCx+7z9OCbYogR1W6dk7IskJ4NRA==}
     peerDependencies:
@@ -21990,14 +22024,22 @@ packages:
       typescript:
         optional: true
 
-  '@tsrx/runtime@0.2.0':
-    resolution: {integrity: sha512-eMsHoysp2AO5Q2Aa178V+qSDNnYgiEPih0fQkMdaE3gWCWiKVoskrQEWIkK6WaXwJ6fTyo6Fw4bCfGksvproAA==}
+  '@tsrx/ripple@0.2.9':
+    resolution: {integrity: sha512-ggYNx/KwkukIDn+6XRUVgbXrLoNHhyW5uieRH6DFoWfrjjXsrTyHeEfBz4ItCJKq5Og3fetynmazwq4SD6RauA==}
+    peerDependencies:
+      typescript: '>=5.9.3'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
 
   '@tsrx/runtime@0.2.3':
     resolution: {integrity: sha512-OTyZfuGOusdikUdT+Tva6W8HoCcHcPKrwZiJaW0r30oZsze63vU+V5Q1vEKjZpvlI1tyel2WXg90Pghdbjn4BA==}
 
   '@tsrx/runtime@0.2.5':
     resolution: {integrity: sha512-ueNjgjxe+LhLehJm46c4WeOsaiVKFV36DXwGRK4XGQUUMMto4zyxNp4LB/nLAmLhOed9CcIq/WMzHXvny+WPHA==}
+
+  '@tsrx/runtime@0.2.6':
+    resolution: {integrity: sha512-89G4IbOW36PcXalOgHSroRksPNm0mZ3B0kt0rmkh3M3cexNPeQfE542urNS6OHVP18VfOUGh/HculdpfaGRc0w==}
 
   '@tsrx/solid-runtime@0.1.13':
     resolution: {integrity: sha512-3JgsUsXACSAuiWpLEYsCxcXkpWRi+fWoiKJDp07MiBMT1ch23aO1bXUzipM7pzrUUJK/2sv/vl8kouUkDBH/WA==}
@@ -22814,6 +22856,10 @@ packages:
     resolution: {integrity: sha512-HOYidLONR/SeGk8NBAeI64I4gYdsMX9vJmniL13ZcLVwawyK0s2GUENEAcGA+GYLIoeyQB61UqmhqPodJry7zA==}
     peerDependencies:
       '@vanilla-extract/css': ^1.0.0
+
+  '@vercel/og@0.11.1':
+    resolution: {integrity: sha512-02rXXRABFq1B03w3aNhcVfxkY+8Ba5QFi4ax0zS0oOiD/LL9WUd/LA7BjVPakrQmVhIBjuo2oBM5U25R9IuXMg==}
+    engines: {node: '>=16'}
 
   '@vis.gl/react-mapbox@8.1.2':
     resolution: {integrity: sha512-g/TbFYympMg+TMS+ctASbcgIxEJRnYL7+VyCo2rI6dpG7dUP4wNOOAUxO8og6OH6QwavaQVYSHcY4mfQL7Ixbw==}
@@ -24337,6 +24383,10 @@ packages:
   base-x@5.0.1:
     resolution: {integrity: sha512-M7uio8Zt++eg3jPj+rHMfCC+IuygQHHCOU+IYsVtik6FWjuYpVt/+MRKcgsAMHh8mMFAwnB+Bs+mTrFiXjMzKg==}
 
+  base64-js@0.0.8:
+    resolution: {integrity: sha512-3XSA2cR/h/73EzlXXdU6YNycmYI7+kicTxks4eJg2g39biHR84slg2+des+p7iHYhbRg/udIS4TD53WabcOUkw==}
+    engines: {node: '>= 0.4'}
+
   base64-js@1.5.1:
     resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
 
@@ -25183,6 +25233,9 @@ packages:
   csp_evaluator@1.1.8:
     resolution: {integrity: sha512-EwOnfYuNbTytvbMKsLixTrRgnjOa0WZCxGy8A9nnSYAicrdwn+T/epU/yjgymmOxlgKnvH+8wXt+7p/8ak5Feg==}
 
+  css-background-parser@0.1.0:
+    resolution: {integrity: sha512-2EZLisiZQ+7m4wwur/qiYJRniHX4K5Tc9w93MT3AS0WS1u5kaZ4FKXlOTBhOjc+CgEgPiGY+fX1yWD8UwpEqUA==}
+
   css-blank-pseudo@7.0.1:
     resolution: {integrity: sha512-jf+twWGDf6LDoXDUode+nc7ZlrqfaNphrBIBrcmeP3D8yw1uPaix1gCC8LUQUGQ6CycuK2opkbFFWFuq/a94ag==}
     engines: {node: '>=18'}
@@ -25191,6 +25244,9 @@ packages:
 
   css-box-model@1.2.1:
     resolution: {integrity: sha512-a7Vr4Q/kd/aw96bnJG332W9V9LkJO69JRcaCYDUqjp6/z0w6VcZjgAcTbgFxEPfBgdnAwlh3iwu+hLopa+flJw==}
+
+  css-box-shadow@1.0.0-3:
+    resolution: {integrity: sha512-9jaqR6e7Ohds+aWwmhe6wILJ99xYQbfmK9QQB9CcMjDbTxPZjwEmUQpU91OG05Xgm8BahT5fW+svbsQGjS/zPg==}
 
   css-color-keywords@1.0.0:
     resolution: {integrity: sha512-FyyrDHZKEjXDpNJYvVsV960FiqQyXc/LlYmsxl2BcdMb2WPx0OGRVgTg55rPSyLSNMqP52R9r8geSp7apN3Ofg==}
@@ -25201,6 +25257,10 @@ packages:
     engines: {node: ^14 || ^16 || >=18}
     peerDependencies:
       postcss: ^8.0.9
+
+  css-gradient-parser@0.0.17:
+    resolution: {integrity: sha512-w2Xy9UMMwlKtou0vlRnXvWglPAceXCTtcmVSo8ZBUvqCV5aXEFP/PC6d+I464810I9FT++UACwTD5511bmGPUg==}
+    engines: {node: '>=16'}
 
   css-has-pseudo@7.0.3:
     resolution: {integrity: sha512-oG+vKuGyqe/xvEMoxAQrhi7uY16deJR3i7wwhBerVrGQKSqUC5GiOVxTpM9F9B9hw0J+eKeOWLH7E9gZ1Dr5rA==}
@@ -26122,6 +26182,10 @@ packages:
   emoji-mart@5.6.0:
     resolution: {integrity: sha512-eJp3QRe79pjwa+duv+n7+5YsNhRcMl812EcFVwrnRvYKoNPoQb5qxU8DG6Bgwji0akHdp6D4Ln6tYLG58MFSow==}
 
+  emoji-regex-xs@2.0.1:
+    resolution: {integrity: sha512-1QFuh8l7LqUcKe24LsPUNzjrzJQ7pgRwp1QMcZ5MX6mFplk2zQ08NVCM84++1cveaUUYtcCYHmeFEuNg16sU4g==}
+    engines: {node: '>=10.0.0'}
+
   emoji-regex@10.6.0:
     resolution: {integrity: sha512-toUI84YS5YmxW219erniWD0CIVOo46xGKColeNQRgOzDorgBi1v4D71/OFzgD9GO2UGKIv1C3Sp8DAn0+j5w7A==}
 
@@ -26668,6 +26732,9 @@ packages:
 
   fflate@0.6.11:
     resolution: {integrity: sha512-3JyEFWGjFn7zHmoa9+zG1BmW7X2okcmAB+0Cnu9UFbVs/jCBnl2A8o065ZlXiw145K3eBM3uLuzrYXC0RK7eDg==}
+
+  fflate@0.7.5:
+    resolution: {integrity: sha512-QieYf//cis6ywHNi5qW1+PXPQ4bC+XVJAtS4AXIML8P76GroEiOxm/oQtn1f02UkJY1+KsXMJcC+R2v/Eg4G3g==}
 
   fflate@0.8.3:
     resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
@@ -27226,6 +27293,10 @@ packages:
   he@1.2.0:
     resolution: {integrity: sha512-F/1DnUGPopORZi0ni+CvrCgHQ5FyEAHRLSApuYWMmrbSwoN2Mn/7k+Gl38gJnR7yyDZk6WLXwiGod1JOWNDKGw==}
     hasBin: true
+
+  hex-rgb@4.3.0:
+    resolution: {integrity: sha512-Ox1pJVrDCyGHMG9CFg1tmrRUMRPRsAWYc/PinY0XzJU4K7y7vjNoLKIQ7BR5UJMCxNN8EM1MNDmHWA/B3aZUuw==}
+    engines: {node: '>=6'}
 
   highlight.js@10.7.3:
     resolution: {integrity: sha512-tzcUFauisWKNHaRkN4Wjl/ZA07gENAjFl3J/c480dprkGTg5EQstgaNFqBfUqCq54kZRIEcreTsAgF/m2quD7A==}
@@ -29055,6 +29126,9 @@ packages:
     resolution: {integrity: sha512-/vlFKAoH5Cgt3Ie+JLhRbwOsCQePABiU3tJ1egGvyQ+33R/vcwM2Zl2QR/LzjsBeItPt3oSVXapn+m4nQDvpzw==}
     engines: {node: '>=14'}
 
+  linebreak@1.1.0:
+    resolution: {integrity: sha512-MHp03UImeVhB7XZtjd0E4n6+3xr5Dq/9xI/5FptGk5FrbDR3zagPa2DS6U8ks/3HjbKWG9Q1M2ufOzxV2qLYSQ==}
+
   lines-and-columns@1.2.4:
     resolution: {integrity: sha512-7ylylesZQ/PV29jhEDl3Ufjo6ZX7gCqJr5F7PKrqc93v7fzSymt1BpwEU8nAUXs8qzzvqhbjhK5QZg6Mt/HkBg==}
 
@@ -30459,6 +30533,9 @@ packages:
   package-manager-detector@1.8.0:
     resolution: {integrity: sha512-yQA4H19AmPEoMUeavPMDIe1higySl/gH/yaQrkT/s07Qp+7pp2hYz30N3z2l5BkjVkF9Ow6o0wjJamm2y7Sn0A==}
 
+  pako@0.2.9:
+    resolution: {integrity: sha512-NUcwaKxUxWrZLpDG+z/xZaCgQITkA/Dv4V/T6bw7VON6l1Xz/VnrBqrYjZQ12TamKHzITTfOEIYUj48y2KXImA==}
+
   pako@1.0.11:
     resolution: {integrity: sha512-4hLB8Py4zZce5s4yd9XzopqwVv/yGNhV1Bl8NTmCq1763HeK2+EwVTv+leGeL13Dnh2wfbqowVPXCIO0z4taYw==}
 
@@ -30468,6 +30545,9 @@ packages:
   parent-module@1.0.1:
     resolution: {integrity: sha512-GQ2EWRpQV8/o+Aw8YqtfZZPfNRWZYkbidE9k5rpl/hC3vtHHBfGm2Ifi6qWV+coDGkrUKZAxE3Lot5kcsRlh+g==}
     engines: {node: '>=6'}
+
+  parse-css-color@0.2.1:
+    resolution: {integrity: sha512-bwS/GGIFV3b6KS4uwpzCFj4w297Yl3uqnSgIPsoQkx7GMLROXfMnWvxfNkL0oh8HVhZA4hvJoEoEIqonfJ3BWg==}
 
   parse-entities@4.0.2:
     resolution: {integrity: sha512-GG2AQYWoLgL877gQIKeRPGO1xF9+eG1ujIb5soS5gPvLQ1y2o8FL90w2QWNdf9I361Mpp7726c+lj3U0qK1uGw==}
@@ -32570,8 +32650,8 @@ packages:
     engines: {node: 20 || >=22}
     hasBin: true
 
-  ripple@0.4.0:
-    resolution: {integrity: sha512-FlqvZkvNv09hjU2RYAkH+MRMwkTiEp7aM0XH3C0UyjydugHwxOhhtclLsfm4RN62cUqItYME50xXtqRZfavORg==}
+  ripple@0.5.9:
+    resolution: {integrity: sha512-7VytAOnhqBKyDz7PL7UM3YPWNwY4vGwTVKiP+P40EVwtPe0TZM0wEVL33uE0F3ePxs/WM07WaTzwmaoDLxKWrg==}
 
   robots-parser@3.0.1:
     resolution: {integrity: sha512-s+pyvQeIKIZ0dx5iJiQk1tPLJAWln39+MI5jtM8wnyws+G5azk+dMnMX0qfbqNetKKNgcWWOdi0sfm+FbQbgdQ==}
@@ -32680,6 +32760,10 @@ packages:
     engines: {node: 6.* || 8.* || >= 10.*}
     deprecated: some dependency vulnerabilities fixed, support for node < 10 dropped, and newer ECMAScript syntax/features added
     hasBin: true
+
+  satori@0.25.0:
+    resolution: {integrity: sha512-utINfLxrYrmSnLvxFT4ZwgwWa8KOjrz7ans32V5wItgHVmzESl/9i33nE38uG0miycab8hUqQtDlOpqrIpB/iw==}
+    engines: {node: '>=16'}
 
   sax@1.6.0:
     resolution: {integrity: sha512-6R3J5M4AcbtLUdZmRv2SygeVaM7IhrLXu9BmnOGmmACak8fiUtOsYNWUS4uK7upbmHIBbLBeFeI//477BKLBzA==}
@@ -33267,6 +33351,9 @@ packages:
   string-width@8.2.2:
     resolution: {integrity: sha512-GaPUh5gfdrYzqeVNZvUfT23vYYxXzKYidUcnMtJg/3rxRV63EFZy3k6xfKlmfeJD0176lnUV/Usr3XcwSvFzpg==}
     engines: {node: '>=20'}
+
+  string.prototype.codepointat@0.2.1:
+    resolution: {integrity: sha512-2cBVCj6I4IOvEnjgO/hWqXjqBGsY+zwPmHl12Srk9IXSZ56Jwwmy+66XO5Iut/oQVR7t5ihYdLB0GMa4alEUcg==}
 
   string.prototype.trim@1.2.11:
     resolution: {integrity: sha512-PwvK7BU+CMTJGYQCTZb5RWXIML92lftJLhQz1tBzgKiqGxJaMlBAa48POXaNAC2s4y8jr3EFqrkF9+44neS46w==}
@@ -34120,6 +34207,9 @@ packages:
   unicode-property-aliases-ecmascript@2.2.0:
     resolution: {integrity: sha512-hpbDzxUY9BFwX+UeBnxv3Sh1q7HFxj48DTmXchNgRa46lO8uj3/1iEn3MiNUYTg1g9ctIqXCCERn8gYZhHC5lQ==}
     engines: {node: '>=4'}
+
+  unicode-trie@2.0.0:
+    resolution: {integrity: sha512-x7bc76x0bm4prf1VLg79uhAzKw8DVboClSN5VxJuQ+LKDOVEW9CdH+VY7SP+vX7xCYQqzzgQpFqz15zeLvAtZQ==}
 
   unicorn-magic@0.3.0:
     resolution: {integrity: sha512-+QBBXBCvifc56fsbuxZQ6Sic3wqqc3WWaqxs58gvJrcOuN83HGTCwz3oS5phzU9LthRNE9VrJCFCLUgHeeFnfA==}
@@ -45825,13 +45915,15 @@ snapshots:
       - zod
     optional: true
 
-  '@ripple-ts/adapter@0.4.0': {}
+  '@resvg/resvg-wasm@2.4.0': {}
 
-  '@ripple-ts/vite-plugin@0.4.0(typescript@5.9.3)':
+  '@ripple-ts/adapter@0.5.9': {}
+
+  '@ripple-ts/vite-plugin@0.5.9(typescript@5.9.3)':
     dependencies:
-      '@ripple-ts/adapter': 0.4.0
-      '@tsrx/core': 0.2.0
-      '@tsrx/ripple': 0.2.0(typescript@5.9.3)
+      '@ripple-ts/adapter': 0.5.9
+      '@tsrx/core': 0.3.3
+      '@tsrx/ripple': 0.2.9(typescript@5.9.3)
     transitivePeerDependencies:
       - '@typescript-eslint/types'
       - typescript
@@ -46683,6 +46775,11 @@ snapshots:
       '@types/hast': 3.0.5
 
   '@shikijs/vscode-textmate@10.0.2': {}
+
+  '@shuding/opentype.js@1.4.0-beta.0':
+    dependencies:
+      fflate: 0.7.5
+      string.prototype.codepointat: 0.2.1
 
   '@sideway/address@4.1.5':
     dependencies:
@@ -49717,7 +49814,7 @@ snapshots:
     dependencies:
       jsonc-parser: 3.3.1
 
-  '@tsrx/core@0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)':
+  '@tsrx/core@0.13.0':
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
       '@noble/hashes': 2.2.0
@@ -49733,12 +49830,12 @@ snapshots:
     transitivePeerDependencies:
       - '@typescript-eslint/types'
 
-  '@tsrx/core@0.2.0':
+  '@tsrx/core@0.13.3(patch_hash=aabcb3020f348737945188c71911d55811a3921f996ceda4075ec0cbc843baf7)':
     dependencies:
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
       '@noble/hashes': 2.2.0
       '@sveltejs/acorn-typescript': 1.0.13(patch_hash=d0b06e4e1c663671981b2a666be1812ef129b83de2adc585bd72171bbc979387)(acorn@8.18.0)
-      '@tsrx/runtime': 0.2.0
+      '@tsrx/runtime': 0.2.6
       '@types/estree': 1.0.9
       '@types/estree-jsx': 1.0.5
       acorn: 8.18.0
@@ -49812,7 +49909,7 @@ snapshots:
 
   '@tsrx/prettier-plugin@0.7.22(prettier@3.9.9)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       prettier: 3.9.9
     transitivePeerDependencies:
       - '@typescript-eslint/types'
@@ -49850,7 +49947,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@18.2.0)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@18.2.0)
       esrap: 2.4.2
       react: 18.2.0
@@ -49860,7 +49957,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@19.0.0)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@19.0.0)
       esrap: 2.4.2
       react: 19.0.0
@@ -49870,7 +49967,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@19.2.3)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@19.2.3)
       esrap: 2.4.2
       react: 19.2.3
@@ -49880,7 +49977,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@19.2.7)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@19.2.7)
       esrap: 2.4.2
       react: 19.2.7
@@ -49890,7 +49987,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@19.2.8)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@19.2.8)
       esrap: 2.4.2
       react: 19.2.8
@@ -49900,7 +49997,7 @@ snapshots:
 
   '@tsrx/react@0.5.18(react@19.3.0)':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react-runtime': 0.2.0(react@19.3.0)
       esrap: 2.4.2
       react: 19.3.0
@@ -49908,18 +50005,6 @@ snapshots:
     transitivePeerDependencies:
       - '@typescript-eslint/types'
     optional: true
-
-  '@tsrx/ripple@0.2.0(typescript@5.9.3)':
-    dependencies:
-      '@tsrx/core': 0.2.0
-      esrap: 2.4.2
-      is-reference: 3.0.3
-      source-map: 0.7.6
-      zimmerframe: 1.1.4
-    optionalDependencies:
-      typescript: 5.9.3
-    transitivePeerDependencies:
-      - '@typescript-eslint/types'
 
   '@tsrx/ripple@0.2.11(typescript@5.9.3)':
     dependencies:
@@ -49933,11 +50018,23 @@ snapshots:
     transitivePeerDependencies:
       - '@typescript-eslint/types'
 
-  '@tsrx/runtime@0.2.0': {}
+  '@tsrx/ripple@0.2.9(typescript@5.9.3)':
+    dependencies:
+      '@tsrx/core': 0.3.3
+      esrap: 2.4.2
+      is-reference: 3.0.3
+      source-map: 0.7.6
+      zimmerframe: 1.1.4
+    optionalDependencies:
+      typescript: 5.9.3
+    transitivePeerDependencies:
+      - '@typescript-eslint/types'
 
   '@tsrx/runtime@0.2.3': {}
 
   '@tsrx/runtime@0.2.5': {}
+
+  '@tsrx/runtime@0.2.6': {}
 
   '@tsrx/solid-runtime@0.1.13(@solidjs/web@2.0.0(solid-js@2.0.0))(solid-js@2.0.0)':
     dependencies:
@@ -49955,7 +50052,7 @@ snapshots:
   '@tsrx/solid@0.4.18(@solidjs/web@2.0.0(solid-js@2.0.0))(solid-js@2.0.0)':
     dependencies:
       '@solidjs/web': 2.0.0(solid-js@2.0.0)
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/solid-runtime': 0.1.13(@solidjs/web@2.0.0(solid-js@2.0.0))(solid-js@2.0.0)
       esrap: 2.4.2
       solid-js: 2.0.0
@@ -49966,7 +50063,7 @@ snapshots:
   '@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3)':
     dependencies:
       '@solidjs/web': 2.0.0-rc.3(solid-js@2.0.0-rc.3)
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/solid-runtime': 0.1.13(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3)
       esrap: 2.4.2
       solid-js: 2.0.0-rc.3
@@ -49975,7 +50072,7 @@ snapshots:
       - '@typescript-eslint/types'
     optional: true
 
-  '@tsrx/typescript-plugin@0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.0(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)':
+  '@tsrx/typescript-plugin@0.7.22(@tsrx/content-mapper@0.1.6)(@tsrx/react@0.5.18(react@19.3.0))(@tsrx/ripple@0.2.11(typescript@5.9.3))(@tsrx/solid@0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3))(octane@packages+octane)(typescript@5.9.3)':
     dependencies:
       '@volar/language-core': 2.4.28
       '@volar/typescript': 2.4.28(typescript@5.9.3)
@@ -49984,14 +50081,14 @@ snapshots:
     optionalDependencies:
       '@tsrx/content-mapper': 0.1.6
       '@tsrx/react': 0.5.18(react@19.3.0)
-      '@tsrx/ripple': 0.2.0(typescript@5.9.3)
+      '@tsrx/ripple': 0.2.11(typescript@5.9.3)
       '@tsrx/solid': 0.4.18(@solidjs/web@2.0.0-rc.3(solid-js@2.0.0-rc.3))(solid-js@2.0.0-rc.3)
       octane: link:packages/octane
       typescript: 5.9.3
 
   '@tsrx/vite-plugin-react@0.0.139(react@19.2.7)(vite@8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0))':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/react': 0.5.18(react@19.2.7)
       vite: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
     transitivePeerDependencies:
@@ -50000,7 +50097,7 @@ snapshots:
 
   '@tsrx/vite-plugin-solid@0.0.136(@solidjs/web@2.0.0(solid-js@2.0.0))(solid-js@2.0.0)(vite@8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0))':
     dependencies:
-      '@tsrx/core': 0.13.0(patch_hash=de0f279da1eacb7c62ff49cb428b691662444026de34e788ed813eeaa6f336a0)
+      '@tsrx/core': 0.13.0
       '@tsrx/solid': 0.4.18(@solidjs/web@2.0.0(solid-js@2.0.0))(solid-js@2.0.0)
       vite: 8.1.5(@types/node@24.13.3)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.49.0)(tsx@4.23.1)(yaml@2.9.0)
     transitivePeerDependencies:
@@ -50808,6 +50905,13 @@ snapshots:
   '@vanilla-extract/sprinkles@1.6.5(@vanilla-extract/css@1.20.1(babel-plugin-macros@3.1.0))':
     dependencies:
       '@vanilla-extract/css': 1.20.1(babel-plugin-macros@3.1.0)
+
+  '@vercel/og@0.11.1':
+    dependencies:
+      '@resvg/resvg-wasm': 2.4.0
+      satori: 0.25.0
+    optionalDependencies:
+      sharp: 0.34.5
 
   '@vis.gl/react-mapbox@8.1.2(mapbox-gl@3.9.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)':
     dependencies:
@@ -53749,6 +53853,8 @@ snapshots:
 
   base-x@5.0.1: {}
 
+  base64-js@0.0.8: {}
+
   base64-js@1.5.1: {}
 
   base64id@2.0.0: {}
@@ -54639,6 +54745,8 @@ snapshots:
 
   csp_evaluator@1.1.8: {}
 
+  css-background-parser@0.1.0: {}
+
   css-blank-pseudo@7.0.1(postcss@8.5.20):
     dependencies:
       postcss: 8.5.20
@@ -54647,6 +54755,8 @@ snapshots:
   css-box-model@1.2.1:
     dependencies:
       tiny-invariant: 1.3.3
+
+  css-box-shadow@1.0.0-3: {}
 
   css-color-keywords@1.0.0: {}
 
@@ -54657,6 +54767,8 @@ snapshots:
   css-declaration-sorter@7.4.0(postcss@8.5.20):
     dependencies:
       postcss: 8.5.20
+
+  css-gradient-parser@0.0.17: {}
 
   css-has-pseudo@7.0.3(postcss@8.5.20):
     dependencies:
@@ -55658,6 +55770,8 @@ snapshots:
 
   emoji-mart@5.6.0: {}
 
+  emoji-regex-xs@2.0.1: {}
+
   emoji-regex@10.6.0: {}
 
   emoji-regex@8.0.0: {}
@@ -56517,6 +56631,8 @@ snapshots:
 
   fflate@0.6.11: {}
 
+  fflate@0.7.5: {}
+
   fflate@0.8.3: {}
 
   figures@6.1.0:
@@ -57191,6 +57307,8 @@ snapshots:
       space-separated-tokens: 2.0.2
 
   he@1.2.0: {}
+
+  hex-rgb@4.3.0: {}
 
   highlight.js@10.7.3: {}
 
@@ -60025,6 +60143,11 @@ snapshots:
 
   lilconfig@3.1.3: {}
 
+  linebreak@1.1.0:
+    dependencies:
+      base64-js: 0.0.8
+      unicode-trie: 2.0.0
+
   lines-and-columns@1.2.4: {}
 
   lines-and-columns@2.0.4: {}
@@ -62091,6 +62214,8 @@ snapshots:
 
   package-manager-detector@1.8.0: {}
 
+  pako@0.2.9: {}
+
   pako@1.0.11: {}
 
   param-case@3.0.4:
@@ -62101,6 +62226,11 @@ snapshots:
   parent-module@1.0.1:
     dependencies:
       callsites: 3.1.0
+
+  parse-css-color@0.2.1:
+    dependencies:
+      color-name: 1.1.4
+      hex-rgb: 4.3.0
 
   parse-entities@4.0.2:
     dependencies:
@@ -64743,12 +64873,13 @@ snapshots:
       glob: 13.0.6
       package-json-from-dist: 1.0.1
 
-  ripple@0.4.0(typescript@5.9.3):
+  ripple@0.5.9(typescript@5.9.3):
     dependencies:
-      '@tsrx/core': 0.2.0
-      '@tsrx/ripple': 0.2.0(typescript@5.9.3)
-      clsx: 2.1.1
-      devalue: 5.9.2
+      '@tsrx/core': 0.3.3
+      '@tsrx/ripple': 0.2.9(typescript@5.9.3)
+      '@types/trusted-types': 2.0.7
+      csstype: 3.2.3
+      devalue: 6.0.3
       esm-env: 1.2.2
     transitivePeerDependencies:
       - '@typescript-eslint/types'
@@ -64948,6 +65079,20 @@ snapshots:
       walker: 1.0.8
     transitivePeerDependencies:
       - supports-color
+
+  satori@0.25.0:
+    dependencies:
+      '@shuding/opentype.js': 1.4.0-beta.0
+      css-background-parser: 0.1.0
+      css-box-shadow: 1.0.0-3
+      css-gradient-parser: 0.0.17
+      css-to-react-native: 3.2.0
+      emoji-regex-xs: 2.0.1
+      escape-html: 1.0.3
+      linebreak: 1.1.0
+      parse-css-color: 0.2.1
+      postcss-value-parser: 4.2.0
+      yoga-layout: 3.2.1
 
   sax@1.6.0: {}
 
@@ -65805,6 +65950,8 @@ snapshots:
     dependencies:
       get-east-asian-width: 1.6.0
       strip-ansi: 7.2.0
+
+  string.prototype.codepointat@0.2.1: {}
 
   string.prototype.trim@1.2.11:
     dependencies:
@@ -66690,6 +66837,11 @@ snapshots:
   unicode-match-property-value-ecmascript@2.2.1: {}
 
   unicode-property-aliases-ecmascript@2.2.0: {}
+
+  unicode-trie@2.0.0:
+    dependencies:
+      pako: 0.2.9
+      tiny-inflate: 1.0.3
 
   unicorn-magic@0.3.0: {}
 

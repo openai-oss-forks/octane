@@ -649,8 +649,7 @@ export default function App() @{
 const DYNAMIC_TSRX = `import { useState } from 'octane';
 
 // <{expr}> renders a component chosen from an expression. Swapping the
-// expression remounts just that slot's subtree — the parent never
-// re-renders.
+// expression remounts only that slot's subtree, leaving sibling DOM untouched.
 function Red(props: { label: string }) @{
 	<>
 		<span class="chip">{'red: ' + props.label}</span>
@@ -1012,7 +1011,8 @@ const TRANSITIONS_TSRX = `import { memo, useState, useDeferredValue, useTransiti
 // keystroke commits and paints first, and the list catches up with the latest
 // query in a later task. useTransition does the same for Sort: the click commits
 // "Sorting…" with the current list, and the sorted list renders in a later task.
-// Neither makes the slow render itself interruptible.
+// Transition renders cooperatively time-slice across components and @for rows,
+// though a single atomic busy-wait inside one component still runs to completion.
 const WORDS = ['ember', 'orchid', 'quartz', 'saffron', 'thistle', 'umbra', 'verdant', 'willow'];
 const ITEMS = Array.from({ length: 1500 }, (_, i) => WORDS[i % WORDS.length] + '-' + i);
 
@@ -1591,9 +1591,9 @@ export const dark = <style apply={base}>
 const THEME_APP_TSRX = `import { useState } from 'octane';
 import { dark, light } from './theme.tsrx';
 
-// A block is a theme as soon as something reads its $class, even if nothing
-// exports or applies it: \`accent\` keeps its element rules, and only the
-// elements that carry accent.$class pick them up.
+// Assigning a <style> block makes it a theme, even if nothing exports or
+// applies it: \`accent\` keeps its element rules, and only the elements that
+// carry accent.$class pick them up.
 const accent = <style>
 	p {
 		border-left: 3px solid #5b4bff;

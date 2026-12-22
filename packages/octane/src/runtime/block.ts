@@ -47,18 +47,32 @@ import {
 	ABORTED_UNMOUNT_ROOT,
 	setAbortedUnmountRoot,
 	TRANSITION_ROOT_DRIVER,
+	SLICE_ACTIVE,
 	schedulePassiveFlush,
 	NATIVE_READ_DRIVER,
+	NATIVE_READ_PUBLICATIONS,
 	reportCaughtError,
 	reportUncaughtError,
-	registerRootOptions,
-	SIGNAL_BINDINGS_ENABLED,
-	EFFECT_HOOKS,
-	installCommitWork,
+	installEffectEventActions,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
 	RENDERER_REGION_OWNER_COUNT,
 } from './drivers.js';
+import {
+	COMMIT_WORK,
+	ROOT_SIGNAL_OPTIONS,
+	SIGNAL_BINDINGS_ENABLED,
+	FOR_SLOTS_USED,
+	CHILD_SLOTS_USED,
+	PORTAL_EVENTS_USED,
+	EFFECT_HOOKS,
+	MUTATION_EFFECTS,
+	PASSIVE_EFFECTS,
+	CATCH_ARM_ENABLED,
+	ELEMENT_DESCRIPTORS,
+	BRANCH_SLOTS_USED,
+	CONTEXT_USED,
+} from '../capability-flags.js';
 import { signalDocumentEnabled } from '../signals/document-owner.js';
 import { explicitSignalOwners } from '../signals/owner-context.js';
 import { RENDERER_INVOCATION_SITE } from './signal-owners.js';
@@ -119,6 +133,7 @@ import {
 	dropRootOps,
 	defersRootUnmount,
 	queueRootUnmount,
+	setSlotBound,
 	journalObjectOnce,
 	rollbackTransitionJournal,
 } from './commit.js';
@@ -132,6 +147,8 @@ export type BlockKind = 'root' | 'control-flow' | 'dynamic' | 'portal';
 export const RENDER_VALID = 0;
 export const RENDER_INVALID = 1;
 export const RENDER_RETRYING = 2;
+/** Invalid unless the scheduled reader can prove its committed reads still current. */
+export const RENDER_CHECK_READS = 3;
 
 // Client-only roots need a namespace beyond their root-local useId counter: two
 // createRoot() calls can otherwise both emit `:in-0:` into the same document.
@@ -551,7 +568,7 @@ export function enqueueEffectEventUpdate(entry: PendingEffectEvent): void {
 export function enqueueEffectEventCommitAction(action: EffectEventCommitAction): void {
 	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 		__profileQueueWork(action);
-	installCommitWork();
+	installEffectEventActions();
 	(WIP_CAPTURE !== null ? WIP_CAPTURE.eventActions : EFFECT_EVENT_ACTION_TARGET).push(action);
 }
 
@@ -608,7 +625,11 @@ export function keepTransitionWork(
 	if (queueEpoch !== QUEUE_REINDEX_EPOCH && !QUEUE.includes(block)) QUEUE.push(block);
 	// This render published the pending cue of a block whose transition waits for
 	// the task, so the block's own queue entry in this drain need not render it again.
-	if (TRANSITION_QUEUE.length !== 0 && TRANSITION_QUEUE.indexOf(block) !== -1) {
+	if (
+		TRANSITION_ROOT_DRIVER &&
+		TRANSITION_QUEUE.length !== 0 &&
+		TRANSITION_QUEUE.indexOf(block) !== -1
+	) {
 		if (RENDERED_CUE_DRAIN !== DRAIN_ID) {
 			RENDERED_CUE_DRAIN = DRAIN_ID;
 			RENDERED_CUES.length = 0;
@@ -646,11 +667,12 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 		// MARKERLESS via componentSlot's singleRoot path — the element self-delimits,
 		// so the DOM is byte-identical to `@{}`'s inline render (no extra markers).
 		// Anything else (multi-root, arrays, strings, conditionals) → childSlot.
-		const isComponentDescriptor =
-			out !== null &&
-			(out as any).$$kind === ELEMENT_TAG &&
-			(out as any).key == null &&
-			typeof (out as any).type === 'function';
+		const isComponentDescriptor = ELEMENT_DESCRIPTORS
+			? out !== null &&
+				(out as any).$$kind === ELEMENT_TAG &&
+				(out as any).key == null &&
+				typeof (out as any).type === 'function'
+			: false;
 		const existingRet = block.slots[0] as any;
 		// Hydrating, a returned single-root component renders in the range that
 		// bounds the block's output (bordersOutput), as the server rendered it. A
@@ -661,7 +683,8 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 			returnHydration !== null &&
 			existingRet === undefined &&
 			(bordersOutput(block) ||
-				(isComponentDescriptor &&
+				(ELEMENT_DESCRIPTORS &&
+					isComponentDescriptor &&
 					(out as ElementDescriptor).__octaneInvocationSite === RENDERER_INVOCATION_SITE &&
 					block.startMarker === null &&
 					block.endMarker === null));
@@ -674,21 +697,22 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 		let journalAt = 0;
 		let opsAt = 0;
 		let retiredAt = 0;
-		const useSingleRoot =
-			isComponentDescriptor &&
-			((out as any).type.$$singleRoot === true ||
-				(borrows && block.startMarker === null) ||
-				(hydrating ? CURSOR?.passthroughRanges === true : false) ||
-				// STICKY regime: a return slot mounted through the componentSlot route
-				// (most importantly by the passthrough-hydration branch above, whose
-				// condition is false again once hydration ends) keeps that route while
-				// the returned component identity is unchanged. Falling through to the
-				// childSlot route would dispose the slot for a mere kind flip — tearing
-				// down the very subtree hydration just adopted on its FIRST update. An
-				// identity change still disposes below (matching remount semantics).
-				(existingRet !== undefined &&
-					existingRet.__kind === 'componentSlotSlot' &&
-					existingRet.currentComp === (out as any).type));
+		const useSingleRoot = ELEMENT_DESCRIPTORS
+			? isComponentDescriptor &&
+				((out as any).type.$$singleRoot === true ||
+					(borrows && block.startMarker === null) ||
+					(hydrating ? CURSOR?.passthroughRanges === true : false) ||
+					// STICKY regime: a return slot mounted through the componentSlot route
+					// (most importantly by the passthrough-hydration branch above, whose
+					// condition is false again once hydration ends) keeps that route while
+					// the returned component identity is unchanged. Falling through to the
+					// childSlot route would dispose the slot for a mere kind flip — tearing
+					// down the very subtree hydration just adopted on its FIRST update. An
+					// identity change still disposes below (matching remount semantics).
+					(existingRet !== undefined &&
+						existingRet.__kind === 'componentSlotSlot' &&
+						existingRet.currentComp === (out as any).type))
+			: false;
 		// The private return slot holds EITHER a componentSlotSlot (singleRoot
 		// path) or a childSlot. A re-render can flip which applies: a body that
 		// returns `<SingleRootComp/>` one render and `null` / a portal / an array
@@ -698,7 +722,8 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 		// componentSlotSlot and crash).
 		if (
 			existingRet !== undefined &&
-			existingRet.__kind !== (useSingleRoot ? 'componentSlotSlot' : 'childSlot')
+			existingRet.__kind !==
+				(ELEMENT_DESCRIPTORS && useSingleRoot ? 'componentSlotSlot' : 'childSlot')
 		) {
 			if (
 				ROOT_RENDER_TRANSACTION !== null &&
@@ -741,13 +766,15 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 				if (block.disposed) return;
 			}
 		}
+		const sliceInhibited = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE && frontier !== null;
+		if (TRANSITION_ROOT_DRIVER && sliceInhibited) TRANSITION_ROOT_DRIVER.inhibit(1);
 		try {
-			if (useSingleRoot) {
+			if (ELEMENT_DESCRIPTORS && useSingleRoot) {
 				const d = out as ElementDescriptor;
 				// A value-position mount, as childSlot's are: the body may return one it
 				// received (`return props.content`), which a cached region skips with the
 				// body. Arm it as childSlot does, through the Block it inherits from.
-				if (!block.memoInChain) promoteMemoAncestry(block);
+				if (CONTEXT_USED && !block.memoInChain) promoteMemoAncestry(block);
 				if (
 					typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' &&
 					__OCTANE_PROFILE_ENABLED__ &&
@@ -794,6 +821,8 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 				dropRootOps(ROOT_RENDER_TRANSACTION!, opsAt, retiredAt);
 			}
 			throw error;
+		} finally {
+			if (TRANSITION_ROOT_DRIVER && sliceInhibited) TRANSITION_ROOT_DRIVER.inhibit(-1);
 		}
 		if (replacedStart !== null) {
 			const incoming = block.slots[0] as any;
@@ -807,12 +836,12 @@ export function renderReturnedValue(block: Block, out: unknown, reset?: true): v
 			const last = incoming.end ?? incoming.block?.endMarker ?? first;
 			if (frontier === null)
 				replaceSharedBlockBoundary(block, replacedStart, replacedEnd, first, last);
-			else frontier.bound = [block, replacedStart, replacedEnd, first, last];
+			else setSlotBound(frontier, block, replacedStart, replacedEnd, first, last);
 		}
 		if (frontier !== null) {
 			// A single-root call that rendered at the fragment's end inserts before
 			// the Block's end, as an in-place mount does.
-			markerlessBranchRoots(block, domParent, anchor, block.endMarker);
+			if (BRANCH_SLOTS_USED) markerlessBranchRoots(block, domParent, anchor, block.endMarker);
 			domParent.removeChild(anchor!);
 		}
 		const state = block.slots[0] as any;
@@ -907,11 +936,11 @@ export function disposeReturnSlot(block: Block, state: any, out?: any[]): void {
 		return;
 	}
 	if (kind === 'childSlot') {
-		if (state.portal) {
+		if (PORTAL_EVENTS_USED && state.portal) {
 			teardownPortalState(state.portal);
 			state.portal = null;
 		}
-		if (state.forSlot) {
+		if (FOR_SLOTS_USED && state.forSlot) {
 			for (let b: Block | null = state.forSlot.head; b !== null; b = b.nextSibling)
 				unmountBlock(b, true);
 			if (state.forSlot.emptyBlock) unmountBlock(state.forSlot.emptyBlock, true);
@@ -1001,12 +1030,17 @@ export class LiteBlockImpl {
 	// Boundary, thenable and transition state never lives on a stand-in. Readers
 	// that walk parentBlock chains see `rare === null` here and move on.
 	declare rare: null;
+	// Absent on stand-ins (`BlockImpl` sets `this.block = this`, `ScopeImpl` sets
+	// `this.block = block`), so callers test `!x.block` without referencing LiteBlockImpl.
+	declare block: undefined;
 
 	constructor(parentNode: Node, endMarker: Node | null, parentBlock: Block) {
 		this.parentNode = parentNode;
 		this.endMarker = endMarker;
 		this.parentBlock = parentBlock;
-		this.ownerBlock = parentBlock instanceof LiteBlockImpl ? parentBlock.ownerBlock : parentBlock;
+		this.ownerBlock = !parentBlock.block
+			? (parentBlock as unknown as LiteBlockImpl).ownerBlock
+			: parentBlock;
 		this.memoInChain = parentBlock.memoInChain;
 		this.$$ctxValues = null;
 		this.idState = parentBlock.idState;
@@ -1017,6 +1051,7 @@ export class LiteBlockImpl {
 		this.signalInstanceResolved = undefined;
 		this.startMarker = undefined;
 		this.rare = null;
+		this.block = undefined;
 	}
 }
 
@@ -1035,12 +1070,23 @@ export let TEARDOWN_HANDLER: TryHandler | null = null;
 export let TEARDOWN_BLOCK: Block | null = null;
 let TEARDOWN_ERRORS: any[] | null = null;
 
+function resolveTeardownHandler(parent: Block | null, target: Block): TryHandler | null {
+	return (
+		findTryHandler(parent) ??
+		(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(target) : null)
+	);
+}
+
 function reportTeardownError(err: any): void {
-	if (TEARDOWN_HANDLER !== null) (TEARDOWN_ERRORS ??= []).push(err);
+	if (CATCH_ARM_ENABLED && TEARDOWN_HANDLER !== null) (TEARDOWN_ERRORS ??= []).push(err);
 	else if (!reportUncaughtError(TEARDOWN_BLOCK, err)) console.error(err);
 }
 
 function dispatchTeardownErrors(): void {
+	if (!CATCH_ARM_ENABLED) {
+		TEARDOWN_BLOCK = null;
+		return;
+	}
 	const errs = TEARDOWN_ERRORS;
 	const h = TEARDOWN_HANDLER;
 	const blk = TEARDOWN_BLOCK;
@@ -1071,9 +1117,7 @@ export function unmountBlock(block: Block, detachDom: boolean = true): void {
 		return;
 	}
 	if (TEARDOWN_DEPTH === 0) {
-		TEARDOWN_HANDLER =
-			findTryHandler(block.parentBlock) ??
-			(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(block) : null);
+		TEARDOWN_HANDLER = CATCH_ARM_ENABLED ? resolveTeardownHandler(block.parentBlock, block) : null;
 		TEARDOWN_BLOCK = block;
 	}
 	TEARDOWN_DEPTH++;
@@ -1138,7 +1182,11 @@ function unmountBlockInner(block: Block, detachDom: boolean): void {
 					block.startMarker.parentNode !== null));
 		// Depth-first cleanup of all scopes reachable from this block.
 		unmountScope(block, detachDom && !removesOwnDom);
-		if (NATIVE_READ_DRIVER && owner?.current === block) NATIVE_READ_DRIVER.clearDeferredRefs(owner);
+		if (NATIVE_READ_DRIVER && owner?.current === block) {
+			owner.hasNativePublication = false;
+			if (COMMIT_WORK && NATIVE_READ_PUBLICATIONS)
+				NATIVE_READ_PUBLICATIONS.clearDeferredRefs(owner);
+		}
 		if (!detachDom) return;
 		// Remove DOM range.
 		if (block.startMarker && block.endMarker) {
@@ -1212,7 +1260,7 @@ export function registerSlot(scope: Scope, slot: any): void {
 // not retained by the application bundle.
 export const SLOT_FLAG_TEARDOWN = 1 << 0;
 
-function unmountScope(scope: Scope, detachDom: boolean = true): void {
+export function unmountScope(scope: Scope, detachDom: boolean = true): void {
 	// Fire THIS scope's teardown BEFORE recursing into children, so deletion
 	// cleanups run parent → child — matching React's commitDeletionEffects
 	// pre-order walk (ReactEffectOrdering-test.js:37/:64). The DOM range is
@@ -1240,13 +1288,13 @@ function unmountScope(scope: Scope, detachDom: boolean = true): void {
 			slot.cleanup = undefined;
 			if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 				__profileQueueCleanup(cleanup, slot.phase === PASSIVE ? TEARDOWN_BLOCK : scope);
-			if (slot.phase === PASSIVE) {
+			if (PASSIVE_EFFECTS && slot.phase === PASSIVE) {
 				pendingPassiveUnmounts.push(cleanup, TEARDOWN_HANDLER, TEARDOWN_BLOCK);
 				// Arm the post-paint drain for unmounts OUTSIDE a commit
 				// (root.unmount()); a commit-driven unmount would re-arm in
 				// commitEffects anyway, deduped by the flag.
 				if (!passiveScheduled) schedulePassiveFlush();
-			} else {
+			} else if (MUTATION_EFFECTS) {
 				try {
 					runEffectCleanupCallback(cleanup, slot.phase, scope);
 				} catch (err) {
@@ -1302,7 +1350,7 @@ function runScopeCleanups(scope: Scope, retireUnowned: boolean): void {
 	// descendant's enclosing link, may ask for that owner afterwards and must not
 	// mint live instance state. Bundles with no owners keep no retirement.
 	if (
-		registerRootOptions ||
+		ROOT_SIGNAL_OPTIONS ||
 		signalDocumentEnabled ||
 		SIGNAL_BINDINGS_ENABLED ||
 		explicitSignalOwners
@@ -1329,7 +1377,7 @@ function unmountScopeChildrenAndSlots(
 // Split from the current scope's own cleanup list so HMR can preserve the
 // component's hook-owned subscriptions while fully deleting rendered children.
 // Ordinary unmount still calls both halves above in the established order.
-function unmountScopeChildrenAndSlotsOnly(scope: Scope, detachDom: boolean): void {
+export function unmountScopeChildrenAndSlotsOnly(scope: Scope, detachDom: boolean): void {
 	// Then recurse into child scopes and slot-stashed child Blocks (ifBlock /
 	// forBlock / componentSlot / portal), parent → child, siblings in the order
 	// they registered (ChildScope.at), so their teardown follows the tree.
@@ -1348,21 +1396,24 @@ function unmountScopeChildrenAndSlotsOnly(scope: Scope, detachDom: boolean): voi
 		for (; c < children.length; c++) unmountScope(children[c].scope, detachDom);
 }
 
-export function unmountSlot(val: any, detachDom: boolean): void {
+export function unmountSlot(val: any, detachDom: boolean, detachPortals = true): void {
 	if ((val.__flags & SLOT_FLAG_TEARDOWN) !== 0) val.__teardown(val, detachDom);
 	// Read __kind ONCE per slot — the property access is megamorphic across
 	// six slot shapes, so caching the local saves three repeat IC walks.
 	const k = val.__kind;
-	if (k === 'ifBlockSlot' || k === 'switchBlockSlot' || k === 'activityBlockSlot') {
+	if (
+		UNMOUNT_LITE_ARM &&
+		(k === 'ifBlockSlot' || k === 'switchBlockSlot' || k === 'activityBlockSlot')
+	) {
 		if (val.block) unmountBlock(val.block, detachDom);
-		else if (val.lite != null) UNMOUNT_LITE_ARM!(val, detachDom);
-	} else if (k === 'forBlockSlot') {
+		else if (val.lite != null) UNMOUNT_LITE_ARM(val, detachDom);
+	} else if (FOR_SLOTS_USED && k === 'forBlockSlot') {
 		// Item Blocks form an intrusive chain (head → nextSibling) — walk it
 		// instead of the keyed Map's iterator (zero-alloc, monomorphic).
 		for (let b: Block | null = val.head; b !== null; b = b.nextSibling) unmountBlock(b, detachDom);
 		// An @empty branch (if any) hangs off the same slot.
 		if (val.emptyBlock) unmountBlock(val.emptyBlock, detachDom);
-	} else if (k === 'childSlot') {
+	} else if (CHILD_SLOTS_USED && k === 'childSlot') {
 		// A `{expr}` value slot holds EITHER a component Block (a component /
 		// host-with-components value) OR a `forSlot` keyed list (an array value,
 		// e.g. `{items.map(...)}`). Tear down whichever is live so the subtree's
@@ -1375,7 +1426,7 @@ export function unmountSlot(val: any, detachDom: boolean): void {
 		}
 		// A `{createPortal(...)}` value hole — its content lives in a foreign
 		// target, so (like portalSlotSlot) it must always self-detach.
-		if (val.portal) teardownPortalState(val.portal);
+		if (PORTAL_EVENTS_USED && val.portal) teardownPortalState(val.portal);
 		// A pure-host de-opt node managed directly by the slot (no Block):
 		// this wholesale unmount is the only teardown it gets, so detach its
 		// stamped refs here (the Block/forSlot cases above handle theirs via
@@ -1385,9 +1436,13 @@ export function unmountSlot(val: any, detachDom: boolean): void {
 		// componentSlotSlot | portalSlotSlot | optional boundary slots
 		// Portal DOM lives in a FOREIGN target — the root-level batched clear
 		// never reaches it, so portals must always self-detach individually.
-		const childDetach = k === 'portalSlotSlot' ? true : detachDom;
-		if (val.block) unmountBlock(val.block, childDetach);
-		if (k === 'portalSlotSlot') releasePortalTarget(val);
+		const isPortal = PORTAL_EVENTS_USED ? k === 'portalSlotSlot' : false;
+		const childDetach = isPortal ? detachPortals : detachDom;
+		if (val.block) {
+			unmountBlock(val.block, childDetach);
+			if (isPortal) val.block = null;
+		}
+		if (isPortal) releasePortalTarget(val);
 	}
 }
 
@@ -1409,9 +1464,7 @@ export function unmountSlot(val: any, detachDom: boolean): void {
  */
 export function resetHmrBlock(block: Block): void {
 	if (TEARDOWN_DEPTH === 0) {
-		TEARDOWN_HANDLER =
-			findTryHandler(block.parentBlock) ??
-			(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(block) : null);
+		TEARDOWN_HANDLER = CATCH_ARM_ENABLED ? resolveTeardownHandler(block.parentBlock, block) : null;
 		TEARDOWN_BLOCK = block;
 	}
 	TEARDOWN_DEPTH++;
@@ -1477,9 +1530,7 @@ export function resetScopeChildren(scope: Scope, detachDom = true): void {
 	// and be logged instead of reaching the boundary enclosing the deletion.
 	const block = scope.block;
 	if (TEARDOWN_DEPTH === 0) {
-		TEARDOWN_HANDLER =
-			findTryHandler(block.parentBlock) ??
-			(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(block) : null);
+		TEARDOWN_HANDLER = CATCH_ARM_ENABLED ? resolveTeardownHandler(block.parentBlock, block) : null;
 		TEARDOWN_BLOCK = block;
 	}
 	TEARDOWN_DEPTH++;
@@ -1531,9 +1582,7 @@ export function releaseLiteArm(scope: Scope): void {
 	// A lite arm's stand-in always has its owner's Block above it.
 	const parent = scope.block.parentBlock!;
 	if (TEARDOWN_DEPTH === 0) {
-		TEARDOWN_HANDLER =
-			findTryHandler(parent) ??
-			(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(parent) : null);
+		TEARDOWN_HANDLER = CATCH_ARM_ENABLED ? resolveTeardownHandler(parent, parent) : null;
 		TEARDOWN_BLOCK = owningBlock(parent);
 	}
 	TEARDOWN_DEPTH++;
@@ -1553,9 +1602,7 @@ export function clearItems(first: Block | null, start: Comment, end: Comment, si
 	// cleanup error dispatches to its boundary only after the list is cleared, so a
 	// boundary re-render cannot dispose the list while this still writes through it.
 	if (first !== null && TEARDOWN_DEPTH === 0) {
-		TEARDOWN_HANDLER =
-			findTryHandler(first.parentBlock) ??
-			(RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(first) : null);
+		TEARDOWN_HANDLER = CATCH_ARM_ENABLED ? resolveTeardownHandler(first.parentBlock, first) : null;
 		TEARDOWN_BLOCK = first;
 	}
 	TEARDOWN_DEPTH++;

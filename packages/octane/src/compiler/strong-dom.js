@@ -5,7 +5,7 @@ import {
 	VOID_ELEMENTS,
 } from '../dom-tables.js';
 import { analyzeStrongHookBindings } from './hook-deps.js';
-import { REF_HOOKS } from './hook-names.js';
+import { LAYOUT_SNAPSHOT_HOOKS, REF_HOOKS } from './hook-names.js';
 import { createRendererRegionResolver } from './renderer-boundaries.js';
 import { LAYOUT_PROPERTIES } from './strong-fixes.js';
 import { PROMISE_CONTINUATIONS, TIMER_GLOBALS } from './strong-state.js';
@@ -248,6 +248,48 @@ function parseSelector(method, text) {
 	};
 }
 
+/**
+ * Classify a DOM element property assignment (`args === null`) or method call
+ * (`args !== null`) given the property path segments after the element root.
+ * Returns `{ kind, name }` for recognized DOM writes, or `null` otherwise.
+ */
+export function classifyDomWrite(path, args) {
+	if (!Array.isArray(path) || path.length === 0) return null;
+	const [first, second] = path;
+	let kind = null;
+	let name = null;
+	if (args === null) {
+		if (path.length === 1 && CHILD_PROPERTIES.has(first)) kind = 'children';
+		else if (path.length === 1 && RAW_HTML_PROPERTIES.has(first)) kind = 'html';
+		else if (path.length === 1 && first === 'className') kind = 'class';
+		else if (path.length === 2 && first === 'classList' && second === 'value') kind = 'class';
+		else if (first === 'style' && (path.length === 1 || second === 'cssText')) kind = 'style';
+		else if (first === 'style' && path.length === 2) {
+			kind = 'style-property';
+			name = styleKey(second);
+		} else if (path.length === 1 && SCROLL_PROPERTIES.has(first)) kind = 'scroll';
+	} else if (path.length === 1 && CHILD_METHODS.has(first)) {
+		kind = 'children';
+	} else if (path.length === 1 && RAW_HTML_METHODS.has(first)) {
+		kind = 'html';
+	} else if (path.length === 1 && ATTRIBUTE_METHODS.has(first)) {
+		name = staticString(args[0])?.toLowerCase() ?? null;
+		kind = name === 'class' ? 'class' : name === 'style' ? 'style' : 'attribute';
+	} else if (path.length === 2 && first === 'classList' && CLASS_LIST_MUTATORS.has(second)) {
+		kind = 'class';
+	} else if (path.length === 2 && first === 'style' && STYLE_METHODS.has(second)) {
+		name = staticString(args[0]);
+		kind = 'style-property';
+		if (name !== null) name = styleKey(name);
+	}
+	return kind === null ? null : { kind, name };
+}
+
+function recordWriteTarget(access, reportNode, args) {
+	const classified = classifyDomWrite(access.path, args);
+	return classified === null ? null : { ...classified, source: access.source, node: reportNode };
+}
+
 function selectorText(selector) {
 	return `${selector.tag ?? ''}${selector.id === null ? '' : `#${selector.id}`}${selector.classes
 		.map((name) => `.${name}`)
@@ -302,7 +344,7 @@ export function analyzeStrongDOM(ast, source, filename, options = {}) {
 	const elements = [];
 	const writes = [];
 	const queries = [];
-	// The functions `useLayoutSnapshot` runs in its batched read pass.
+	// The functions a layout snapshot runs in its batched read pass.
 	const measurements = new Set();
 	// The event parameter of each handler on a rendered element, and every
 	// `name.currentTarget` read with the functions around it.
@@ -815,7 +857,7 @@ export function analyzeStrongDOM(ast, source, filename, options = {}) {
 			}
 			case 'CallExpression': {
 				const callee = unwrap(node.callee);
-				if (callNames.get(node) === 'useLayoutSnapshot') {
+				if (LAYOUT_SNAPSHOT_HOOKS.has(callNames.get(node))) {
 					const measure = localFunction(node.arguments[0]);
 					if (measure !== null) measurements.add(measure);
 				}
@@ -939,45 +981,13 @@ export function analyzeStrongDOM(ast, source, filename, options = {}) {
 	function recordWrite(target, reportNode, args) {
 		const access = elementAccess(target);
 		if (access === null || access.path.length === 0) return null;
-		const [first, second] = access.path;
-		let kind = null;
-		let name = null;
-		if (args === null) {
-			if (access.path.length === 1 && CHILD_PROPERTIES.has(first)) kind = 'children';
-			else if (access.path.length === 1 && RAW_HTML_PROPERTIES.has(first)) kind = 'html';
-			else if (access.path.length === 1 && first === 'className') kind = 'class';
-			else if (access.path.length === 2 && first === 'classList' && second === 'value')
-				kind = 'class';
-			else if (first === 'style' && (access.path.length === 1 || second === 'cssText'))
-				kind = 'style';
-			else if (first === 'style' && access.path.length === 2) {
-				kind = 'style-property';
-				name = styleKey(second);
-			} else if (access.path.length === 1 && SCROLL_PROPERTIES.has(first)) kind = 'scroll';
-		} else if (access.path.length === 1 && CHILD_METHODS.has(first)) {
-			kind = 'children';
-		} else if (access.path.length === 1 && RAW_HTML_METHODS.has(first)) {
-			kind = 'html';
-		} else if (access.path.length === 1 && ATTRIBUTE_METHODS.has(first)) {
-			name = staticString(args[0])?.toLowerCase() ?? null;
-			kind = name === 'class' ? 'class' : name === 'style' ? 'style' : 'attribute';
-		} else if (
-			access.path.length === 2 &&
-			first === 'classList' &&
-			CLASS_LIST_MUTATORS.has(second)
-		) {
-			kind = 'class';
-		} else if (access.path.length === 2 && first === 'style' && STYLE_METHODS.has(second)) {
-			name = staticString(args[0]);
-			kind = 'style-property';
-			if (name !== null) name = styleKey(name);
-		}
-		if (kind === null) return null;
+		const classified = recordWriteTarget(access, reportNode, args);
+		if (classified === null) return null;
 		const write = {
-			source: access.source,
-			kind,
-			name,
-			node: reportNode,
+			source: classified.source,
+			kind: classified.kind,
+			name: classified.name,
+			node: classified.node,
 			spelling: access.path,
 			function: functions.at(-1),
 		};
@@ -1154,7 +1164,7 @@ export function analyzeStrongDOM(ast, source, filename, options = {}) {
 		report(
 			STRONG_LAYOUT_SNAPSHOT_WRITE,
 			write.node,
-			`Strong mode does not allow \`${write.spelling.join('.')}\` inside a useLayoutSnapshot measurement. Octane runs the queued measurements together so the browser lays out once, and a DOM write between them makes every later read lay out again. Return the measurement only. Render the value from the snapshot, or move the write to useLayoutEffect.`,
+			`Strong mode does not allow \`${write.spelling.join('.')}\` inside a layout snapshot measurement. Octane runs the queued measurements together so the browser lays out once, and a DOM write between them makes every later read lay out again. Return the measurement only. Render the value from the snapshot, or move the write to useLayoutEffect.`,
 		);
 	}
 

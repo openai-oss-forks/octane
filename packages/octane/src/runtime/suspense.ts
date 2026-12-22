@@ -54,16 +54,18 @@ import type {
 	ActivitySlot,
 } from './types.js';
 import {
-	EFFECT_HOOKS,
 	REF_ATTACH_DRIVER,
 	TRANSITION_ROOT_DRIVER,
+	TRANSITION_SUSPENSE_DRIVER,
+	SLICE_ACTIVE,
+	SLICE_YIELDED,
 	SCHEDULED_VISIBILITY_DRIVER,
 	ROOT_ERROR_HANDLERS,
 	reportCaughtError,
 	reportUncaughtError,
 	ensureScheduledVisibilityDriver,
 	noop,
-	installCommitWork,
+	installEffectEventActions,
 	installCapture,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
@@ -72,7 +74,20 @@ import {
 	HOSTED_REF_DRIVER,
 	HYDRATION_SUSPENSE,
 	ensureHydrationSuspense,
+	ensureHydrationSlots,
+	BAGS_STAGED,
+	CLIENT_CACHE_DRIVER,
 } from './drivers.js';
+import {
+	EFFECT_HOOKS,
+	CATCH_ARM_ENABLED,
+	PORTAL_EVENTS_USED,
+	enableCatchArm,
+	markCommitErrorReported,
+	setHiddenStyleWriter,
+	setHiddenTextWriter,
+} from '../capability-flags.js';
+import { HYDRATE_SUSPENSE_DRIVER, setHydrateSuspenseDriver } from '../hydrate-suspense-driver.js';
 import { focusEntry } from '../focus-flag.js';
 import {
 	handOverSignalRetryScope,
@@ -82,9 +97,11 @@ import {
 	renderBlock,
 } from './signal-owners.js';
 import { blockSubtreeDisposed } from './refs.js';
+import { sliceUnwindLength, truncateSliceUnwind, wrapSliceBoundary } from './transitions.js';
 import {
 	VIEW_TRANSITION_DRIVER,
 	inFlush,
+	syncFlush,
 	type RootRenderFrame,
 	journalUndo,
 	journalRootProperty,
@@ -116,6 +133,7 @@ import {
 	isSuspenseException,
 	resumeOnSettle,
 	blockIsAncestor,
+	useBatchImpl,
 } from './use.js';
 import {
 	releaseTransitionHookHolder,
@@ -128,6 +146,8 @@ import {
 	rendererRegionTryHandler,
 	rendererRegionSuspenseHandler,
 	isHostContextRequest,
+	useImpl,
+	useRendererThenableImpl,
 } from './context.js';
 import {
 	noteHydrationThrow,
@@ -179,6 +199,7 @@ import {
 } from './activity.js';
 import { removeRange } from './lists.js';
 import {
+	atCommit,
 	withRefDetachSuppression,
 	JOURNAL_BAG,
 	JOURNAL_PROP,
@@ -218,8 +239,36 @@ export let PUBLISH_SUSPENSE_COMMIT: ((state: TrySlot) => void) | null = null;
 // compiler lowers directive/JSX children to a body, but JSX-form usage types
 // children as element values (`Octane.JSX.Element`), and the de-opt path
 // renders element descriptors directly.
+export const tryBlockImpl: typeof tryBlockCore = /* @__PURE__ */ focusEntry(tryBlockCore);
+
+export function enableHydrateSuspense(): void {
+	if (HYDRATE_SUSPENSE_DRIVER !== null) return;
+	setHydrateSuspenseDriver({
+		tryBlock: tryBlockImpl,
+		retryBatch: suspenseRetryBatchForSubtree,
+		visibilityOwner: findScheduledVisibilityOwner,
+	});
+}
+
+function suspenseEntry<T>(entry: T): T {
+	enableHydrateSuspense();
+	return rollbackEntry(entry);
+}
+
+export const use: typeof useImpl = /* @__PURE__ */ suspenseEntry(((usable: any) =>
+	useImpl(usable)) as typeof useImpl);
+
+export const useRendererThenable: typeof useRendererThenableImpl = /* @__PURE__ */ suspenseEntry(((
+	thenable: any,
+) => useRendererThenableImpl(thenable)) as typeof useRendererThenableImpl);
+
+export const useBatch: typeof useBatchImpl = /* @__PURE__ */ suspenseEntry(((
+	items: any[],
+	warm?: () => void,
+) => useBatchImpl(items, warm)) as typeof useBatchImpl);
+
 export const Suspense: ComponentBody<{ fallback?: unknown; children: unknown }> =
-	/* @__PURE__ */ rollbackEntry(
+	/* @__PURE__ */ suspenseEntry(
 		/* @__PURE__ */ markComponentFlags<ComponentBody<{ fallback?: unknown; children: unknown }>>(
 			function Suspense(props, scope) {
 				const pendingBody: ComponentBody = (_p, s) => {
@@ -239,7 +288,7 @@ export const Suspense: ComponentBody<{ fallback?: unknown; children: unknown }> 
  * `childSlot`, `childrenTryBlock`, and descriptor/list machinery.
  */
 export const __Suspense: ComponentBody<{ fallback?: ComponentBody; children?: ComponentBody }> =
-	/* @__PURE__ */ rollbackEntry(
+	/* @__PURE__ */ suspenseEntry(
 		/* @__PURE__ */ markComponentFlags<
 			ComponentBody<{ fallback?: ComponentBody; children?: ComponentBody }>
 		>(
@@ -280,12 +329,6 @@ export const __ViewTransition: ComponentBody<ViewTransitionProps> = /* @__PURE__
 
 const CATCH_ENTRY = /* @__PURE__ */ Symbol('octane.catch-entry');
 
-// Set by ErrorBoundary, errorBlock, and tryBlock (when given a catch arm).
-// Pending-only suspenseBlock / Suspense never write it, so production minifiers
-// fold every catch-arm branch away and drop mountCatchArm / catchProps from
-// catch-free bundles.
-let CATCH_ARM_ENABLED = false;
-
 function catchProps(error: unknown, reset: () => void, entered: boolean) {
 	return { err: error, reset, [CATCH_ENTRY]: entered };
 }
@@ -322,7 +365,7 @@ export const ErrorBoundary: ComponentBody<{
 	}>
 >(
 	function ErrorBoundary(props, scope) {
-		CATCH_ARM_ENABLED = true;
+		if (!CATCH_ARM_ENABLED) enableCatchArm();
 		const catchBody: ComponentBody<{ err: unknown; reset: () => void }> = (catchProps, s) => {
 			// A `fallback={@{ … }}` render body is a renderable, not a render prop.
 			const fb =
@@ -363,13 +406,6 @@ export const TsrxErrorBoundary = ErrorBoundary as unknown as (props: {
 	content?: unknown;
 	children?: unknown;
 }) => OctaneNode;
-
-// Optional visibility overlays must not add a WeakMap lookup to ordinary text
-// or style updates. Their writers are installed only while hidden hosts exist.
-export let hiddenTextWriter: ((node: Text, value: string) => boolean) | null = null;
-export let hiddenStyleWriter:
-	((el: HTMLElement | SVGElement, value: any, previous: any, property?: string) => boolean) | null =
-	null;
 
 // ---------------------------------------------------------------------------
 // Control flow: tryBlock — error boundary, catches render + effect errors
@@ -525,6 +561,7 @@ let DEHYDRATED_TRY: TrySlot | null = null;
 
 export function recordSuspenseCommit(state: TrySlot): void {
 	if (state.parentBlock.disposed || state === DEHYDRATED_TRY) return;
+	if (CLIENT_CACHE_DRIVER && state.branch === 1) CLIENT_CACHE_DRIVER.reveal(state);
 	if (WIP_CAPTURE !== null) {
 		PUBLISH_SUSPENSE_COMMIT ??= recordSuspenseCommit;
 		(WIP_CAPTURE.suspenseCommits ??= new Set()).add(state);
@@ -720,6 +757,7 @@ function commitHiddenStyle([el, value, previous, property, scope]: [
 		else applyStyleProperty(el, el.style, property, value);
 	} catch (error) {
 		if (scope === null) throw error;
+		markCommitErrorReported();
 		reportEffectError(scope.block, error);
 	} finally {
 		if (hidden !== undefined) {
@@ -743,7 +781,7 @@ export function retainHiddenDisplay(el: HTMLElement, important: boolean): void {
 	const existing = HIDDEN_DISPLAYS.get(el);
 	if (existing === undefined) {
 		hiddenDisplayNodes++;
-		hiddenStyleWriter = writeHiddenStyle;
+		setHiddenStyleWriter(writeHiddenStyle);
 		HIDDEN_DISPLAYS.set(el, {
 			owners: 1,
 			importantOwners: important ? 1 : 0,
@@ -764,7 +802,7 @@ export function releaseHiddenDisplay(el: HTMLElement, important: boolean, restor
 	if (important) display.importantOwners--;
 	if (--display.owners === 0) {
 		HIDDEN_DISPLAYS.delete(el);
-		if (--hiddenDisplayNodes === 0) hiddenStyleWriter = null;
+		if (--hiddenDisplayNodes === 0) setHiddenStyleWriter(null);
 		if (restore) restoreHiddenDisplayValue(el, display);
 	} else {
 		enforceHiddenDisplay(el);
@@ -779,7 +817,7 @@ export function retainHiddenText(text: Text): void {
 	const existing = HIDDEN_TEXTS.get(text);
 	if (existing === undefined) {
 		hiddenTextNodes++;
-		hiddenTextWriter = writeHiddenText;
+		setHiddenTextWriter(writeHiddenText);
 		HIDDEN_TEXTS.set(text, { owners: 1, data: text.data });
 	} else existing.owners++;
 }
@@ -789,7 +827,7 @@ export function releaseHiddenText(text: Text, restore = true): void {
 	if (saved === undefined) return;
 	if (--saved.owners === 0) {
 		HIDDEN_TEXTS.delete(text);
-		if (--hiddenTextNodes === 0) hiddenTextWriter = null;
+		if (--hiddenTextNodes === 0) setHiddenTextWriter(null);
 		if (restore) text.data = saved.data;
 	} else {
 		enforceHiddenText(text);
@@ -799,6 +837,8 @@ export function releaseHiddenText(text: Text, restore = true): void {
 // Keep Suspense-specific teardown out of the always-live generic slot walk.
 // The visible arm must still unmount before its preserved hidden primary.
 export function teardownTrySlot(state: TrySlot, detachDom: boolean): void {
+	const owner = resumeOwners?.get(state);
+	if (owner) owner.current = null;
 	if (state.retrySignalOwners !== undefined) clearSignalRetryOwners(state);
 	if (hydrationStarted) retireInitialSuspenseHydration(state);
 	cancelSuspenseRetry(state);
@@ -864,7 +904,7 @@ function teardownErrorSlot(state: ErrorSlot, detachDom: boolean): void {
  * Their arms build off-document (insertArmPair), so a dropped render restores
  * only the slot's record.
  */
-function beginDetachedBoundaryRender(state: TrySlot | ErrorSlot): RootRenderFrame | null {
+export function beginDetachedBoundaryRender(state: TrySlot | ErrorSlot): RootRenderFrame | null {
 	const frame =
 		WIP_CAPTURE === null ? beginRootRender(state.parentBlock.idState.renderOwner) : null;
 	if (!TRANSITION_JOURNAL || ROOT_RENDER_TRANSACTION === null || ROOT_RENDER_ROLLBACK) return frame;
@@ -1097,7 +1137,7 @@ export function errorBlock(
 ): () => void {
 	// Wait for a queued parent self-update's replay, as tryBlock does.
 	if (CURRENT_BLOCK?.pending && !CURRENT_BLOCK.crossRenderUpdate) return noop;
-	CATCH_ARM_ENABLED = true;
+	if (!CATCH_ARM_ENABLED) enableCatchArm();
 	installCapture();
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
@@ -1108,7 +1148,7 @@ export function errorBlock(
 		ROOT_RENDER_TRANSACTION !== null &&
 		parentBlock.createdStamp !== ROOT_RENDER_TRANSACTION.createdStamp
 	) {
-		const end = freshSlotEnd(parentBlock, domParent, anchor);
+		const end = freshSlotEnd(parentScope, slotKey, domParent, anchor);
 		if (end !== null) {
 			try {
 				return errorBlock(parentScope, slotKey, end.parentNode!, tryBody, catchBody, end, env);
@@ -1121,9 +1161,16 @@ export function errorBlock(
 		const passthrough = hydration?.passthroughRanges === true;
 		// As the server frames every boundary, a missing range is a mismatch,
 		// which branchOpen throws.
-		const open = passthrough
-			? null
-			: (hydration?.branchOpen(anchor ?? null, domParent, parentScope, slotKey) ?? null);
+		const open =
+			passthrough || hydration === null
+				? null
+				: ensureHydrationSlots().branchOpen(
+						hydration,
+						anchor ?? null,
+						domParent,
+						parentScope,
+						slotKey,
+					);
 		let start: Comment;
 		let end: Comment;
 		if (passthrough) {
@@ -1157,7 +1204,7 @@ export function errorBlock(
 			parentBlock,
 			idState: parentBlock.idState,
 			passthrough,
-			reset: () => requestReset(newState),
+			reset: CATCH_ARM_ENABLED ? () => requestReset(newState) : noop,
 			next: null,
 		};
 		parentScope.slots[slotKey] = newState;
@@ -1183,18 +1230,53 @@ export function errorBlock(
 		const current = state.block;
 		current.body = state.tryBody;
 		current.extra = state.env;
-		try {
-			if (hydration !== null) ensureHydrationSuspense().renderTryBody(hydration, current, true);
-			else renderBlock(current);
-		} catch (error) {
-			if (isHostContextRequest(error) || isSuspenseException(error) || isAdoptionControl(error))
-				throw error;
-			switchErrorToCatch(state, error, true);
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			SLICE_YIELDED &&
+			(WIP_CAPTURE === null || WIP_CAPTURE.sliceable === true)
+		) {
+			const mode = current.pendingMode ?? CURRENT_BLOCK?.currentRenderMode ?? 'transition';
+			const deferred = current.pendingDeferred || (CURRENT_BLOCK?.currentRenderDeferred ?? false);
+			TRANSITION_ROOT_DRIVER.defer(() => {
+				if (state.parentBlock.disposed || state.branch !== 1 || state.block !== current) return;
+				current.pendingMode = mode;
+				current.pendingDeferred = deferred;
+				const mark = sliceUnwindLength();
+				try {
+					renderBlock(current);
+					if (SLICE_YIELDED && sliceUnwindLength() > mark) {
+						wrapSliceBoundary(mark, null, null, null, (error) =>
+							handleErrorBoundaryThrow(state, error),
+						);
+					}
+				} catch (error) {
+					handleErrorBoundaryThrow(state, error, mark);
+				}
+			});
+		} else {
+			const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+			try {
+				if (hydration !== null) ensureHydrationSuspense().renderTryBody(hydration, current, true);
+				else renderBlock(current);
+				if (
+					TRANSITION_ROOT_DRIVER &&
+					unwindMark >= 0 &&
+					SLICE_YIELDED &&
+					sliceUnwindLength() > unwindMark
+				) {
+					wrapSliceBoundary(unwindMark, null, null, null, (error) =>
+						handleErrorBoundaryThrow(state, error),
+					);
+				}
+			} catch (error) {
+				handleErrorBoundaryThrow(state, error, unwindMark);
+			}
 		}
 	} else mountErrorBoundary(state, hydration);
 	// Hydration: park past the boundary's range, as every slot does, so a
 	// following sibling adopts its own server content.
-	if (!state.passthrough) hydration?.parkPast(state.end, parentScope);
+	if (!state.passthrough && hydration !== null)
+		ensureHydrationSlots().parkPast(hydration, state.end, parentScope);
 	return state.reset;
 }
 
@@ -1207,7 +1289,7 @@ function mountErrorBoundary(state: ErrorSlot, hydration: HydrationCapability | n
 		if (state.parentBlock.disposed || state.block !== null) return;
 	}
 	// Only the boundary's first render adopts the server's range.
-	const adopting = hydration !== null && state.branch === -1;
+	const adopting = hydrationStarted ? hydration !== null && state.branch === -1 : false;
 	setTryBranch(state, 1);
 	let armParent = state.domParent;
 	let start: Node | null = null;
@@ -1246,8 +1328,23 @@ function mountErrorBoundary(state: ErrorSlot, hydration: HydrationCapability | n
 	state.block = body;
 	// A boundary the server left to the client renders there, catch arm included,
 	// so a body that throws takes its client-built DOM with it.
-	if (freshBoundary) hydration!.suspend(() => renderErrorBody(state, body, hydration));
+	if (hydrationStarted && freshBoundary)
+		hydration!.suspend(() => renderErrorBody(state, body, hydration));
 	else renderErrorBody(state, body, hydration);
+}
+
+// `unwindMark`: where the slice queue stood when the body began rendering. Its
+// continuations after that mark belong to the body the catch arm replaces, so
+// they must not run later outside this boundary.
+function handleErrorBoundaryThrow(state: ErrorSlot, error: unknown, unwindMark = -1): void {
+	if (TRANSITION_ROOT_DRIVER && unwindMark >= 0) truncateSliceUnwind(unwindMark, error);
+	if (
+		isHostContextRequest(error) ||
+		(ROOT_SUSPENSE && isSuspenseException(error)) ||
+		isAdoptionControl(error)
+	)
+		throw error;
+	switchErrorToCatch(state, error, true);
 }
 
 function renderErrorBody(
@@ -1255,14 +1352,31 @@ function renderErrorBody(
 	body: Block,
 	hydration: HydrationCapability | null,
 ): void {
+	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
 	try {
-		if (hydration !== null) ensureHydrationSuspense().renderTryBody(hydration, body, true);
+		if (hydrationStarted && hydration !== null)
+			ensureHydrationSuspense().renderTryBody(hydration, body, true);
 		else renderBlock(body);
-		state.hasResolved = true;
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			unwindMark >= 0 &&
+			SLICE_YIELDED &&
+			sliceUnwindLength() > unwindMark
+		) {
+			wrapSliceBoundary(
+				unwindMark,
+				null,
+				null,
+				() => {
+					state.hasResolved = true;
+				},
+				(error) => handleErrorBoundaryThrow(state, error),
+			);
+		} else {
+			state.hasResolved = true;
+		}
 	} catch (error) {
-		if (isHostContextRequest(error) || isSuspenseException(error) || isAdoptionControl(error))
-			throw error;
-		switchErrorToCatch(state, error, true);
+		handleErrorBoundaryThrow(state, error, unwindMark);
 	}
 }
 
@@ -1347,7 +1461,7 @@ function tryBlockCore(
 		ROOT_RENDER_TRANSACTION !== null &&
 		parentBlock.createdStamp !== ROOT_RENDER_TRANSACTION.createdStamp
 	) {
-		const end = freshSlotEnd(parentBlock, domParent, anchor);
+		const end = freshSlotEnd(parentScope, slotKey, domParent, anchor);
 		if (end !== null) {
 			try {
 				return tryBlockCore(
@@ -1387,9 +1501,16 @@ function tryBlockCore(
 		// enclosing scope's end marker and the cursor is parked on the @try's open.
 		// As the server frames every boundary, a missing range is a mismatch,
 		// which branchOpen throws.
-		const open = passthrough
-			? null
-			: (hydration?.branchOpen(anchor ?? null, domParent, parentScope, slotKey) ?? null);
+		const open =
+			passthrough || hydration === null
+				? null
+				: ensureHydrationSlots().branchOpen(
+						hydration,
+						anchor ?? null,
+						domParent,
+						parentScope,
+						slotKey,
+					);
 		if (passthrough) {
 			start = document.createComment('passthrough-try');
 			end = document.createComment('/passthrough-try');
@@ -1433,7 +1554,7 @@ function tryBlockCore(
 			parentBlock,
 			idState: parentBlock.idState,
 			passthrough,
-			reset: () => requestReset(newState),
+			reset: CATCH_ARM_ENABLED ? () => requestReset(newState) : noop,
 			next: null,
 		};
 		parentScope.slots[slotKey] = newState;
@@ -1531,13 +1652,27 @@ function tryBlockCore(
 		s.block!.extra = s.env;
 		renderBlock(s.block!);
 	} else if (s.branch === 2 && s.tryBlock && !s.tryBlock.disposed && s.hiddenDom) {
-		// Changed parent inputs replace an uncommitted primary; unchanged inputs
-		// retry its preserved tree and native query owners without restarting them.
-		attemptHiddenReveal(s, undefined, supersedesInputs ? 'parent' : 'update');
-		// The fresh attempt may still be pending. Keep the already-mounted fallback
-		// block (and its local state/focus), but render it with the latest helper and
-		// captured environment so fallback text and actions cannot lag the request.
-		if (s.branch === 2) refreshPendingBody(s);
+		if (
+			!supersedesInputs &&
+			!syncFlush &&
+			CURRENT_BLOCK?.currentRenderMode !== 'transition' &&
+			TRANSITION_SUSPENSE_DRIVER &&
+			TRANSITION_SUSPENSE_DRIVER.hasDeferredReveal(s)
+		) {
+			refreshPendingBody(s);
+		} else {
+			// Changed parent inputs replace an uncommitted primary; unchanged inputs
+			// retry its preserved tree and native query owners without restarting them.
+			if (
+				!attemptHiddenReveal(s, undefined, supersedesInputs ? 'parent' : 'update', true) &&
+				s.branch === 2
+			) {
+				// The fresh attempt may still be pending. Keep the already-mounted fallback
+				// block (and its local state/focus), but render it with the latest helper and
+				// captured environment so fallback text and actions cannot lag the request.
+				refreshPendingBody(s);
+			}
+		}
 	} else if (s.branch === 2) {
 		// First-attempt hydration intentionally discards its adopted try block rather
 		// than parking server DOM. A later prop update therefore has no hidden block
@@ -1551,11 +1686,11 @@ function tryBlockCore(
 	}
 	// Hydration: whichever arm rendered, park past the boundary's range, as every
 	// slot does, so a following sibling adopts its own server content.
-	hydration?.parkPast(s.end, parentScope);
+	if (hydrating && hydration !== null)
+		ensureHydrationSlots().parkPast(hydration, s.end, parentScope);
 	return s.reset;
 }
 
-export const tryBlockImpl: typeof tryBlockCore = /* @__PURE__ */ focusEntry(tryBlockCore);
 function tryCatchBlockImpl(
 	parentScope: Scope,
 	slotKey: number,
@@ -1569,7 +1704,7 @@ function tryCatchBlockImpl(
 	hydrationInputsEqual?: (previous: any[], next: any[]) => boolean | 2,
 	preserveHydrationCapture?: 1 | 2 | InitialHydrationQueryCapture,
 ): () => void {
-	if (catchBody !== null) CATCH_ARM_ENABLED = true;
+	if (catchBody !== null && !CATCH_ARM_ENABLED) enableCatchArm();
 	return tryBlockImpl(
 		parentScope,
 		slotKey,
@@ -1613,10 +1748,10 @@ function suspenseBlockImpl(
 }
 
 /** The compiler's @try entry with @catch; internal boundaries call tryBlockImpl. */
-export const tryBlock: typeof tryBlockImpl = /* @__PURE__ */ rollbackEntry(tryCatchBlockImpl);
+export const tryBlock: typeof tryBlockImpl = /* @__PURE__ */ suspenseEntry(tryCatchBlockImpl);
 /** The compiler's pending-only @try/@pending entry: omits catch-arm machinery. */
 export const suspenseBlock: typeof suspenseBlockImpl =
-	/* @__PURE__ */ rollbackEntry(suspenseBlockImpl);
+	/* @__PURE__ */ suspenseEntry(suspenseBlockImpl);
 
 function createTryBody(
 	state: TrySlot,
@@ -1691,6 +1826,7 @@ function mountHiddenTryBody(state: TrySlot): Block {
 }
 
 export interface InitialSuspenseHydration {
+	releaseStores?: (() => void) | undefined;
 	metadata: ChildNode[];
 	consume?: () => void;
 	/**
@@ -1731,12 +1867,16 @@ export function retireInitialSuspenseHydration(
 	state: TrySlot,
 	restoreOnRollback?: InitialSuspenseHydration,
 ): void {
-	if (initialSuspenseHydrations?.delete(state)) {
+	const initial = initialSuspenseHydrations?.get(state);
+	if (initial && initialSuspenseHydrations!.delete(state)) {
+		// An abandoned attempt must leave the visible server snapshot held.
+		if (initial.releaseStores) atCommit(initial.releaseStores, undefined);
 		changePendingInitialHydrations(-1);
-		if (restoreOnRollback !== undefined)
+		const restore = initial.releaseStores ? initial : restoreOnRollback;
+		if (restore !== undefined)
 			journalUndo(() => {
 				if (!state.parentBlock.disposed && !initialSuspenseHydrations?.has(state))
-					registerInitialSuspenseHydration(state, restoreOnRollback);
+					registerInitialSuspenseHydration(state, restore);
 			});
 	}
 }
@@ -2085,12 +2225,14 @@ export function clientRenderDehydratedTry(
 export function retryInitialSuspenseHydration(
 	state: TrySlot,
 	initial: InitialSuspenseHydration,
+	force = false,
 ): void {
 	const hiddenActivity = TRY_OPS!.hiddenActivity(state.parentBlock);
 	try {
 		const query = initial.query;
 		const updated =
-			query?.refined === true && state.pendingThenable === query.waiting && !query.retains();
+			force ||
+			(query?.refined === true && state.pendingThenable === query.waiting && !query.retains());
 		if (updated) supersedeSignalRetryOwners(state);
 		HYDRATION_SUSPENSE!.renderInitialSuspense(state, initial, updated);
 	} catch (error) {
@@ -2147,12 +2289,22 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 	}
 	const b = createTryBody(state, bStart, bEnd, armParent);
 	state.block = b;
+	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
 	try {
 		if (hydration !== null)
 			ensureHydrationSuspense().renderTryBody(hydration, b, state.catchBody !== null);
 		else renderBlock(b);
-		state.hasResolved = true;
-		if (wasPending) recordSuspenseCommit(state);
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			unwindMark >= 0 &&
+			SLICE_YIELDED &&
+			sliceUnwindLength() > unwindMark
+		) {
+			wrapMountTrySlice(state, b, adopting, wasPending, unwindMark);
+		} else {
+			state.hasResolved = true;
+			if (wasPending) recordSuspenseCommit(state);
+		}
 	} catch (err) {
 		// §6.3 control signal — bypass the local boundary (see the try-body
 		// re-render catch above); the renderer-region owner handles it.
@@ -2171,6 +2323,38 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 			switchToCatch(state, err, true);
 		}
 	}
+}
+
+function wrapMountTrySlice(
+	state: TrySlot,
+	b: Block,
+	adopting: boolean,
+	wasPending: boolean,
+	unwindMark: number,
+): void {
+	wrapSliceBoundary(
+		unwindMark,
+		null,
+		null,
+		() => {
+			state.hasResolved = true;
+			if (wasPending) recordSuspenseCommit(state);
+		},
+		(err) => {
+			if (isHostContextRequest(err) || isAdoptionControl(err)) throw err;
+			if (isSuspenseException(err)) {
+				if (state.propagateSuspense) throw err;
+				handleSuspense(state, err.thenable, b);
+			} else {
+				if (state.tryBlock) {
+					unmountBlock(state.tryBlock, !adopting);
+					state.tryBlock = null;
+					state.block = null;
+				}
+				switchToCatch(state, err, true);
+			}
+		},
+	);
 }
 
 /**
@@ -2208,11 +2392,13 @@ function hideBlockHostRange(block: Block, hidden: SuspenseHiddenDom): void {
 }
 
 function hideSuspensePortalRanges(scope: Scope, hidden: SuspenseHiddenDom): void {
-	forEachSubtreeChild(scope, (child) => {
+	if (!PORTAL_EVENTS_USED) return;
+	const visit = (child: Scope): void => {
 		const childBlock = child.block === child ? (child as Block) : null;
 		if (childBlock?.kind === 'portal') hideBlockHostRange(childBlock, hidden);
-		hideSuspensePortalRanges(child, hidden);
-	});
+		forEachSubtreeChild(child, visit);
+	};
+	forEachSubtreeChild(scope, visit);
 }
 
 /**
@@ -2331,7 +2517,7 @@ export function releaseHeldTransition(state: TrySlot): void {
 		tickTransitionCount(-1);
 		// An urgent supersede, error or unmount ends this boundary's hold. Its
 		// transition work stays queued, and renders again without it.
-		if (TRANSITION_ROOT_DRIVER) TRANSITION_ROOT_DRIVER.retry(state);
+		if (TRANSITION_SUSPENSE_DRIVER) TRANSITION_SUSPENSE_DRIVER.retry(state);
 	}
 	// This boundary stopped holding without a normal reveal (urgent supersede): drop it
 	// from the entangled group so siblings staged behind it aren't left waiting.
@@ -2414,13 +2600,8 @@ export function handleSuspense(
 		// retry resolve, the timeout is cleared and the hidden tryBlock is
 		// revealed. The default Infinity keeps the visible shell indefinitely.
 		//
-		// If the held content re-suspends on a DIFFERENT thenable (e.g. the
-		// transition changed the value to 2, holding on d2; then a further transition
-		// changed it to 3, re-suspending on d3), the still-pending timeout is
-		// watching the OLD thenable — at fire time its `pendingThenable === thenable`
-		// guard would be stale and it would no-op, leaving the boundary held with
-		// no safety valve. Re-arm the timeout for the NEW thenable so the
-		// "eventually show fallback" budget tracks the content actually in flight.
+		// A new suspension starts a new budget. A partial reveal may change
+		// which thenable is current without starting a new timeout.
 		if (
 			state.pendingBody !== null &&
 			TRANSITION_FALLBACK_TIMEOUT_MS !== Infinity &&
@@ -2431,14 +2612,16 @@ export function handleSuspense(
 				clearHostTimeout(state.transitionTimeoutId);
 				state.transitionTimeoutId = null;
 			}
-			state.transitionTimeoutId = setHostTimeout(() => {
+			const timer = setHostTimeout(() => {
+				if (state.transitionTimeoutId !== timer) return;
 				state.transitionTimeoutId = null;
 				// Only swap if we're still in the same suspended-transition state
 				// (a fresher render or a resolve may have already moved us).
-				if (state.pendingThenable === thenable && state.transitionHeld && state.branch === 1) {
+				if (state.transitionHeld && state.branch === 1) {
 					swapToPendingFallback(state);
 				}
 			}, TRANSITION_FALLBACK_TIMEOUT_MS);
+			state.transitionTimeoutId = timer;
 		}
 		attachResume(state, thenable);
 		return;
@@ -2475,7 +2658,7 @@ function invalidatePendingSuspenseEffects(owner: Block): void {
 			if (block.disposed || (block !== owner && !blockIsAncestorOf(owner, block))) continue;
 			const effect = pending.scope.hooks?.get(pending.slot) as EffectSlot | undefined;
 			if (effect === undefined || effect.revision !== pending.revision) continue;
-			if (ROOT_RENDER_TRANSACTION !== null) journalObjectOnce(effect);
+			if (ROOT_RENDER_TRANSACTION !== null) journalObjectOnce(effect, block);
 			effect.revision++;
 			effect.active = effect.connectedFn !== null;
 			effect.deps = effect.connectedFn === null ? undefined : effect.connectedArgs;
@@ -2596,7 +2779,7 @@ function hideTryContentAndMountPendingInner(
 		const action = () => deactivateSuspensePrimary(state, persistent, uncommittedRefs);
 		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 			__profileQueueWork(action);
-		installCommitWork();
+		installEffectEventActions();
 		if (WIP_CAPTURE === null) effectEventCommitActions.push(action);
 		else {
 			// A later sibling can suspend after this nested fallback was selected.
@@ -2702,7 +2885,7 @@ function mountPendingBody(state: TrySlot): boolean {
 }
 
 /** Re-render an already-visible @pending arm with the latest parent environment. */
-function refreshPendingBody(state: TrySlot): void {
+export function refreshPendingBody(state: TrySlot): void {
 	if (state.branch !== 2) return;
 	const pendingBlock = state.block !== state.tryBlock ? state.block : null;
 	if (state.pendingBody === null) {
@@ -2743,7 +2926,7 @@ function swapToPendingFallback(state: TrySlot): void {
 	// boundary: the held transition renders next, so the shell commits the new
 	// values around the opted-in fallback, and the hidden primary retries
 	// against the data in flight. isPending stays raised until it reveals.
-	if (TRANSITION_ROOT_DRIVER) TRANSITION_ROOT_DRIVER.unsuspend(state);
+	if (TRANSITION_SUSPENSE_DRIVER) TRANSITION_SUSPENSE_DRIVER.unsuspend(state);
 	hideTryContentAndMountPending(state);
 }
 
@@ -3017,9 +3200,41 @@ export function renderWithEffectReconnect(
 		}
 	}
 	const parent = EFFECT_RECONNECT_CONTEXT;
-	EFFECT_RECONNECT_CONTEXT = { root: block, queues, queuedSlots, insertionReplays, parent };
+	const context: EffectReconnectContext = {
+		root: block,
+		queues,
+		queuedSlots,
+		insertionReplays,
+		parent,
+	};
+	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	EFFECT_RECONNECT_CONTEXT = context;
 	try {
 		renderBlock(block);
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			unwindMark >= 0 &&
+			SLICE_YIELDED &&
+			sliceUnwindLength() > unwindMark
+		) {
+			let prevContext: EffectReconnectContext | null = null;
+			wrapSliceBoundary(
+				unwindMark,
+				() => {
+					prevContext = EFFECT_RECONNECT_CONTEXT;
+					context.parent = prevContext;
+					EFFECT_RECONNECT_CONTEXT = context;
+				},
+				() => {
+					EFFECT_RECONNECT_CONTEXT = prevContext;
+					context.parent = parent;
+				},
+				null,
+				(error) => {
+					throw error;
+				},
+			);
+		}
 	} finally {
 		EFFECT_RECONNECT_CONTEXT = parent;
 	}
@@ -3108,10 +3323,10 @@ function flushStagedReveals(group: TrySlot[]): void {
 	// the batches' Blocks re-render at transition priority and reach every held
 	// boundary in one flush. A boundary the timeout already hid keeps the
 	// hidden-retry path instead.
-	if (TRANSITION_ROOT_DRIVER) {
+	if (TRANSITION_SUSPENSE_DRIVER) {
 		let retried = false;
 		for (const state of group)
-			if (state.hiddenDom === null && TRANSITION_ROOT_DRIVER.retry(state)) retried = true;
+			if (state.hiddenDom === null && TRANSITION_SUSPENSE_DRIVER.retry(state)) retried = true;
 		if (retried) {
 			for (const state of group) STAGED_REVEALS.delete(state);
 			flush();
@@ -3171,31 +3386,46 @@ function flushStagedReveals(group: TrySlot[]): void {
 	}
 }
 
+// Listeners outlive the render that attached them. Keep their shared owner
+// outside the slot snapshot so a rollback cannot hide it from teardown.
+interface ResumeOwner {
+	current: TrySlot | null;
+}
+let resumeOwners: WeakMap<TrySlot, ResumeOwner> | undefined;
+
 /**
  * Wire up a `.then` listener that retries the try body when the thenable
  * settles. Dedupes by `pendingThenable` so two suspends on the same promise
  * don't queue two retries.
  */
 export function attachResume(state: TrySlot, thenable: TrackedThenable<any>): void {
+	if (CLIENT_CACHE_DRIVER) CLIENT_CACHE_DRIVER.hold(state);
 	if (state.pendingThenable === thenable) return;
 	state.pendingThenable = thenable;
+	const owners = (resumeOwners ??= new WeakMap());
+	let owner = owners.get(state);
+	if (!owner) owners.set(state, (owner = { current: state }));
+	listenForResume(owner, thenable);
+}
+
+// Keep superseded pings for live transitions, but detach every ping together on teardown.
+function listenForResume(owner: ResumeOwner, thenable: TrackedThenable<any>): void {
 	const retry = () => {
-		if (state.pendingThenable !== thenable) {
-			// A fresher suspend supersedes this one. A boundary holding transitions
-			// on screen holds each one's batches (Transition holds), though, and this
-			// may be all one of them waited for: render them again. Those still
-			// waiting hold again, and the fresher thenable keeps its resume and
-			// fallback timeout. Behind a fallback the holds no longer suspend, and the
-			// hidden primary reveals only once its fresher thenable settles.
-			if (
-				TRANSITION_ROOT_DRIVER &&
-				state.hiddenDom === null &&
-				HELD_TRANSITIONS.has(state) &&
-				TRANSITION_ROOT_DRIVER.retry(state)
-			)
-				flush();
+		const state = owner.current;
+		if (state === null) return;
+		// One visible primary can be waiting on several independent transitions.
+		if (
+			TRANSITION_SUSPENSE_DRIVER &&
+			state.hiddenDom === null &&
+			HELD_TRANSITIONS.has(state) &&
+			TRANSITION_SUSPENSE_DRIVER.retry(state, thenable)
+		) {
+			// Removing one batch can unblock a peer that already staged its reveal.
+			if (STAGED_REVEALS.size) flushStagedRevealsIfReady();
+			flush();
 			return;
 		}
+		if (state.pendingThenable !== thenable) return;
 		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 			__profileCount(ProfileCounter.BOUNDARY_RETRY);
 		state.pendingThenable = null;
@@ -3281,12 +3511,12 @@ function requestReset(state: TrySlot | ErrorSlot): void {
 
 /** A suspending fallback belongs to the outer boundary, not its own catch arm. */
 function forwardFallbackSuspension(fallbackBlock: Block, error: unknown): boolean {
-	if (!isSuspenseException(error)) return false;
+	if (!ROOT_SUSPENSE || !isSuspenseException(error)) return false;
 	// Preserve the fallback's block and hooks so the enclosing Suspense can hide
 	// and retry it. Only an application error tears down a failed fallback.
 	// Unwind active render frames before an outer boundary changes their DOM;
 	// detached retries and finite-timeout fallbacks have no render stack to unwind.
-	if (CURRENT_BLOCK !== null) throw error;
+	if (CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE)) throw error;
 	// Fallback blocks have no handlers of their own. Start from the block that
 	// actually rendered, so a timeout does not inherit an old transition priority.
 	handleResumeError(fallbackBlock, error);
@@ -3318,7 +3548,7 @@ function dropBodyOps(transaction: RootRenderTransaction, body: Block): void {
 		const slot = ops[i] === applySlotNext;
 		const owner: Block | null | undefined = slot
 			? target.next?.owner
-			: ops[i] === commitQueuedBag && target.$ > BAG_SIZE
+			: BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE
 				? target.next[target.$ & BAG_SIZE]?.block
 				: null;
 		if (owner == null || !blockIsAncestor(body, owner)) continue;
@@ -3354,8 +3584,10 @@ function switchToCatchInner(state: TrySlot, err: any, reportInline: boolean): vo
 	const oldTry = state.tryBlock;
 	const priorVisible = state.block;
 	const transaction = ROOT_RENDER_TRANSACTION;
-	if (oldTry !== null && transaction !== null && !transaction.aborted)
+	if (oldTry !== null && transaction !== null && !transaction.aborted) {
+		transaction.portalFrontiers = null;
 		dropBodyOps(transaction, oldTry);
+	}
 	if (oldTry) {
 		let suppressedRefs: SuspenseRefEntry[] | null = null;
 		if (hadDetachedRefs) {
@@ -3404,7 +3636,7 @@ function switchToCatchInner(state: TrySlot, err: any, reportInline: boolean): vo
 		// rendering into the swept range (stale anchors → NotFoundError, and the
 		// bookkeeping error would REPLACE the original). The rethrow unwinds
 		// them; the outer boundary catches it at its own tryBlock frame.
-		if (CURRENT_BLOCK !== null) {
+		if (CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE)) {
 			throw err;
 		}
 		// Detached context (resume microtask, effect commit): no render frames
@@ -3485,7 +3717,11 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 		// error must not escape to the render caller: fall through to the
 		// console.error surface below (the boundary's content is already torn
 		// down — no content, no fallback).
-		if (CURRENT_BLOCK !== null && findTryHandler(state.parentBlock) !== null) throw nextError;
+		if (
+			(CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE)) &&
+			findTryHandler(state.parentBlock) !== null
+		)
+			throw nextError;
 		const parent = findTryHandler(state.parentBlock);
 		if (parent !== null) parent(nextError);
 		else console.error('catch body threw, no outer tryBlock:', nextError);
@@ -3496,6 +3732,7 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 
 /** Walk Block.parentBlock chain looking for a `rare.tryHandler` registration. */
 export function findTryHandler(block: Block | null): TryHandler | null {
+	if (!CATCH_ARM_ENABLED) return null;
 	const origin = block;
 	let b: Block | null = block;
 	while (b) {
@@ -3546,10 +3783,14 @@ export function handleRenderError(block: Block, err: any): void {
 		if (suspendRootRender(block, err.thenable)) return;
 		throw err;
 	}
-	const h = findTryHandler(block);
-	if (h) {
-		reportCaughtError(block, err, h(err));
-	} else throw err;
+	if (CATCH_ARM_ENABLED) {
+		const h = findTryHandler(block);
+		if (h) {
+			reportCaughtError(block, err, h(err));
+			return;
+		}
+	}
+	throw err;
 }
 
 /** A detached retry has no scheduler drain to report and dispose a failed root. */

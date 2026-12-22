@@ -10,7 +10,7 @@ import { moveNativeNodeBefore } from '../dom-focused-move.js';
 import { childrenIterator, textareaChildText } from '../shared-value-helpers.js';
 import { __profileCount, ProfileCounter } from '../profiling.js';
 import { formatClientError } from '../error-codes.client.generated.js';
-import { ELEMENT_TAG, PORTAL_TAG } from '../runtime-tags.js';
+import { ELEMENT_TAG, FRAGMENT_TAG, PORTAL_TAG } from '../runtime-tags.js';
 import type {
 	ComponentBody,
 	Scope,
@@ -29,11 +29,29 @@ import {
 	HOST_RECONCILE,
 	HOST_ADOPT_QUEUE,
 	HOST_PLACE_UPGRADED,
-	ELEMENT_DESCRIPTORS,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
 	TRANSITION_JOURNAL_DEPTH,
+	ensureHydrationSlots,
+	TRANSITION_ROOT_DRIVER,
+	SLICE_ACTIVE,
+	SLICE_YIELDED,
+	KEYED_RECONCILER,
 } from './drivers.js';
+import {
+	ELEMENT_DESCRIPTORS,
+	DESCRIPTOR_HOSTS_USED,
+	enableDescriptorHosts,
+	KEYED_LISTS_USED,
+	MAP_SLOTS_USED,
+	FOR_SLOTS_USED,
+	enableForSlots,
+	CHILD_SLOTS_USED,
+	enableChildSlots,
+	DYNAMIC_HOST_PROPS_USED,
+	markDynamicHostPropsUsed,
+	FRAGMENT_USED,
+} from '../capability-flags.js';
 import { focusEntry } from '../focus-flag.js';
 import { renderBlock } from './signal-owners.js';
 import { queueRefDetach, type FragmentInstance, mountFragmentRef } from './refs.js';
@@ -72,9 +90,11 @@ import { setEventHandler } from './hydration-presentation.js';
 import { pendingWrites } from './signal-bindings.js';
 import {
 	updateTextValue,
+	writeComparedText,
 	dangerHtmlChildrenError,
 	validateDangerouslySetInnerHTMLValue,
 	HTML_NS,
+	SVG_NS,
 	isHtmlCustomElement,
 	isHostElementOfType,
 	inferTagNs,
@@ -87,13 +107,14 @@ import {
 	setInputProps,
 	formActionAttributeName,
 	DESCRIPTOR_HOST,
+	DESCRIPTOR_HTML_HOST,
 	setHostProps,
 	DESCRIPTOR_FORM_ACTION,
 	enableDescriptorFormActions,
+	enableFormControlAttrs,
 	enableOrderedInputProps,
 } from './host-props.js';
 import {
-	Fragment,
 	activityDescriptorDispatch,
 	ELEMENTS_MISSING_LIST_KEY,
 	SCOPED_CHILDREN_RESOLVER,
@@ -111,13 +132,16 @@ import {
 	componentSlotFunction,
 	clearChildContent,
 } from './component-slots.js';
+import { PORTAL_CHILD } from './portals.js';
 import { childSlot, childTextHole } from './child-slots.js';
 import {
 	type ForSlot,
 	depsEqual,
+	INT_PREFIX_KEYS,
 	readListKey,
 	mountItemsLinear,
-	reconcileKeyed,
+	setSliceUpgradeDone,
+	reconcileUnkeyed,
 	batchClearItems,
 	moveBlockBefore,
 	moveFocusedNodeBefore,
@@ -132,6 +156,7 @@ import {
 	markerParent,
 	discardMarker,
 	queueRootDeletion,
+	setSlotBound,
 	journalBag,
 	journalObjectOnce,
 } from './commit.js';
@@ -200,9 +225,11 @@ export function warnMissingListKey(owner: Block | null): void {
 // again, so the key is read once. `warnMissing` is set for runtime-built arrays,
 // which React expects to be keyed; positional children never warn.
 function ownListKey(item: any, warnMissing: boolean): any {
+	if (process.env.NODE_ENV === 'production' && !KEYED_LISTS_USED) return null;
 	if (item == null) return null;
 	const kind = item.$$kind;
-	if (kind !== ELEMENT_TAG && kind !== PORTAL_TAG) return null;
+	if (!(ELEMENT_DESCRIPTORS && kind === ELEMENT_TAG) && !(PORTAL_CHILD && kind === PORTAL_TAG))
+		return null;
 	const key = item.key;
 	// React parity: unkeyed array children fall back to the index, with a deduplicated
 	// dev warning. Only ELEMENTS need keys: empty slots, primitives, and nested
@@ -325,8 +352,10 @@ export function hostComponent(
 	const block = scope.block;
 	let state = scope.slots[slot] as HostComponentSlot | undefined;
 	if (state === undefined) {
-		// Its props are arbitrary, so any of them can be a function form action.
+		// Its props are arbitrary, so any of them can be a function form action
+		// or a controlled form-control attribute.
 		enableDescriptorFormActions();
+		enableFormControlAttrs();
 		// `motion.circle` and friends: inherit the destination's namespace, as
 		// hostStringTagBody does for a component tag that resolves to a host string.
 		const elNs = inferTagNs(tag, deoptChildNamespace(block.parentNode));
@@ -418,6 +447,7 @@ function commitHostComponent(next: any[]): void {
 // target (foreign edits and mutable values included), while the ref is attached once
 // and only re-attached when it changes.
 function applyHostProps(state: HostComponentSlot, props: any, scope: Scope): void {
+	if (!DYNAMIC_HOST_PROPS_USED) markDynamicHostPropsUsed();
 	const el = state.el;
 	const prev = state.props;
 	const compareLive =
@@ -633,10 +663,16 @@ type DeoptWrapperKind = 'array' | 'fragment';
 interface PreparedDeoptList {
 	items: any[];
 	keys: any[];
+	keyed: boolean;
 }
 
 function isFragmentDescriptor(value: any): value is ElementDescriptor {
-	return isElementDescriptor(value) && value.type === Fragment;
+	return (
+		ELEMENT_DESCRIPTORS &&
+		FRAGMENT_USED &&
+		isElementDescriptor(value) &&
+		(value.type as unknown) === FRAGMENT_TAG
+	);
 }
 
 function fragmentDescriptorChildren(value: ElementDescriptor): any[] {
@@ -749,7 +785,7 @@ function appendScopedDeoptKey(
 	// explicit keys carry a 'k' prefix, and nested paths are JSON strings. These
 	// namespaces keep index 0 distinct from key="0" and user keys distinct from
 	// nested wrapper paths without allocating a string for every unkeyed child.
-	const explicit = key !== null;
+	const explicit = KEYED_LISTS_USED ? key !== null : false;
 	// The unwrapped top level — a plain children array or a single-layer Fragment,
 	// which is what every `{items.map(...)}` list and every binding's rendered
 	// output produces — is the hot path: it re-keys EVERY child on EVERY parent
@@ -757,7 +793,13 @@ function appendScopedDeoptKey(
 	// serializer there. JSON paths begin with '[', so they remain distinct from
 	// explicit 'k' keys; numeric indices are distinct from both string forms.
 	if (path.length === 0) {
-		outKeys.push(explicit ? 'k' + String(key) : index);
+		outKeys.push(
+			explicit
+				? typeof key === 'number' && (key | 0) === key && key >= 0 && key < 4096
+					? (INT_PREFIX_KEYS[key] ??= 'k' + key)
+					: 'k' + String(key)
+				: index,
+		);
 		return keyPrefix;
 	}
 	// Only inert keys can share a wrapper prefix. Keep custom coercion on the
@@ -796,27 +838,25 @@ function flattenReactChildContainer(
 	children: any[],
 	kind: DeoptWrapperKind,
 	path: readonly (string | number)[],
-): void {
+): boolean {
 	const warnMissing = kind !== 'fragment';
 	const count = children.length;
 	let keyPrefix: string | null | undefined = count > 1 ? undefined : null;
+	let keyed = false;
 	for (let i = 0; i < count; i++) {
 		const item = children[i];
-		if (ELEMENT_DESCRIPTORS && isFragmentDescriptor(item)) {
+		if (ELEMENT_DESCRIPTORS && FRAGMENT_USED && isFragmentDescriptor(item)) {
 			if (item.ref != null || hasOwnProp.call(item.props, 'ref')) {
 				outItems.push(DESCRIPTOR_FRAGMENT_REF!(item));
-				keyPrefix = appendScopedDeoptKey(
-					outKeys,
-					path,
-					ownListKey(item, warnMissing),
-					i,
-					keyPrefix,
-				);
+				const k = ownListKey(item, warnMissing);
+				if (KEYED_LISTS_USED && k !== null) keyed = true;
+				keyPrefix = appendScopedDeoptKey(outKeys, path, k, i, keyPrefix);
 				continue;
 			}
 			const nested = fragmentDescriptorChildren(item);
 			const key = item.key;
 			if (key != null) {
+				if (KEYED_LISTS_USED) keyed = true;
 				flattenReactChildContainer(outItems, outKeys, nested, 'fragment', [
 					...path,
 					'keyed-fragment',
@@ -829,7 +869,8 @@ function flattenReactChildContainer(
 						: count === 1
 							? path
 							: [...path, 'position', i, 'fragment'];
-				flattenReactChildContainer(outItems, outKeys, nested, 'fragment', nestedPath);
+				if (flattenReactChildContainer(outItems, outKeys, nested, 'fragment', nestedPath))
+					keyed = true;
 			}
 			continue;
 		}
@@ -841,16 +882,22 @@ function flattenReactChildContainer(
 					: count === 1
 						? path
 						: [...path, 'position', i, nestedKind];
-			flattenReactChildContainer(outItems, outKeys, item, nestedKind, nestedPath);
+			if (flattenReactChildContainer(outItems, outKeys, item, nestedKind, nestedPath)) keyed = true;
 			continue;
 		}
 		outItems.push(item);
-		keyPrefix = appendScopedDeoptKey(outKeys, path, ownListKey(item, warnMissing), i, keyPrefix);
+		const k = ownListKey(item, warnMissing);
+		if (KEYED_LISTS_USED && k !== null) keyed = true;
+		keyPrefix = appendScopedDeoptKey(outKeys, path, k, i, keyPrefix);
 	}
+	return keyed;
 }
 
 function singleDeoptKey(item: any, key: any): string | number {
-	return (isElementDescriptor(item) || item?.$$kind === PORTAL_TAG) && item.key != null
+	return KEYED_LISTS_USED &&
+		((ELEMENT_DESCRIPTORS && isElementDescriptor(item)) ||
+			(PORTAL_CHILD && item?.$$kind === PORTAL_TAG)) &&
+		item.key != null
 		? 'k' + String(key)
 		: 0;
 }
@@ -865,32 +912,46 @@ export function prepareDeoptList(
 	// childSlot calls this for EVERY renderable hole on every render, and the
 	// non-list answer (a lone component descriptor, text, null) is the common one
 	// — build the two output arrays only once a list regime is established.
-	if (ELEMENT_DESCRIPTORS && elementType === Fragment) {
+	if (ELEMENT_DESCRIPTORS && FRAGMENT_USED && elementType === FRAGMENT_TAG) {
 		if (value.ref != null || hasOwnProp.call(value.props, 'ref')) {
 			return {
 				items: [DESCRIPTOR_FRAGMENT_REF!(value)],
 				keys: [singleDeoptKey(value, value.key ?? 0)],
+				keyed: KEYED_LISTS_USED ? value.key != null : false,
 			};
 		}
 		const items: any[] = [];
 		const keys: any[] = [];
 		const key = value.key;
 		const path = key == null ? [] : ['keyed-fragment', key];
-		flattenReactChildContainer(items, keys, fragmentDescriptorChildren(value), 'fragment', path);
-		return { items, keys };
+		const keyed =
+			flattenReactChildContainer(
+				items,
+				keys,
+				fragmentDescriptorChildren(value),
+				'fragment',
+				path,
+			) ||
+			(KEYED_LISTS_USED && key != null);
+		return { items, keys, keyed };
 	}
 	if (Array.isArray(value)) {
 		const items: any[] = [];
 		const keys: any[] = [];
-		flattenReactChildContainer(items, keys, value, deoptWrapperKind(value), []);
-		return { items, keys };
+		const keyed = flattenReactChildContainer(items, keys, value, deoptWrapperKind(value), []);
+		return { items, keys, keyed };
 	}
-	if (ELEMENT_DESCRIPTORS && includeKeyedSingle && isElementDescriptor(value)) {
+	if (KEYED_LISTS_USED && ELEMENT_DESCRIPTORS && includeKeyedSingle && isElementDescriptor(value)) {
 		const key = value.key;
-		if (key != null) return { items: [value], keys: ['k' + String(key)] };
+		if (key != null) return { items: [value], keys: ['k' + String(key)], keyed: true };
 	}
 	if (forceSingle) {
-		return { items: [value], keys: [singleDeoptKey(value, ownListKey(value, false) ?? 0)] };
+		const k = ownListKey(value, false);
+		return {
+			items: [value],
+			keys: [singleDeoptKey(value, k ?? 0)],
+			keyed: KEYED_LISTS_USED ? k !== null : false,
+		};
 	}
 	return null;
 }
@@ -972,7 +1033,7 @@ export function reconcileDeoptNode(prev: Node | null, value: any, ownerBlock: Bl
 		const s = String(value);
 		if (prev !== null && prev.nodeType === 3 /* Text */) {
 			const hydration = hydrating ? CURSOR : null;
-			if (hydration !== null) {
+			if (hydrating && hydration !== null) {
 				return ensureHydrationOptionalDom().htextSwap(hydration, prev, s);
 			}
 			if (usesFrontier(ownerBlock, prev)) queueDeoptText(prev as Text, s);
@@ -1022,12 +1083,21 @@ function reconcileDeoptHostImpl(
 			pending = pendingDeoptOrder(el);
 			desc = changedDeoptRecord(el, value, pending);
 		} else {
-			setHostProps(el, value.props, getDeoptDesc(el)?.props ?? null, ownerBlock, DESCRIPTOR_HOST);
+			const hydratingAdoption = hydrating ? CURSOR !== null : false;
+			setHostProps(
+				el,
+				value.props,
+				getDeoptDesc(el)?.props ?? null,
+				ownerBlock,
+				elNs === undefined && !hydratingAdoption
+					? DESCRIPTOR_HOST | DESCRIPTOR_HTML_HOST
+					: DESCRIPTOR_HOST,
+			);
 			// Hydration orders an adopted host's children at commit, after what
 			// its reconcile removes, and stamps its record there: an attempt that
 			// never commits leaves the server node without one, so the next
 			// attempt applies its props, ref included, as the first did.
-			if (hydrating && CURSOR !== null && ROOT_RENDER_TRANSACTION !== null) {
+			if (hydratingAdoption && ROOT_RENDER_TRANSACTION !== null) {
 				defer = true;
 				desc = deoptRecord(el, value);
 				owner = null;
@@ -1043,7 +1113,13 @@ function reconcileDeoptHostImpl(
 			elNs !== undefined
 				? document.createElementNS(elNs, value.type)
 				: document.createElement(value.type);
-		setHostProps(el, value.props, undefined, ownerBlock, DESCRIPTOR_HOST);
+		setHostProps(
+			el,
+			value.props,
+			undefined,
+			ownerBlock,
+			elNs === undefined ? DESCRIPTOR_HOST | DESCRIPTOR_HTML_HOST : DESCRIPTOR_HOST,
+		);
 	}
 	if (desc === null) setDeoptDesc(el, value);
 	const nodes = hasHostPropContent(value)
@@ -1056,6 +1132,7 @@ function reconcileDeoptHostImpl(
 				ownerBlock,
 				defer,
 				pending,
+				elNs === SVG_NS && value.type === 'foreignObject' ? undefined : elNs,
 			);
 	if (desc !== null || nodes !== null)
 		queueDeoptOrder(applyDeoptOrder, el, owner, desc, nodes, null);
@@ -1080,6 +1157,7 @@ function reconcileDeoptChildren(
 	ownerBlock: Block,
 	defer: boolean,
 	pendingOrder: DeoptOrder | null,
+	childNs: string | undefined,
 ): Node[] | null {
 	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 		__profileCount(ProfileCounter.BLOCK_DEOPT);
@@ -1090,6 +1168,13 @@ function reconcileDeoptChildren(
 	// different array position, a nested wrapper, or independently inserted DOM.
 	const type = typeof children;
 	if ((type === 'string' && children !== '') || type === 'number' || type === 'bigint') {
+		if (pending === null && firstChild === null && !hydrating) {
+			const text = document.createTextNode(String(children));
+			(text as any).$$deoptKey = 0;
+			if (defer) return [text];
+			el.appendChild(text);
+			return null;
+		}
 		if (
 			firstChild !== null &&
 			firstChild.nodeType === 3 &&
@@ -1098,7 +1183,7 @@ function reconcileDeoptChildren(
 			(firstChild as any).$$portalEnd == null
 		) {
 			const hydration = hydrating ? CURSOR : null;
-			if (hydration !== null) {
+			if (hydrating && hydration !== null) {
 				ensureHydrationOptionalDom().htextSwap(hydration, firstChild, String(children));
 			} else if (defer) {
 				queueDeoptText(firstChild as Text, String(children));
@@ -1116,19 +1201,48 @@ function reconcileDeoptChildren(
 		firstChild === null
 	)
 		return null;
-	// The element that owns these children is authoritative. This matters when a
-	// component or dynamic tag made the lexical namespace unknowable, and when an
-	// SVG foreignObject resets its descendants to HTML.
-	const childNs = deoptChildNamespace(el);
+	// Fresh non-hydrating host with a lone host child or a flat children array:
+	// build and append directly without allocating flatten/built scratch arrays.
+	if (pending === null && firstChild === null && !hydrating) {
+		if (type === 'object' && isHostDescriptor(children)) {
+			const node = reconcileDeoptHostImpl(null, children, ownerBlock, childNs);
+			const k = children.key != null ? children.key : 0;
+			(node as any).$$deoptKey = typeof k === 'string' && k[0] === ':' ? ':' + k : k;
+			if (defer) return [node];
+			el.appendChild(node);
+			return null;
+		}
+		if (!defer && Array.isArray(children)) {
+			let flat = true;
+			for (let i = 0; i < children.length; i++) {
+				if (Array.isArray(children[i])) {
+					flat = false;
+					break;
+				}
+			}
+			if (flat) {
+				const warnMissing =
+					process.env.NODE_ENV !== 'production' ? !POSITIONAL_CHILDREN.has(children) : false;
+				for (let i = 0; i < children.length; i++) {
+					const item = children[i];
+					if (item == null || item === false || item === true || item === '') continue;
+					const k = ownListKey(item, warnMissing) ?? i;
+					const node =
+						typeof item === 'object' && isHostDescriptor(item)
+							? reconcileDeoptHostImpl(null, item, ownerBlock, childNs)
+							: reconcileDeoptNode(null, item, ownerBlock);
+					if (node !== null) {
+						(node as any).$$deoptKey = typeof k === 'string' && k[0] === ':' ? ':' + k : k;
+						el.appendChild(node);
+					}
+				}
+				return null;
+			}
+		}
+	}
 	const next: any[] = [];
 	const nextKeys: any[] = [];
 	flattenDeoptChildrenKeyed(next, nextKeys, children, '');
-	const journal =
-		ROOT_RENDER_TRANSACTION !== null &&
-		el.parentNode !== null &&
-		(ownerBlock.mounted ||
-			ROOT_RENDER_TRANSACTION.hydrating ||
-			ROOT_RENDER_TRANSACTION.retainedCreated?.has(ownerBlock));
 	// Fresh element (first build / fresh client mount) — nothing to reconcile against,
 	// so just build + append each child. Skips the keyed-match Map / Set / reorder
 	// bookkeeping below, which is the hot path for large initial mounts.
@@ -1136,7 +1250,7 @@ function reconcileDeoptChildren(
 		// Hydrating, an adopted host with no server children cannot hold these.
 		if (next.length !== 0 && hydrating)
 			ensureHydrationOptionalDom().deoptMismatch(HYDRATION_PASS!, el, next[0]);
-		const built: Node[] = [];
+		let built: Node[] | null = null;
 		for (let i = 0; i < next.length; i++) {
 			const child = next[i];
 			const node =
@@ -1145,12 +1259,18 @@ function reconcileDeoptChildren(
 					: reconcileDeoptNode(null, child, ownerBlock);
 			if (node !== null) {
 				(node as any).$$deoptKey = nextKeys[i];
-				if (defer) built.push(node);
+				if (defer) (built ??= []).push(node);
 				else el.appendChild(node);
 			}
 		}
-		return built.length !== 0 ? built : null;
+		return built;
 	}
+	const journal =
+		ROOT_RENDER_TRANSACTION !== null &&
+		el.parentNode !== null &&
+		(ownerBlock.mounted ||
+			ROOT_RENDER_TRANSACTION.hydrating ||
+			ROOT_RENDER_TRANSACTION.retainedCreated?.has(ownerBlock));
 	// Nothing to render, and we have never put children here: every node present came from
 	// somewhere else, so leave it alone rather than reconciling against an empty list and
 	// sweeping it away. (Going from rendered children to none still clears — the flag is set.)
@@ -1383,7 +1503,11 @@ function queueDeoptOrder(
 	tx.ops.push(apply, order);
 }
 
-/** A committed Text's data, written at commit unless it already shows `data`. */
+/**
+ * A committed Text's data, queued for commit unless render finds it already
+ * shows `data`: the live DOM, or an earlier pass's pending write. Commit then
+ * writes without reading the DOM again (writeComparedText).
+ */
 function queueDeoptText(node: Text, data: string): void {
 	const pending = pendingDeoptOrder(node);
 	if (data !== (pending !== null ? pending.text : node.nodeValue))
@@ -1395,7 +1519,7 @@ function applyDeoptText(order: DeoptOrder): void {
 	// A later pass of this render superseded it.
 	if (node.$$deoptOrder !== order) return;
 	node.$$deoptOrder = undefined;
-	updateTextValue(node, order.text!);
+	writeComparedText(node, order.text!);
 }
 
 function applyDeoptOrder(order: DeoptOrder): void {
@@ -1430,7 +1554,8 @@ function placeDeoptChildren(el: Element, result: Node[], skip: boolean, adopt: b
 		const want = result[i];
 		const at = skip ? nextDeoptOwnedChild(cursor, adopt) : cursor;
 		if (at !== want) {
-			if (renderingFocus === null) moveNativeNodeBefore(el, want, at, null, false);
+			if (want.parentNode === null) el.insertBefore(want, at);
+			else if (renderingFocus === null) moveNativeNodeBefore(el, want, at, null, false);
 			else {
 				captureFocusedMovement(el, renderingFocus);
 				moveFocusedNodeBefore(el, want, at, renderingFocus);
@@ -1618,7 +1743,9 @@ export function deoptItemBody(item: any, scope: Scope): void {
 		// pair is the server's one range for the item, which mountItem adopted
 		// and the slot's first render claims (lentSlot). Above a passthrough
 		// owner the item's pair is the client's (mountPassthroughListItem).
-		const lent = hydration !== null && stale === null && !hydration.passthroughRanges;
+		const lent = hydrating
+			? hydration !== null && stale === null && !hydration.passthroughRanges
+			: false;
 		if (
 			(hydration === null || lent) &&
 			scope.slots[0] === undefined &&
@@ -1628,6 +1755,7 @@ export function deoptItemBody(item: any, scope: Scope): void {
 			itemStart.nodeType === 8 /* COMMENT_NODE */ &&
 			itemEnd.nodeType === 8
 		) {
+			if (!CHILD_SLOTS_USED) enableChildSlots();
 			const borrowed: ChildSlot = {
 				__kind: 'childSlot',
 				start: itemStart as Comment,
@@ -1651,7 +1779,7 @@ export function deoptItemBody(item: any, scope: Scope): void {
 			if (lent) hydration!.lentSlot = borrowed;
 			scope.slots[0] = borrowed;
 			registerSlot(scope, borrowed);
-		} else if (transfer !== null && transfer.parentNode !== null) {
+		} else if (DESCRIPTOR_HOSTS_USED && transfer !== null && transfer.parentNode !== null) {
 			// The borrowed-slot preconditions didn't hold (no marker pair) — the
 			// transfer has no receiving slot; fall back to the old teardown.
 			if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(transfer, null);
@@ -1679,7 +1807,7 @@ export function deoptItemBody(item: any, scope: Scope): void {
 	// render under hydration it's instead the server node in the item range (adopt it).
 	const endM = itemEnd;
 	let prev = block.deoptNode;
-	if (prev === null && hydration !== null) {
+	if (hydrating && prev === null && hydration !== null) {
 		const startM = itemStart;
 		prev = startM != null ? getNextSibling(startM) : null;
 		if (prev === endM) prev = null; // empty item range → nothing to adopt
@@ -1737,13 +1865,15 @@ export function deoptItemBody(item: any, scope: Scope): void {
 		// The keyed list's own commit entry, which runs first, still moves or
 		// removes the item by the node it shows now. (A non-host new value never
 		// reaches here self-marked — the promotion above minted a pair first.)
-		if (landing !== null && itemStart === prev) {
-			landing.bound = [block, prev, prev, node, node];
-		} else if (prev !== null && itemStart === prev) {
-			journalRootProperty(block, 'startMarker', block.startMarker);
-			journalRootProperty(block, 'endMarker', block.endMarker);
-			block.startMarker = node;
-			block.endMarker = node;
+		if (DESCRIPTOR_HOSTS_USED) {
+			if (landing !== null && itemStart === prev) {
+				setSlotBound(landing, block, prev, prev, node, node);
+			} else if (prev !== null && itemStart === prev) {
+				journalRootProperty(block, 'startMarker', block.startMarker);
+				journalRootProperty(block, 'endMarker', block.endMarker);
+				block.startMarker = node;
+				block.endMarker = node;
+			}
 		}
 	}
 	block.deoptNode = node;
@@ -1837,7 +1967,7 @@ function itemComponentFrontier(block: Block, stale: Node): DocumentFragment {
 	frag.appendChild(end);
 	next.follows = true;
 	next.out.push(DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(stale, null) : null, stale, stale);
-	next.bound = [block, stale, stale, start, end];
+	setSlotBound(next, block, stale, stale, start, end);
 	block.startMarker = start;
 	block.endMarker = end;
 	return frag;
@@ -1861,7 +1991,7 @@ export const descNeedsBlocks = function descNeedsBlocks(value: any): boolean {
 	if (value == null || typeof value !== 'object') return false;
 	// Thenables need a child slot so suspension and retries retain their host.
 	if (typeof value.then === 'function') return true;
-	if (Array.isArray(value)) {
+	if (HOST_BODY && Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			if (descNeedsBlocks(value[i])) return true;
 		}
@@ -1880,18 +2010,20 @@ export const descNeedsBlocks = function descNeedsBlocks(value: any): boolean {
 		// path. If it appears below a host descriptor, keep that host on the Block
 		// path so the Fragment boundary is not mistaken for a raw host node.
 		if (
-			value.type === Fragment ||
+			(FRAGMENT_USED && value.type === FRAGMENT_TAG) ||
 			(activityDescriptorDispatch !== null && value.type === activityDescriptorDispatch.type)
 		)
 			return true;
 		// A component descriptor (function `type`) always needs a Block; a host
 		// descriptor needs one only if its own children do (recurse).
-		return typeof value.type === 'function' || descNeedsBlocks(value.children);
+		return (
+			typeof value.type === 'function' || (HOST_BODY ? descNeedsBlocks(value.children) : false)
+		);
 	}
 	// A portal descriptor renders into a foreign target via its own Block, so an
 	// array containing one (e.g. `useDecorators()` returning an array of portals)
 	// must route through childSlot, not the raw host reconciler.
-	if (value.$$kind === PORTAL_TAG) return true;
+	if (PORTAL_CHILD && value.$$kind === PORTAL_TAG) return true;
 	return false;
 };
 
@@ -2106,6 +2238,7 @@ export function hostElementBody(d: ElementDescriptor, block: Block): void {
 // pair stays aligned.
 export function hostStringTagBody(d: ElementDescriptor, block: Block): void {
 	HOST_TAG_BODY = hostStringTagBody;
+	if (!DESCRIPTOR_HOSTS_USED) enableDescriptorHosts();
 	const tag = d.type as string;
 	let el = block.deoptNode as Element | null;
 	let desc: ElementDescriptor | null = null;
@@ -2323,6 +2456,7 @@ export function teardownChildForSlot(state: ChildSlot): void {
 export function adoptsPureHost(host: Node, d: ElementDescriptor, domParent: Node): boolean {
 	return (
 		host.nodeType === 1 /* Element */ &&
+		ELEMENT_DESCRIPTORS &&
 		isElementDescriptor(d) &&
 		typeof d.type === 'string' &&
 		isHostElementOfType(host as Element, d.type) &&
@@ -2360,7 +2494,7 @@ function adoptedDeoptChildren(value: any, cursor: { node: Node | null }): any {
 	}
 	if (value == null || value === false || value === true || value === '') return value;
 	const type = typeof value;
-	const element = isElementDescriptor(value);
+	const element = ELEMENT_DESCRIPTORS ? isElementDescriptor(value) : false;
 	if (!element && type !== 'string' && type !== 'number' && type !== 'bigint') return value;
 	const node = cursor.node;
 	if (node === null) return value;
@@ -2446,7 +2580,7 @@ export function renderPreparedChildList(
 	state: ChildSlot,
 	parentBlock: Block,
 	domParent: Node,
-	preparedList: { items: any[]; keys: any[] | null },
+	preparedList: { items: any[]; keys: any[] | null; keyed: boolean },
 	hydration: HydrationCapability | null,
 	upgradeArmed: boolean,
 	upgradeChildren: any,
@@ -2461,7 +2595,11 @@ export function renderPreparedChildList(
 		: false;
 	let passthroughStart: Comment | null = null;
 	let passthroughEnd: Comment | null = null;
-	if (preparedList.items.length === 0 && hydration === null && state.ownerHost !== null) {
+	if (
+		preparedList.items.length === 0 &&
+		(!hydrating || hydration === null) &&
+		state.ownerHost !== null
+	) {
 		// An owns-parent slot needs no list anchors while empty. This also lets
 		// an upgraded host retain its element after its last component disappears,
 		// without leaving an otherwise empty element framed by list comments.
@@ -2477,7 +2615,8 @@ export function renderPreparedChildList(
 		// hydrateNode chain) the de-opt list is about to adopt. The pure-host →
 		// blocks upgrade adopts the SAME way (the element's raw children ARE the
 		// incoming items), so it must not sweep either.
-		if (hydration === null && !upgradeArmed) clearChildContent(state);
+		if ((!hydrating || hydration === null) && !(DESCRIPTOR_HOSTS_USED && upgradeArmed))
+			clearChildContent(state);
 		// A text-mode sole-child write wiped the host wholesale and took the
 		// minted markers with it. Anchoring the new list on those detached
 		// comments would insert into a null parent — drop them and re-mint.
@@ -2516,9 +2655,9 @@ export function renderPreparedChildList(
 			// render places the list's markers in the server DOM at commit, also where
 			// it builds the list with adoption suspended; a committed host's new list
 			// builds off-document, and its commit appends it.
-			if (upgradeArmed) {
+			if (DESCRIPTOR_HOSTS_USED && upgradeArmed) {
 				// placeUpgradedList puts it at the host's end.
-			} else if (hydration !== null || (hydrating && domParent.isConnected))
+			} else if (hydrating && (hydration !== null || domParent.isConnected))
 				placeAtCommit(domParent, state.end, anchor);
 			else if (!passthroughList && usesFrontier(parentBlock, domParent))
 				slotFrontier(state, parentBlock, domParent, null).appendChild(state.end);
@@ -2529,9 +2668,9 @@ export function renderPreparedChildList(
 			state.start = document.createComment('');
 			const cursor = passthroughList ? hydration!.node : null;
 			const before = cursor !== null && cursor.parentNode === domParent ? cursor : state.end;
-			if (upgradeArmed) {
+			if (DESCRIPTOR_HOSTS_USED && upgradeArmed) {
 				// placeUpgradedList puts it before the host's first row.
-			} else if (hydration !== null || (hydrating && domParent.isConnected))
+			} else if (hydrating && (hydration !== null || domParent.isConnected))
 				placeAtCommit(domParent, state.start, before);
 			else {
 				// A committed slot's end stays put; the list's start lands with its
@@ -2543,6 +2682,7 @@ export function renderPreparedChildList(
 			}
 			if (passthroughList) passthroughStart = state.start;
 		}
+		if (!FOR_SLOTS_USED) enableForSlots();
 		state.forSlot = {
 			__kind: 'forBlockSlot',
 			start: state.start,
@@ -2565,18 +2705,26 @@ export function renderPreparedChildList(
 			next: null,
 		};
 		// Only a host descriptor's Block upgrades its raw children (childSlot).
-		if (upgradeArmed && HOST_ADOPT_QUEUE)
+		if (DESCRIPTOR_HOSTS_USED && upgradeArmed && HOST_ADOPT_QUEUE)
 			state.forSlot.adopt = HOST_ADOPT_QUEUE(upgradeChildren, getFirstChild(domParent));
 	}
 	const { items, keys } = preparedList;
-	const keySource = compiledMapKey || keys!;
-	const fastFlags = compiledMapFlags || 0;
+	const keySource = MAP_SLOTS_USED ? compiledMapKey || keys! : keys!;
+	const fastFlags = MAP_SLOTS_USED ? compiledMapFlags || 0 : 0;
 	// Compiled positional keys share the fallback's numeric array indices.
-	const normalizeKey = !!compiledMapKey && (fastFlags & 256) === 0;
-	const wasMappedNative = state.forSlot.mappedNative === true;
-	const body = compiledMapBody || mappedFallbackBody || (deoptItemBody as any);
+	const normalizeKey = MAP_SLOTS_USED ? !!compiledMapKey && (fastFlags & 256) === 0 : false;
+	const wasMappedNative = MAP_SLOTS_USED ? state.forSlot.mappedNative === true : false;
+	const body = MAP_SLOTS_USED
+		? compiledMapBody || mappedFallbackBody || (deoptItemBody as any)
+		: (deoptItemBody as any);
 	// Only a host descriptor row can take over a compiled row's element.
-	if (HOST_BODY && compiledMapBody === undefined && wasMappedNative && state.forSlot.size > 0) {
+	if (
+		HOST_BODY &&
+		MAP_SLOTS_USED &&
+		compiledMapBody === undefined &&
+		wasMappedNative &&
+		state.forSlot.size > 0
+	) {
 		for (let index = 0; index < items.length; index++) {
 			const item = items[index];
 			if (!isHostDescriptor(item)) continue;
@@ -2619,16 +2767,26 @@ export function renderPreparedChildList(
 			}
 		}
 	}
-	if (compiledMapBody !== undefined) state.forSlot.mappedNative = true;
+	if (MAP_SLOTS_USED && compiledMapBody !== undefined) state.forSlot.mappedNative = true;
 	// `body` is `deoptItemBody` exactly when the compiler supplied no map body
 	// and this is not the mapped fallback. Record it on the slot rather than
 	// re-deriving it by identity in mountItem (see ForSlot.plainDeopt).
-	const plainDeopt = compiledMapBody === undefined && mappedFallbackBody === undefined;
+	const plainDeopt = MAP_SLOTS_USED
+		? compiledMapBody === undefined && mappedFallbackBody === undefined
+		: true;
 	state.forSlot.plainDeopt = ELEMENT_DESCRIPTORS && plainDeopt ? updateDeoptComponent : null;
-	const ssrMarkerless = compiledMapBody !== undefined && (fastFlags & 16) !== 0;
-	let pure = (fastFlags & 1) !== 0;
+	const ssrMarkerless = MAP_SLOTS_USED
+		? compiledMapBody !== undefined && (fastFlags & 16) !== 0
+		: false;
+	let pure = MAP_SLOTS_USED ? (fastFlags & 1) !== 0 : false;
 	let lite = false;
-	if (compiledMapBody !== undefined) {
+	if (MAP_SLOTS_USED && compiledMapBody !== undefined) {
+		if (
+			TRANSITION_JOURNAL &&
+			ROOT_RENDER_TRANSACTION !== null &&
+			state.forSlot.env !== compiledMapDeps
+		)
+			journalRootProperty(state.forSlot, 'env', state.forSlot.env);
 		state.forSlot.env = compiledMapDeps;
 		if ((fastFlags & 4) !== 0 && compiledMapDeps !== undefined) {
 			if (
@@ -2639,6 +2797,12 @@ export function renderPreparedChildList(
 			} else {
 				lite = true;
 			}
+			if (
+				TRANSITION_JOURNAL &&
+				ROOT_RENDER_TRANSACTION !== null &&
+				state.forSlot.cachedDeps !== compiledMapDeps
+			)
+				journalRootProperty(state.forSlot, 'cachedDeps', state.forSlot.cachedDeps);
 			state.forSlot.cachedDeps = compiledMapDeps;
 		}
 	}
@@ -2650,14 +2814,26 @@ export function renderPreparedChildList(
 	let adoptByKey: Map<any, number> | null = null;
 	const forSlot = state.forSlot;
 	if (forSlot.size === 0) {
-		const adopt = forSlot.adopt;
+		const adopt = HOST_ADOPT_QUEUE ? forSlot.adopt : null;
 		try {
-			if (adopt !== null && items.length !== 0) {
+			if (HOST_ADOPT_QUEUE && adopt !== null && items.length !== 0) {
 				adoptByKey = new Map();
 				for (let i = 0; i < adopt.length; i++) {
 					const key = adopt[i].key;
 					if (!adoptByKey.has(key)) adoptByKey.set(key, i);
 				}
+			}
+			if (
+				TRANSITION_ROOT_DRIVER &&
+				SLICE_ACTIVE &&
+				HOST_ADOPT_QUEUE &&
+				adopt !== null &&
+				!hydrating &&
+				!passthroughList
+			) {
+				setSliceUpgradeDone((finalWraps) =>
+					finishPreparedUpgrade(state, forSlot, parentBlock, domParent, adoptByKey, finalWraps),
+				);
 			}
 			const wraps = mountItemsLinear(
 				parentBlock,
@@ -2665,15 +2841,19 @@ export function renderPreparedChildList(
 				items,
 				keySource,
 				body,
-				compiledMapBody === undefined ? 2 : (fastFlags & 2) !== 0,
+				MAP_SLOTS_USED ? (compiledMapBody === undefined ? 2 : (fastFlags & 2) !== 0) : 2,
 				ssrMarkerless,
 				normalizeKey,
 				passthroughList,
 				// An upgrade's list has no placed markers until its commit.
-				adopt !== null ? domParent : null,
+				HOST_ADOPT_QUEUE && adopt !== null ? domParent : null,
 				adoptByKey,
 			);
-			if (adoptByKey !== null && HOST_PLACE_UPGRADED)
+			if (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE) {
+				if ((HOST_ADOPT_QUEUE && adopt !== null && !hydrating && !passthroughList) || SLICE_YIELDED)
+					return;
+			}
+			if (HOST_ADOPT_QUEUE && adoptByKey !== null && HOST_PLACE_UPGRADED)
 				ROOT_RENDER_TRANSACTION!.ops.push(HOST_PLACE_UPGRADED, [
 					forSlot,
 					parentBlock,
@@ -2681,59 +2861,91 @@ export function renderPreparedChildList(
 					wraps,
 				]);
 		} catch (error) {
-			if (passthroughStart !== null) {
+			if (hydrating && passthroughStart !== null) {
 				discardMarker(passthroughStart);
 				state.start = null;
 			}
-			if (passthroughEnd !== null) {
+			if (hydrating && passthroughEnd !== null) {
 				discardMarker(passthroughEnd);
 				state.end = null;
 			}
-			if (passthroughStart !== null || passthroughEnd !== null) state.forSlot = null;
+			if (hydrating && (passthroughStart !== null || passthroughEnd !== null)) state.forSlot = null;
 			throw error;
 		}
 		// Only first-fill adoption consumes unowned server items, as in forBlock.
-		if (hydration !== null && !passthroughList) hydration.settle(state.forSlot.end, parentBlock);
-	} else {
-		reconcileKeyed(
+		if (hydrating && hydration !== null && !passthroughList)
+			ensureHydrationSlots().settle(hydration, state.forSlot.end, parentBlock);
+	} else if (
+		KEYED_RECONCILER &&
+		(preparedList.keyed ||
+			compiledMapBody !== undefined ||
+			mappedFallbackBody !== undefined ||
+			hydrating)
+	) {
+		KEYED_RECONCILER(
 			parentBlock,
 			state.forSlot,
 			items,
 			keySource,
 			body,
 			pure,
-			compiledMapBody === undefined ? 2 : (fastFlags & 2) !== 0,
+			MAP_SLOTS_USED ? (compiledMapBody === undefined ? 2 : (fastFlags & 2) !== 0) : 2,
 			lite,
-			(fastFlags & 8) !== 0,
+			MAP_SLOTS_USED ? (fastFlags & 8) !== 0 : false,
 			ssrMarkerless,
 			normalizeKey,
 		);
 		if (pure && CONTEXT_DEPENDENCIES) CONTEXT_DEPENDENCIES.skippedRows(state.forSlot, parentBlock);
+	} else {
+		reconcileUnkeyed(parentBlock, state.forSlot, items, keySource as readonly any[], body);
 	}
-	// Upgrade adoption: nodes the empty→fill mount didn't consume (old
-	// children whose keys have no new item) are orphans inside the range —
-	// sweep them now.
-	if (state.forSlot.adopt !== null) {
-		const leftovers = state.forSlot.adopt;
-		const consumed = state.forSlot === forSlot ? adoptByKey : null;
-		for (let i = 0; i < leftovers.length; i++) {
-			if (consumed?.get(leftovers[i].key) === -i - 1) continue;
-			const n = leftovers[i].node;
-			if (n.parentNode !== null) {
-				if (ROOT_RENDER_TRANSACTION !== null) {
-					queueRootDeletion(DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(n, null) : null, n, n);
-				} else {
-					if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(n, null);
-					n.parentNode!.removeChild(n);
-				}
-			}
-		}
-		state.forSlot.adopt = null;
-	}
-	if (passthroughList && !hydration!.passthroughRanges) {
+	if (HOST_ADOPT_QUEUE && state.forSlot.adopt !== null)
+		sweepAdoptedLeftovers(state, forSlot, adoptByKey);
+	if (hydrating && passthroughList && !hydration!.passthroughRanges) {
 		// Once this list consumed the selected owner, its containing item must
 		// end after the entire list, including its own closing marker.
 		hydration!.node = getNextSibling(state.forSlot.end);
 	}
 	return;
+}
+
+function sweepAdoptedLeftovers(
+	state: ChildSlot,
+	forSlot: ForSlot,
+	adoptByKey: Map<any, number> | null,
+): void {
+	const leftovers = state.forSlot!.adopt!;
+	const consumed = state.forSlot === forSlot ? adoptByKey : null;
+	for (let i = 0; i < leftovers.length; i++) {
+		if (consumed?.get(leftovers[i].key) === -i - 1) continue;
+		const n = leftovers[i].node;
+		if (n.parentNode !== null) {
+			if (ROOT_RENDER_TRANSACTION !== null) {
+				queueRootDeletion(DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(n, null) : null, n, n);
+			} else {
+				if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(n, null);
+				n.parentNode!.removeChild(n);
+			}
+		}
+	}
+	state.forSlot!.adopt = null;
+}
+
+function finishPreparedUpgrade(
+	state: ChildSlot,
+	forSlot: ForSlot,
+	parentBlock: Block,
+	domParent: Node,
+	adoptByKey: Map<any, number> | null,
+	wraps: any[] | null,
+): void {
+	if (adoptByKey !== null && HOST_PLACE_UPGRADED)
+		ROOT_RENDER_TRANSACTION!.ops.push(HOST_PLACE_UPGRADED, [
+			forSlot,
+			parentBlock,
+			domParent,
+			wraps,
+		]);
+	if (state.forSlot !== null && state.forSlot.adopt !== null)
+		sweepAdoptedLeftovers(state, forSlot, adoptByKey);
 }

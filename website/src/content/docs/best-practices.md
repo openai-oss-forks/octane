@@ -43,7 +43,7 @@ If you're coming from React, the table is a good place to start. Some practices 
 | Use synthetic `onChange`, `forwardRef`, and `className` strings | The APIs change | Listen for keystrokes with native `onInput`, pass refs as props, and let `class` compose the values you give it. |
 | Expect StrictMode to invoke effects twice | React only | Strong checks your code at compile time. Each effect runs on its usual schedule, without a second invocation for checking. |
 | Use Server Components, `"use client"`, and Next.js helpers | React only | Octane has its own server rendering, streaming, and `module server` functions. |
-| Set `suppressHydrationWarning` | React only | Track down the mismatch. Strong reports `OCTANE_STRONG_SUPPRESSION_PROP` if you use the prop. |
+| Set `suppressHydrationWarning` | Compatibility mode only | Supported one level deep for text in compatibility mode; track down the mismatch instead. Strong reports `OCTANE_STRONG_SUPPRESSION_PROP` if you use the prop. |
 | Hoist static JSX out of components | Already handled | The compiler builds each static template once. |
 
 ## Choose where state lives
@@ -525,7 +525,7 @@ A `Tabs.List` and a `Tabs.Panel` both need to know which tab is active. That sha
 
 ## Keep effects for external systems
 
-An effect keeps your component in sync with something outside Octane. That might be a subscription you need to maintain, a timer, a widget from another library, or the title of the document. If you're struggling to name the external system, there's probably a simpler place for the work.
+An effect keeps your component in sync with something outside Octane. That might be a subscription you need to maintain, a timer, a DOM observer, or a widget from another library. (Document metadata like `<title>` doesn't need an effect—render `<title>` directly and Octane hoists it to `<head>`.) If you're struggling to name the external system, there's probably a simpler place for the work.
 
 ### Handle user actions in the event handler
 
@@ -784,6 +784,11 @@ If you hit a Strong error, there's a link at the end of the message that takes y
 | `OCTANE_STRONG_RENDER_AMBIENT_READ` | Rendering depends on `window`, `document`, or a similar global | Subscribe with `useSyncExternalStore` |
 | `OCTANE_STRONG_INDEX_KEY` | An `@for` uses the row position as its key | Use a stable ID from the item |
 | `OCTANE_STRONG_MAP_JSX` | A `.map()` callback returns JSX | Render the rows with `@for` |
+| `OCTANE_STRONG_LOGICAL_JSX` | A template child renders JSX through `{cond && <X />}` | Use `@if (cond) { <X /> }` |
+| `OCTANE_STRONG_FOR_STATIC_ID` | Every row of an `@for` renders a static DOM `id` | Call `useId()` in the row or derive the ID from the key |
+| `OCTANE_STRONG_DERIVED_WRITE` | A `derived$` computation writes to a signal, state, or the DOM | Return the derived value and move writes to an `action$`, handler, or effect |
+| `OCTANE_STRONG_LOCAL_REASSIGNMENT` | A component-local `let` or `var` is reassigned after render | Keep rendered values in `useState`/`useSignal$` and non-rendered values in `useRef` |
+| `OCTANE_STRONG_DEPENDENCY` | Under `strongDependencies.require`, an import reaches a non-Strong Octane module or `octane/react` | Declare the package Strong or allow it in `compiler.strongDependencies.allow` |
 | `OCTANE_STRONG_UNTRUSTED_HTML` | The component passes raw HTML to `dangerouslySetInnerHTML` | Sanitize it, then call `trustHTML` |
 | `OCTANE_NATIVE_TEXT_ONCHANGE` | A text field uses `onChange` | Use `onInput` for edits as you type |
 
@@ -795,12 +800,12 @@ The exception is an imported hook that is only one of Octane's built-ins under a
 
 Run `tsrx-tsc --noEmit` too. The type checker can answer questions that syntax alone leaves open, such as whether an imported value carries the `TrustedHTML` brand.
 
-You can still choose dependencies by hand for `useMemo` and `useCallback`. The Strong checks on effect arrays are specific to effects.
+You can still choose dependencies by hand for `useMemo` and `useCallback`; an explicit `useMemo` array must still include every captured reactive value (`OCTANE_STRONG_EXPLICIT_DEPENDENCIES`).
 
 ### Adopt Strong incrementally and keep it
 
 1. Start with `octane analyze --strong-preview`. It shows what the compiler would report if you enabled Strong in the rest of the app.
-2. Run `octane analyze --strong-preview --fix` to let the compiler make the changes it knows how to make, such as switching to `useLazyRef`.
+2. Run `octane analyze --strong-preview --fix` to let the compiler make the changes it knows how to make, such as switching to `useLazyRef`, `useInitialValue`, `useLayoutSnapshot`, and safe `{cond && <X />}` → `@if` rewrites.
 3. Add `"use strong"` one module at a time, starting with files that already pass. Convert `.tsx` files to `.tsrx` as you go.
 4. Record the remaining exceptions with `octane analyze --strong-baseline init`. CI can then catch a module slipping out of Strong mode (`OCTANE_STRONG_COVERAGE_REGRESSION`).
 5. Once every module is Strong, make it the default with `compiler: { strong: true }`. Use `compiler.strongDependencies` and `octane analyze --strong-dependencies` to decide which packages your Strong app may import.
@@ -950,7 +955,7 @@ export function App({ store, account }: { store: DataStore; account: string }) @
 }
 ```
 
-If you want to handle loading yourself, pass `{ suspend: false }` to get a snapshot with `status`, `refreshing`, and `stale`. When the user signs out, call `store.retire()` to clear the account's data from memory and the persistent cache. Use `dispose()` when you're finished with one local store and want to keep the durable data.
+If you want to handle loading yourself, call `useReadSnapshot(handle)` to get a snapshot with `status`, `refreshing`, and `stale`. When the user signs out, call `store.retire()` to clear the account's data from memory and the persistent cache. Use `dispose()` when you're finished with one local store and want to keep the durable data.
 
 ### Write with optimistic edits
 
@@ -1019,7 +1024,7 @@ On the server, call `handler.forms(request)` before rendering and use a fresh st
 
 Write the `use()` calls in the order that makes the component easy to read. When the compiler can prove that several reads are independent, it starts them together and suspends once for the group. A read that needs an earlier result waits for it. You can skip the `Promise.all` wrapper, which would tie the lifetimes of the reads together.
 
-Each read needs a stable promise across renders. Let your data layer, router, or imported loader keep a promise for each input. Creating a fresh promise each time the component renders would start the work over.
+In Octane, promise creations that feed `use()` are memoized by the compiler at their declaration, keyed on their inputs—you don't need React's `cache()` wrapper. Use your data layer or router when multiple components should share one cached request.
 
 ```tsrx
 import { use } from 'octane';
@@ -1064,7 +1069,7 @@ export function Panel({ title, children }: { title: string; children: OctaneNode
 
 ### Keep the current screen during a transition
 
-When someone opens the weekly report, they can keep reading the daily report while the new one loads. Wrap the update in a transition and Octane keeps the current UI visible without switching to `@pending`. Octane schedules work at two priorities and runs it without time-slicing. The report still takes just as much work to render, but you get to choose what's on screen in the meantime. Keep typing urgent. If a view is slow to update as the user types, let it lag behind the input with `useDeferredValue`.
+When someone opens the weekly report, they can keep reading the daily report while the new one loads. Wrap the update in a transition and Octane keeps the current UI visible without switching to `@pending`. Octane schedules work at two priorities and cooperatively time-slices transition and deferred renders across components and `@for` lists (~5 ms slices), preempting cleanly if urgent input arrives. The report still takes just as much total work to render, but input stays responsive and you choose what's on screen in the meantime. Keep typing urgent. If a view is slow to update as the user types, let it lag behind the input with `useDeferredValue`.
 
 ```tsrx
 import { useState, useTransition } from 'octane';
@@ -1140,8 +1145,8 @@ If you're looking up a name in the [package inventory](https://github.com/octane
 | Family | Names | Where to look |
 | --- | --- | --- |
 | State | `useState`, `useReducer`, `useLinkedState`, `useInitialValue` | Covered here |
-| Effects and refs | `useEffect`, `useLayoutEffect`, `useEffectEvent`, `useRef`, `useLazyRef`, `useSyncExternalStore`, `useLayoutSnapshot` | Covered here |
-| Layout phases | `readLayout`, `writeLayout`, `flushLayoutSync`, `getPhase`, `createResizeObserver` | [Core APIs](https://octanejs.dev/docs/core-apis#layout-phases) |
+| Effects and refs | `useEffect`, `useLayoutEffect`, `useEffectEvent`, `useRef`, `useLazyRef`, `useSyncExternalStore`, `useLayoutSnapshot`, `useTrackedLayoutSnapshot` | Covered here |
+| Layout phases | `readLayout`, `writeLayout`, `flushLayoutSync`, `getPhase` | [Core APIs](https://octanejs.dev/docs/core-apis#layout-phases) |
 | Memoization | `useMemo`, `useCallback`, `memo` | Covered here |
 | Context | `createContext`, `use`, `useContext` | Covered here |
 | Async UI | `use`, `Suspense`, `ErrorBoundary`, `lazy` | Covered here |
@@ -1151,14 +1156,14 @@ If you're looking up a name in the [package inventory](https://github.com/octane
 | Roots and hydration | `createRoot`, `hydrateRoot`, `Hydrate` | [Core APIs](https://octanejs.dev/docs/core-apis#roots-and-rendering) |
 | Resource hints | `preload`, `preinit`, `preloadModule`, `preinitModule`, `preconnect`, `prefetchDNS` | See the Core APIs reference |
 | Signals | `signal$`, `derived$`, `query$`, `skip`, `useSignal$`, `createScope`, `action$`, `optimistic$` | Covered here, with the full list in [Signals](https://octanejs.dev/docs/signals#reference) |
-| Data | `read`, `write`, `view`, `entity`, `feed`, `createDataStore`, `DataProvider`, `useDataStore`, `useRead`, `usePages`, `useForm`, `useFeed` | Covered here, with the full list in [Data](https://octanejs.dev/docs/data#reference) |
+| Data | `read`, `write`, `view`, `entity`, `feed`, `createDataStore`, `DataProvider`, `useDataStore`, `useRead`, `useReadSnapshot`, `usePages`, `useForm`, `useFeed` | Covered here, with the full list in [Data](https://octanejs.dev/docs/data#reference) |
 | Behavior roots | `attachBehaviorRoot`, `captureFormSubmissions` | Advanced usage in [Core APIs](https://octanejs.dev/docs/core-apis#behavior-only-roots) |
 | Compiled context | `createCompiledContext`, `CompiledContext`, `CompiledOutlet` | Advanced APIs for routing and binding infrastructure |
 | Descriptor elements | `createElement`, `cloneElement`, `isValidElement`, `Children`, `descriptorChildren` | Advanced APIs for interop, rejected in Strong |
 | React compatibility | `StrictMode`, `unstable_batchedUpdates` | For compatibility with existing code, rejected in Strong |
 | Synchronous commit | `flushSync` | [Core APIs](https://octanejs.dev/docs/core-apis#create-portal), for integrations that must observe a commit before the next line |
-| Compiler ABI | Tier 2 of `packages/octane/src/index.ts`, such as `template` and `bag0` | For compiler output only |
-| Test hooks | Tier 3 of `packages/octane/src/index.ts`, such as `drainPassiveEffects` | For repository tests only |
+| Compiler ABI | `octane/internal/client` (`packages/octane/src/internal/client.ts`), such as `template` and `bag0` | For compiler output only |
+| Test hooks | `octane/testing` (`packages/octane/src/testing.ts`), such as `drainPassiveEffects` | For repository tests only |
 
 For the precise behavior of an API, the implementation in the package is the reference. We update the relevant section and its examples alongside changes to an API or diagnostic. The guide's tests catch examples that stop compiling and diagnostic codes the compiler no longer defines.
 

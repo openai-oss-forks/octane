@@ -9,10 +9,13 @@ export type {
 	ValdiComponentRuntimeAdapter,
 	ValdiContext,
 	ValdiHookSlot,
+	ValdiSignalRuntimeAdapter,
 	ValdiWriter,
 } from './valdi.js';
 
 export interface CompileRenderer {
+	/** Valdi adapter entry for signals when the signal-bindings capability is enabled. */
+	readonly signalsModule?: string;
 	id: string;
 	module: string;
 	target: 'dom' | 'universal' | 'valdi';
@@ -102,6 +105,13 @@ export interface BuiltinHookImport {
 	hook: string;
 }
 
+/**
+ * The values a compiler memo export renders from its props, each a member path
+ * joined with dots: `content` is a prop, `config.icon` a member of one, and `''`
+ * the props object itself, so every prop.
+ */
+export type CompilerMemoRenderedProps = readonly string[];
+
 export interface CompileOptions {
 	/** Preserve TypeScript syntax and declaration comments for DOM/SSR and Valdi. */
 	output?: 'js' | 'ts';
@@ -173,6 +183,14 @@ export interface CompileOptions {
 	isVoidComponentImport?: (request: string, imported: string) => boolean;
 	/** Whether an imported component's module published a compiler memo proof for it. */
 	isCompilerMemoImport?: (request: string, imported: string) => boolean;
+	/**
+	 * The values an imported memo export renders from its props, as its module
+	 * published them in `compilerMemoRenderedProps`.
+	 */
+	compilerMemoImportRenderedProps?: (
+		request: string,
+		imported: string,
+	) => CompilerMemoRenderedProps | null | undefined;
 	/** Whether an imported component's module published it as a lite export. */
 	isLiteComponentImport?: (request: string, imported: string) => boolean;
 	/** Whether a Strong module published an export whose lite subtree holds hook state. */
@@ -180,6 +198,11 @@ export interface CompileOptions {
 	/** Whether a lite import's module also published its body root as anchorless-safe. */
 	isAnchorlessComponentImport?: (request: string, imported: string) => boolean;
 	isDescriptorChildrenImport?: (request: string, imported: string) => boolean;
+	/** The prop each member of an imported component supplies (`propSlot`), by member name. */
+	propSlotsForImport?: (
+		request: string,
+		imported: string,
+	) => ReadonlyMap<string, string> | undefined;
 	/** Preserve the compiler's existing experimental integration options. */
 	[option: string]: unknown;
 }
@@ -319,6 +342,12 @@ export interface CompileResult {
 	streamedSignals?: true;
 	/** Exports carrying a production compiler memo proof; build-time adapter metadata. */
 	compilerMemoExports?: readonly string[];
+	/**
+	 * `[export, paths]` for each `compilerMemoExports` entry that renders a value
+	 * from its props; build-time adapter metadata for
+	 * `compilerMemoImportRenderedProps`.
+	 */
+	compilerMemoRenderedProps?: readonly (readonly [string, CompilerMemoRenderedProps])[];
 	/** Production client constants used by compiled binding views; build-time adapter metadata. */
 	bindingConstants?: {
 		version: 1;
@@ -346,6 +375,24 @@ export function collectDiagnostics(
 	filename: string,
 	options?: CompileOptions,
 ): { diagnostics: CompileDiagnostic[]; error: unknown };
+
+/**
+ * The "Move to module worker" action at `offset` of a Strong module: the
+ * handler, effect, `useMemo` callback or render region there becomes an export
+ * of the file's `module worker` block, and its place calls that export. The
+ * result names the region's verdict, with `edits` only when a worker helps and
+ * the move keeps the code's behavior; apply them together. Null when nothing
+ * at `offset` can move, or the module is not Strong.
+ */
+export function moveToWorker(
+	source: string,
+	filename: string,
+	offset: number,
+	options?: CompileOptions & {
+		/** The export's name, in place of one derived from the region. */
+		name?: string;
+	},
+): CompileSuggestion | null;
 
 /**
  * Produce typed virtual TSX and authored-source mappings for language tooling.

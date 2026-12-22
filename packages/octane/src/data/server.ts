@@ -10,6 +10,7 @@ import {
 	DataError,
 	parse,
 	served,
+	type AccountGrant,
 	type DataReply,
 	type DataRequest,
 	type Feed,
@@ -115,9 +116,14 @@ export interface FormSession {
 	readonly form: FormSeed;
 }
 
+/** The explicit owner's verified sign-in, separate from the app's context keys. */
+export const accountGrant = Symbol('accountGrant');
+
 export interface DataCall {
 	readonly request: Request;
 	readonly signal: AbortSignal;
+	/** Only an in-process transport under an explicit fence supplies this. */
+	readonly [accountGrant]?: AccountGrant | undefined;
 	/** The client's ID for this write; pass it to the store that deduplicates. Empty for a read. */
 	readonly operationId: string;
 	/** Run another read in process, under the same context. */
@@ -311,11 +317,13 @@ export function createDataHandler<C extends object = {}>(
 		request: Request,
 		operationId: string,
 		signal = request.signal,
+		grant?: AccountGrant,
 	): C & DataCall {
 		const call: C & DataCall = {
 			...context,
 			request,
 			signal,
+			[accountGrant]: grant,
 			operationId,
 			read: (read, input) => run('read', read.name, input, call) as Promise<any>,
 		};
@@ -362,11 +370,13 @@ export function createDataHandler<C extends object = {}>(
 		payload: DataRequest,
 		request: Request,
 		server?: ServerCallContext,
+		grant?: AccountGrant,
+		signal = server?.signal,
 	): Promise<DataReply> {
 		try {
 			const operationId = payload.kind === 'write' ? String(payload.operationId ?? '') : '';
 			const context = await contextFor(request, server);
-			const call = callFor(context, request, operationId, server?.signal);
+			const call = callFor(context, request, operationId, signal, grant);
 			if (payload.kind === 'position') {
 				return { ok: true, value: await position(payload.name, payload.input, call) };
 			}
@@ -546,8 +556,10 @@ export function createDataHandler<C extends object = {}>(
 	return Object.assign(serve, {
 		transport:
 			(request: Request): Transport =>
-			(payload) =>
-				answer(payload, request),
+			(payload, signal, _, grant) =>
+				grant
+					? answer(payload, request, undefined, grant, AbortSignal.any([request.signal, signal]))
+					: answer(payload, request),
 		forms,
 		// As over HTTP: a server call carries only plain data.
 		serve: async (request: string, call: ServerCallContext) => {

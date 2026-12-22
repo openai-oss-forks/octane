@@ -1,5 +1,6 @@
 import type { Compiler, RspackPluginInstance } from '@rspack/core';
 import type { KnownAttributeSpread, OctaneCssModuleConstants } from 'octane/compiler';
+import type { RouteFilesOptions } from 'octane/compiler/bundler';
 
 export type { OctaneCssModuleConstants } from 'octane/compiler';
 
@@ -180,9 +181,9 @@ export interface OctaneRspackPluginOptions extends OctaneRspackLoaderOptions {
 	/**
 	 * The app's data worker module, which calls `serveDataOwner` from
 	 * `octane/data`. Client builds emit it as the `octane-data-worker` entry at
-	 * `/_octane/data-worker.js`, so every deploy's tabs share one owner through
-	 * `sharedOwner`. Leave that entry out of the pages' HTML. A request resolved
-	 * from the compiler's context.
+	 * `_octane/data-worker.js` under `output.publicPath`, so every deploy's tabs
+	 * share one owner through `sharedOwner`. Leave that entry out of the pages'
+	 * HTML. A request resolved from the compiler's context.
 	 */
 	dataWorker?: string;
 	/**
@@ -195,11 +196,28 @@ export interface OctaneRspackPluginOptions extends OctaneRspackLoaderOptions {
 	 */
 	dataClient?: string;
 	/**
+	 * Where the app's `module sharedWorker` blocks run. By default, in a worker
+	 * of their own, `_octane/shared-worker-<hash>.js`. `'dataWorker'` also
+	 * builds them into the data worker, which then serves a tab's calls and its
+	 * data store on separate ports of one worker per `sharedWorkerScope`: pass
+	 * the scope the same name the tab opens its store with. A tab whose build's
+	 * blocks the data worker doesn't run, such as one of a newer deploy, still
+	 * runs them in their own worker. Needs `dataWorker` or `dataClient`.
+	 */
+	sharedWorkerHost?: 'dataWorker';
+	/**
 	 * The `octane/data` contract check and the generated `octane/data/manifest`.
 	 * On once the app imports `octane/data/manifest`; `true` turns the check on
 	 * without it, and `false` turns both off.
 	 */
 	data?: boolean;
+	/**
+	 * octane/router file routes: writes `src/routeTree.gen.ts` from the route
+	 * files under `src/routes` before each build, and watches that directory for
+	 * added and removed files. An object moves either path, resolved from the
+	 * compiler's context.
+	 */
+	routes?: boolean | RouteFilesOptions;
 	/** Build intent for SSR metadata; independent of optimization/HMR settings. */
 	clientBuildMode?: 'production' | 'development';
 	/**
@@ -255,7 +273,8 @@ export interface OctaneRspackBuildInfo {
 	canonicalId: string;
 	/** Resource query retained separately from the canonical source identity. */
 	resourceQuery?: string;
-	transformKind: 'compile' | 'slots' | 'client-only-stub';
+	/** `server-stubs`: an `x.tsrx?server` module, only the file's `module server` exports. */
+	transformKind: 'compile' | 'slots' | 'client-only-stub' | 'server-stubs';
 	streamedSignals?: true;
 	serverRpc: boolean;
 	/** Strict-independent Hydrate templates completed into the emitted client manifest. */

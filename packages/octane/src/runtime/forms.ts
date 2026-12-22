@@ -10,33 +10,31 @@ import {
 	_delegated,
 	_delegatedCapture,
 	_dispatchDepth,
+	runInDispatch,
 } from './events.js';
 import { hydrating } from '../hydration-flag.js';
 import { setHostTimeout, clearHostTimeout } from '../host-task.js';
 import { EVENT_DISCRETE, EVENT_CAPTURE, EVENT_RESTORE } from '../event-names.js';
 import { formAuthoringDiagnostics } from '../form-diagnostics.js';
-import { nativeBatchHooks } from '../signals/read-protocol.js';
+import { nativeBatchHooks, presentNativeBatch } from '../signals/read-protocol.js';
 import { hasHydrationControlSignalWriter } from '../signals/early-values.js';
 import type { Scope } from './types.js';
 import {
-	TRANSITION_TASK_DRIVER,
 	PRESENTATION_HYDRATION_DRIVER,
-	noop,
 	queueControlledCommit,
 	queueDevFormCheck,
 	armControlledBase,
 	TRANSITION_JOURNAL,
 } from './drivers.js';
+import { CAPTURE_EVENTS_USED } from '../capability-flags.js';
 import {
-	VIEW_TRANSITION_DRIVER,
 	DEFERRED_LAYOUT_DRIVER,
 	QUEUE,
 	inFlush,
 	ROOT_RENDER_TRANSACTIONS,
-	flush,
-	flushSync,
+	flushDiscrete,
 } from './engine.js';
-import { hasPendingWork } from './effects.js';
+import { hasScheduledWork } from './effects.js';
 import { CURSOR } from './hydration.js';
 import { CURRENT_SCOPE, CURRENT_BLOCK, ROOT_RENDER_TRANSACTION } from './render.js';
 import { DIRECT_SIGNAL_BINDING, type DirectSignalBinding } from './signal-bindings.js';
@@ -67,20 +65,15 @@ export function maybeFlushDiscrete(type: DelegatedEventType): void {
 		// compares the DOM against the values the handlers just rendered. Signal
 		// writes from an event a graph subscriber dispatched still wait in the
 		// graph's queue; admit their renders first.
-		if (nativeBatchHooks) nativeBatchHooks.present();
-		if (!inFlush && hasPendingWork()) {
+		if (nativeBatchHooks) runInDispatch(presentNativeBatch);
+		if (!inFlush && hasScheduledWork()) {
 			// Native events can fire from commit-phase DOM mutations or effects.
 			// The ambient flush already owns their updates; calling public flushSync
 			// here would only hit its reentrancy backstop and emit a spurious warning.
-			// A transition-only queue in an app armed for ViewTransition must reach the
-			// regular flush controller. flushSync deliberately skips animations; using
-			// it here meant the canonical onInput={() => startTransition(...)} pattern
-			// could never call document.startViewTransition. flush() also knows how to
-			// leave a second transition queued while an earlier one is still in flight.
-			// Transitions waiting for their task commit here too, before the restore.
-			if (TRANSITION_TASK_DRIVER) TRANSITION_TASK_DRIVER.adopt(true);
-			if (VIEW_TRANSITION_DRIVER && VIEW_TRANSITION_DRIVER.queueAllTransition()) flush();
-			else flushSync(noop);
+			// Flush urgent/scheduled work synchronously before controlled restoration
+			// while keeping waiting or paused transitions on their async host task so
+			// controlled inputs stay responsive during long transitions.
+			flushDiscrete();
 		}
 		// The restore runs even when NO work was scheduled — a rejected/unheard
 		// edit (no onInput, or an Object.is-equal setState) schedules nothing and
@@ -182,6 +175,7 @@ export function beginControlledDelivery(event: Event, fresh: boolean): void {
 		const sequence = ++controlledDeliverySequence;
 		(event as any)[CONTROLLED_DELIVERY] = inFlush ? -sequence : sequence;
 	}
+	if (!CAPTURE_EVENTS_USED) return;
 	const type = _delegated.get(event.type) ?? _delegatedCapture.get(event.type);
 	// Only an observed capture has a finisher. A later stopped event with no
 	// capture handler must not cancel an older delivery's only restoration.
@@ -251,14 +245,19 @@ export const DEV_FORM_CHECK_MARK = /* @__PURE__ */ Symbol('octane.devFormCheck')
 const DEV_FORM_CHECK_LINEAR_LIMIT = 8;
 export let DEV_FORM_CHECK_GENERATION = 1;
 let AUTOFOCUS_QUEUE: Element[] = [];
+// Set by their respective bindings so apps without autoFocus, select defaults,
+// or IME-capable text controls drop the unused queues and dispatch branches.
+let AUTOFOCUS_USED = false;
+let SELECT_DEFAULT_USED = false;
+let TEXT_COMPOSITION_USED = false;
 
 /** True when controlled commit work is queued (folds into hasPendingWork). */
 export function hasControlledSyncs(): boolean {
 	return (
-		SELECT_SYNCS.length > 0 ||
-		SELECT_DEFAULT_SYNCS.length > 0 ||
+		(SELECT_RESTORE ? SELECT_SYNCS.length > 0 : false) ||
+		(SELECT_DEFAULT_USED && SELECT_DEFAULT_SYNCS.length > 0) ||
 		(DEV_FORM_CHECKS !== null && DEV_FORM_CHECKS.length > 0) ||
-		AUTOFOCUS_QUEUE.length > 0
+		(AUTOFOCUS_USED && AUTOFOCUS_QUEUE.length > 0)
 	);
 }
 
@@ -269,6 +268,7 @@ export function hasControlledSyncs(): boolean {
  * never refocused during hydration; later updates are likewise ignored.
  */
 export function setAutoFocus(el: Element, value: unknown): void {
+	AUTOFOCUS_USED = true;
 	if ((el as any).$$afSeen !== undefined) return; // mount-only
 	(el as any).$$afSeen = true;
 	if (!value) return;
@@ -352,6 +352,7 @@ export function renderControlledState(el: Element): ControlledState | undefined 
 
 /** Full arming for controls that may accept IME text composition. */
 export function armControlled(el: Element): ControlledState {
+	TEXT_COMPOSITION_USED = true;
 	let ctrl = renderControlledState(el);
 	if (ctrl === undefined) ctrl = armControlledBase(el);
 	// Direct checked-only compiler sites use armControlledBase instead. Their
@@ -909,9 +910,10 @@ export function setDefaultValue(el: Element, value: unknown, initial?: boolean):
 			ctrl.dvv = value;
 			ctrl.formMultiple = multiple;
 			if (hydration !== null) return;
-			if (value != null)
+			if (value != null) {
+				SELECT_DEFAULT_USED = true;
 				queueControlledCommit(SELECT_DEFAULT_SYNCS, { el: el as HTMLSelectElement, value });
-			else if (changedMultiple)
+			} else if (changedMultiple)
 				projectSelectValue(el as HTMLSelectElement, multiple ? new Set<string>() : '', false);
 		}
 		return;
@@ -1353,7 +1355,7 @@ export function drainDevFormDiagnostics(target?: Element): void {
  * `value` then wins.
  */
 export function drainQueuedControlledSyncs(): void {
-	if (AUTOFOCUS_QUEUE.length > 0) {
+	if (AUTOFOCUS_USED && AUTOFOCUS_QUEUE.length > 0) {
 		const q = AUTOFOCUS_QUEUE;
 		AUTOFOCUS_QUEUE = [];
 		for (let i = 0; i < q.length; i++) {
@@ -1362,7 +1364,7 @@ export function drainQueuedControlledSyncs(): void {
 			if (q[i].isConnected) (q[i] as HTMLElement).focus();
 		}
 	}
-	if (SELECT_DEFAULT_SYNCS.length > 0) {
+	if (SELECT_DEFAULT_USED && SELECT_DEFAULT_SYNCS.length > 0) {
 		const q = SELECT_DEFAULT_SYNCS;
 		SELECT_DEFAULT_SYNCS = [];
 		for (let i = 0; i < q.length; i++) {
@@ -1378,7 +1380,7 @@ export function drainQueuedControlledSyncs(): void {
 			if (sv !== null) projectSelectValue(sel, sv, true);
 		}
 	}
-	if (SELECT_SYNCS.length > 0) {
+	if (SELECT_RESTORE && SELECT_SYNCS.length > 0) {
 		const q = SELECT_SYNCS;
 		SELECT_SYNCS = [];
 		for (let i = 0; i < q.length; i++) {
@@ -1530,85 +1532,96 @@ export function maybeEnqueueRestore(
 		if (delivery !== undefined) duringFlush = delivery < 0;
 	}
 	const ctrl = t.$$ctrl as ControlledState;
-	if (event.type === 'input' && ctrl.compositionEndTask !== undefined) {
+	if (TEXT_COMPOSITION_USED && event.type === 'input' && ctrl.compositionEndTask !== undefined) {
 		const inputEvent = event as InputEvent;
 		const inputType = inputEvent.inputType;
 		const composingInput =
 			inputEvent.isComposing === true ||
 			inputType === 'insertCompositionText' ||
 			inputType === 'deleteCompositionText';
-		if (composingInput) {
-			if (ctrl.compositionEndTask !== null) {
-				clearHostTimeout(ctrl.compositionEndTask);
-				ctrl.compositionEndTask = null;
-			}
-			if (!ctrl.composing) t.addEventListener('blur', onCtrlCompositionEnd);
-			ctrl.composing = true;
-		} else if (ctrl.composing && typeof inputEvent.isComposing === 'boolean') {
-			if (ctrl.compositionEndTask !== null) {
-				clearHostTimeout(ctrl.compositionEndTask);
-				ctrl.compositionEndTask = null;
-			}
-			t.removeEventListener('blur', onCtrlCompositionEnd);
-			ctrl.composing = false;
+		if (composingInput || (ctrl.composing && typeof inputEvent.isComposing === 'boolean')) {
+			updateCompositionRestore(t, ctrl, composingInput);
 		}
 	}
 	// A checkable's click never arms — its `input`/`change` follow-ups do
 	// (see the RESTORE_EVENT_LIST comment: restoring after the click flush
 	// would revert the toggle before the native handlers run).
-	const checkable = t.localName === 'input' && (t.type === 'checkbox' || t.type === 'radio');
+	const checkable = CHECKED_RESTORE
+		? t.localName === 'input' && (t.type === 'checkbox' || t.type === 'radio')
+		: false;
 	if (event.type === 'click') {
-		if (checkable) {
-			// Mark the checkable whose ACTIVATION is in flight: the platform toggled
-			// `checked` before this click dispatch, and its `input`/`change` post-steps
-			// have not fired yet. A commit inside this window (a handler's flushSync —
-			// press-state machinery does this) must not reassert the still-uncommitted
-			// prop over the user's toggle: the checked binding switches to React's
-			// prop-diff semantics for the marked element (see setCheckedState).
-			if (ctrl.c !== -1) activationCheckable = t as Element;
-			// The platform dispatches click after pre-activation, then input/change.
-			// Remember that sequence so input does not restore before native change.
-			// The task fallback owns canceled activation and propagation starvation:
-			// after the browser finishes its post-click work, reassert the latest
-			// rendered state if delegated change did not complete the sequence.
-			t.$$checkableActivation = true;
-			setHostTimeout(() => {
-				if (t.$$checkableActivation === true) {
-					t.$$checkableActivation = false;
-					if (t === activationCheckable) activationCheckable = null;
-					restoreControlledElement(t);
-				}
-			}, 0);
-		}
+		if (CHECKED_RESTORE && checkable) enqueueCheckableClickRestore(t, ctrl);
 		return true;
 	}
 	// The activation's follow-up events have arrived — the write-guard window is over.
-	if (t === activationCheckable) activationCheckable = null;
-	if (event.type === 'input' && t.localName === 'select') {
-		// A native select pick dispatches `input` and then `change` in SEPARATE
-		// tasks (popup commit, keyboard typeahead), with microtask checkpoints
-		// between them. Octane exposes native onChange, so restoring here — or in
-		// a microtask — would revert the user's pick before its `change` handler
-		// can read it. Mark the pick in flight instead: the `change` dispatch
-		// owns the after-handlers restore (the generic path below), and the task
-		// fallback settles a sequence `change` never completes (a stopped
-		// propagation below the root, or a synthetic lone `input`).
-		t.$$selectPick = true;
-		setHostTimeout(() => {
-			if (t.$$selectPick === true) {
-				t.$$selectPick = false;
-				restoreControlledElement(t);
-			}
-		}, 0);
+	if (CHECKED_RESTORE && t === activationCheckable) activationCheckable = null;
+	if (SELECT_RESTORE && event.type === 'input' && t.localName === 'select') {
+		enqueueSelectPickRestore(t);
 		return true;
 	}
-	if (event.type === 'input' && checkable && t.$$checkableActivation === true) return true;
+	if (CHECKED_RESTORE && event.type === 'input' && checkable && t.$$checkableActivation === true)
+		return true;
 	if (event.type === 'change') {
-		if (checkable) t.$$checkableActivation = false;
-		if (t.localName === 'select') t.$$selectPick = false;
+		if (CHECKED_RESTORE && checkable) t.$$checkableActivation = false;
+		if (SELECT_RESTORE && t.localName === 'select') t.$$selectPick = false;
 	}
 	const index = pendingRestores.indexOf(t);
 	if (index === -1) pendingRestores.push(t, duringFlush);
 	else pendingRestores[index + 1] = duringFlush;
 	return true;
+}
+
+function updateCompositionRestore(t: any, ctrl: ControlledState, composingInput: boolean): void {
+	if (ctrl.compositionEndTask !== null) {
+		clearHostTimeout(ctrl.compositionEndTask);
+		ctrl.compositionEndTask = null;
+	}
+	if (composingInput) {
+		if (!ctrl.composing) t.addEventListener('blur', onCtrlCompositionEnd);
+		ctrl.composing = true;
+	} else {
+		t.removeEventListener('blur', onCtrlCompositionEnd);
+		ctrl.composing = false;
+	}
+}
+
+function enqueueCheckableClickRestore(t: any, ctrl: ControlledState): void {
+	// Mark the checkable whose ACTIVATION is in flight: the platform toggled
+	// `checked` before this click dispatch, and its `input`/`change` post-steps
+	// have not fired yet. A commit inside this window (a handler's flushSync —
+	// press-state machinery does this) must not reassert the still-uncommitted
+	// prop over the user's toggle: the checked binding switches to React's
+	// prop-diff semantics for the marked element (see setCheckedState).
+	if (ctrl.c !== -1) activationCheckable = t as Element;
+	// The platform dispatches click after pre-activation, then input/change.
+	// Remember that sequence so input does not restore before native change.
+	// The task fallback owns canceled activation and propagation starvation:
+	// after the browser finishes its post-click work, reassert the latest
+	// rendered state if delegated change did not complete the sequence.
+	t.$$checkableActivation = true;
+	setHostTimeout(() => {
+		if (t.$$checkableActivation === true) {
+			t.$$checkableActivation = false;
+			if (t === activationCheckable) activationCheckable = null;
+			restoreControlledElement(t);
+		}
+	}, 0);
+}
+
+function enqueueSelectPickRestore(t: any): void {
+	// A native select pick dispatches `input` and then `change` in SEPARATE
+	// tasks (popup commit, keyboard typeahead), with microtask checkpoints
+	// between them. Octane exposes native onChange, so restoring here — or in
+	// a microtask — would revert the user's pick before its `change` handler
+	// can read it. Mark the pick in flight instead: the `change` dispatch
+	// owns the after-handlers restore (the generic path below), and the task
+	// fallback settles a sequence `change` never completes (a stopped
+	// propagation below the root, or a synthetic lone `input`).
+	t.$$selectPick = true;
+	setHostTimeout(() => {
+		if (t.$$selectPick === true) {
+			t.$$selectPick = false;
+			restoreControlledElement(t);
+		}
+	}, 0);
 }

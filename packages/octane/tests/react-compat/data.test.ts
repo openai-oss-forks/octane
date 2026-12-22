@@ -142,6 +142,29 @@ describe('octane/data/octane writes in a transition', () => {
 });
 
 describe('one store across a ReactCompat boundary', () => {
+	const titles = (container: Element) =>
+		Array.from(container.querySelectorAll('output'), (output) => output.textContent);
+
+	it('shows pending, a failed refresh and recovery in both paused readers without a provider', async () => {
+		const transport = vi.fn(createServer().transport).mockRejectedValueOnce(new Error('offline'));
+		const store = createDataStore({ transport });
+		const handle = store.read(todos);
+		let mounted!: ReturnType<typeof mount>;
+		await run(() => {
+			mounted = mount(SharedTitles, { store, active: null });
+			dispose.push(() => mounted.unmount());
+		});
+		expect(titles(mounted.container)).toEqual(['pending', 'pending']);
+		expect(transport).not.toHaveBeenCalled();
+
+		await run(() => handle.refresh());
+		expect(titles(mounted.container)).toEqual(['offline', 'offline']);
+		await run(() => handle.refresh());
+		expect(titles(mounted.container)).toEqual(['Tides', 'Tides']);
+		await run(() => store.retire());
+		expect(titles(mounted.container)).toEqual(['pending', 'pending']);
+	});
+
 	it.each(['Octane', 'React'] as const)(
 		'shows a cached title in both renderers while paused and refreshes both when %s resumes',
 		async (active) => {
@@ -154,14 +177,12 @@ describe('one store across a ReactCompat boundary', () => {
 				mounted = mount(SharedTitles, { store, active: null });
 				dispose.push(() => mounted.unmount());
 			});
-			const titles = () =>
-				Array.from(mounted.container.querySelectorAll('output'), (output) => output.textContent);
-			expect(titles()).toEqual(['Saved', 'Saved']);
+			expect(titles(mounted.container)).toEqual(['Saved', 'Saved']);
 			expect(server.log).toEqual([]);
 
 			await run(() => mounted.update(SharedTitles, { store, active }));
 			await settle();
-			expect(titles()).toEqual(['Tides', 'Tides']);
+			expect(titles(mounted.container)).toEqual(['Tides', 'Tides']);
 			expect(server.log).toEqual(['list']);
 		},
 	);
@@ -311,7 +332,6 @@ describe('replicas of one owner', () => {
 			const channel = new MessageChannel();
 			owner.connect(channel.port1);
 			const store = createReplica(channel.port2, {
-				transport: () => Promise.reject(new Error('this tab did not share its owner')),
 				contracts: [todos, setDone],
 			});
 			dispose.push(() => {
@@ -353,7 +373,6 @@ describe('replicas of one owner', () => {
 		const channel = new MessageChannel();
 		owner.connect(channel.port1);
 		const store = createReplica(channel.port2, {
-			transport: () => Promise.reject(new Error('this tab did not share its owner')),
 			contracts: [todos, setDone],
 		});
 		dispose.push(() => {
@@ -372,14 +391,18 @@ describe('replicas of one owner', () => {
 		});
 		expect(view.container.querySelectorAll('[data-octane-toggle]')).toHaveLength(1);
 
-		await run(() => document.dispatchEvent(new Event('freeze')));
+		await run(() => {
+			document.dispatchEvent(new Event('freeze'));
+		});
 		await settle();
 		// Reads show nothing new: a snapshot reader shows it is waiting, and a suspending reader
 		// waits for the account instead of rendering without a value.
 		expect(text(view.container, '[data-octane-done]')).toBe('…');
 		expect(view.container.querySelector('[data-octane-error]')).toBeNull();
 
-		await run(() => document.dispatchEvent(new Event('resume')));
+		await run(() => {
+			document.dispatchEvent(new Event('resume'));
+		});
 		await vi.waitFor(async () => {
 			await settle();
 			expect(view.container.querySelectorAll('[data-octane-toggle]')).toHaveLength(1);

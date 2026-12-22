@@ -45,6 +45,7 @@ export const WRITERS = new Map(
 		dropHydrateIdCount: 'commit',
 		placeKeptIsland: 'commit',
 		commitTextValue: 'commit',
+		writeComparedText: 'commit',
 		adoptCheckedness: 'commit',
 		placeMarker: 'commit',
 		placeAtCommit: 'commit',
@@ -98,6 +99,7 @@ export const WRITERS = new Map(
 		releaseHiddenText: 'primitive',
 		insertPrecedenced: 'primitive',
 		applyResourceAttrs: 'primitive',
+		placeDeoptChildren: 'primitive',
 		// fresh
 		renderReturnedValue: 'fresh',
 		fragmentTemplate: 'fresh',
@@ -115,6 +117,7 @@ export const WRITERS = new Map(
 		evacuateInterleavedPortalRanges: 'fresh',
 		renderPortalStateCore: 'fresh',
 		componentSlotImpl: 'fresh',
+		deferSingleRootSlot: 'fresh',
 		renderFrontierBlock: 'fresh',
 		clearChildContent: 'fresh',
 		hostComponent: 'fresh',
@@ -125,6 +128,7 @@ export const WRITERS = new Map(
 		hostStringTagBody: 'fresh',
 		replaceHostTagChildren: 'fresh',
 		renderPreparedChildList: 'fresh',
+		sweepAdoptedLeftovers: 'fresh',
 		childSlot: 'fresh',
 		insertSlotText: 'fresh',
 		removeOnlyChildText: 'fresh',
@@ -145,6 +149,7 @@ export const WRITERS = new Map(
 		makeRoot: 'fresh',
 		adoptHydrateWrapper: 'fresh',
 		createHydrateSlot: 'fresh',
+		hydrateBoundaryRange: 'fresh',
 		adoptText: 'fresh',
 		stylesheetLink: 'fresh',
 		asyncScript: 'fresh',
@@ -160,13 +165,14 @@ export const WRITERS = new Map(
 		hydrateRootWithOutputHandler: 'hydration',
 		// unmount
 		disposeReturnSlot: 'unmount',
+		teardownPlainHydrateRange: 'unmount',
 		unmountBlockInner: 'unmount',
 		// native
 		vtInjectScopeStyle: 'native',
 		vtSyncScopeMarker: 'commit',
 		vtApplyStyles: 'native',
 		vtRevertNames: 'native',
-		restoreFocusSelection: 'native',
+		refocusMovedElement: 'native',
 		restoreScrollAncestors: 'native',
 		vtFinalizeGroup: 'native',
 		clearHmrRange: 'fresh',
@@ -319,6 +325,14 @@ export const AUDITED_FRESH = new Map(
 		'lists.ts:forBlockImpl:write:data:end.data': [
 			1,
 			'ownEnd identifies the compiler-owned placeholder; freshSlotEnd redirects a committed parent',
+		],
+		'templates.ts:parseTemplate:write:innerHTML:t.innerHTML': [
+			2,
+			't is the detached module-level SHARED_TEMPLATE element, never connected to document',
+		],
+		'templates.ts:parseTemplate:call:removeChild:t.content.removeChild': [
+			2,
+			't.content is the detached DocumentFragment of SHARED_TEMPLATE, never connected to document',
 		],
 	}),
 );

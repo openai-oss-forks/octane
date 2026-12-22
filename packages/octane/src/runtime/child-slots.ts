@@ -33,16 +33,33 @@ import {
 	type PresentationHydrationDriver,
 	PRESENTATION_HYDRATION_DRIVER,
 	ensureHydrationChildSlots,
-	SIGNAL_BINDINGS_ENABLED,
+	ensureHydrationSlots,
 	MEMO_BAIL,
 	HOST_BODY,
 	HOST_RECONCILE,
 	HOST_ADOPTS,
 	HOST_LAND_PAIR,
 	HOST_UNCHANGED,
-	ELEMENT_DESCRIPTORS,
 	ROOT_RENDER_ROLLBACK,
+	TRANSITION_ROOT_DRIVER,
+	SLICE_ACTIVE,
+	bagRecord,
+	installKeyedReconciler,
 } from './drivers.js';
+import {
+	CHILD_SLOTS_USED,
+	enableChildSlots,
+	SIGNAL_BINDINGS_ENABLED,
+	ELEMENT_DESCRIPTORS,
+	DESCRIPTOR_HOSTS_USED,
+	KEYED_LISTS_USED,
+	MAP_SLOTS_USED,
+	enableMapSlots,
+	ROOT_SIGNAL_OPTIONS,
+	CONTEXT_USED,
+	DANGER_HTML_EVER_ACTIVE,
+} from '../capability-flags.js';
+import { installFocusPreservation } from '../focus-flag.js';
 import {
 	type SignalInstanceKey,
 	RENDERER_INVOCATION_SITE,
@@ -52,7 +69,12 @@ import {
 } from './signal-owners.js';
 import { journalRootProperty, isCreatedInRootRender } from './engine.js';
 import { type TrackedThenable, useThenable } from './use.js';
-import { CONTEXT_CHILD, type Context, promoteMemoAncestry } from './context.js';
+import {
+	CONTEXT_CHILD,
+	CONTEXT_DEPENDENCIES,
+	type Context,
+	promoteMemoAncestry,
+} from './context.js';
 import { KEPT_TEXT_CONTENT, clearKeptTextContent, CURSOR } from './hydration.js';
 import { isBlockOpen } from '../stream-protocol.js';
 import { PORTAL_CHILD } from './portals.js';
@@ -77,6 +99,7 @@ import {
 	HTML_NS,
 	isHostElementOfType,
 	deoptChildNamespace,
+	lookupGetter,
 } from './host-props.js';
 import {
 	activityDescriptorDispatch,
@@ -108,7 +131,6 @@ import {
 } from './deopt.js';
 import {
 	BAG_SIZE,
-	bagRecord,
 	slotNext,
 	slotFrontier,
 	queueFrontier,
@@ -117,6 +139,7 @@ import {
 	atCommit,
 	placeHydratedText,
 	queueRootDeletion,
+	setSlotBound,
 	journalBag,
 } from './commit.js';
 import { getFirstChild, getNextSibling, rejectTextareaChild } from './templates.js';
@@ -342,7 +365,8 @@ export function mapSlot(
 			Object.getPrototypeOf(receiver) !== Array.prototype ||
 			hasOwnProp.call(receiver, 'constructor') ||
 			Object.getOwnPropertyDescriptor(Array.prototype, 'constructor')?.value !== Array ||
-			Object.getOwnPropertyDescriptor(Array, Symbol.species)?.get !== NATIVE_ARRAY_SPECIES_GETTER
+			Object.getOwnPropertyDescriptor(Array, Symbol.species)?.get !== NATIVE_ARRAY_SPECIES_GETTER ||
+			lookupGetter === undefined
 		) {
 			return false;
 		}
@@ -351,18 +375,19 @@ export function mapSlot(
 		if (accessor === undefined || accessor.length !== length) {
 			let found = false;
 			for (let index = 0; index < length; index++) {
-				const descriptor = Object.getOwnPropertyDescriptor(receiver, index);
-				if (descriptor === undefined || descriptor.get !== undefined) {
+				if (!hasOwnProp.call(receiver, index) || lookupGetter.call(receiver, index) !== undefined) {
 					found = true;
 					break;
 				}
 			}
 			accessor = { length, accessor: found };
 			NATIVE_ARRAY_ACCESSORS.set(receiver, accessor);
-		}
-		if (accessor.accessor) return false;
-		for (let index = 0; index < length; index++) {
-			if (!(index in receiver)) return false;
+			if (found) return false;
+		} else {
+			if (accessor.accessor) return false;
+			for (let index = 0; index < length; index++) {
+				if (!(index in receiver)) return false;
+			}
 		}
 		return true;
 	}
@@ -381,6 +406,11 @@ export function mapSlot(
 	if (process.env.NODE_ENV !== 'production' && ((flags ?? 0) & 64) !== 0 && items?.length > 0)
 		warnMissingListKey((scopeOrItems as Scope).block);
 	if (ownEnd === 1) ownEnd = true;
+	if (!KEYED_LISTS_USED) {
+		installKeyedReconciler();
+		installFocusPreservation();
+	}
+	if (!MAP_SLOTS_USED) enableMapSlots();
 	if (native === true) {
 		const previous = ((scopeOrItems as Scope).slots[slotOrMethod] as ChildSlot | undefined)
 			?.forSlot;
@@ -491,7 +521,10 @@ export function bindingChildSlot(
 		// Signal children reach this slot too (bindSignalChild): only the driver
 		// names the range validator, so that client-only bundles drop it.
 		const driver: PresentationHydrationDriver = PRESENTATION_HYDRATION_DRIVER!;
-		const start = (hydrating ? CURSOR?.resolveOpen(anchor ?? null, domParent) : null) ?? null;
+		const start =
+			hydrating && CURSOR !== null
+				? ensureHydrationSlots().resolveOpen(CURSOR, anchor ?? null, domParent)
+				: null;
 		const range = driver.presentationRange(frame, start, marker, 'slot');
 		if (
 			value == null
@@ -571,7 +604,7 @@ export function childSlot(
 		ROOT_RENDER_TRANSACTION !== null &&
 		parentScope.block.createdStamp !== ROOT_RENDER_TRANSACTION.createdStamp
 	) {
-		const end = freshSlotEnd(parentScope.block, domParent, anchor);
+		const end = freshSlotEnd(parentScope, slotKey, domParent, anchor);
 		if (end !== null) {
 			try {
 				childSlot(
@@ -650,7 +683,7 @@ export function childSlot(
 	) {
 		throw new Error(formatClientError(26, (domParent as Element).localName));
 	}
-	if (dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
+	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
 	// React 19 treats Contexts and thenables as renderable Usable nodes. Resolve
@@ -658,7 +691,7 @@ export function childSlot(
 	// such as Promise<Context<T>> while preserving the normal Suspense route for
 	// a pending thenable and the normal context dependency tracking for Context.
 	while (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-		if (CONTEXT_CHILD && (value as any).$$kind === CONTEXT_TAG) {
+		if (CONTEXT_USED && CONTEXT_CHILD && (value as any).$$kind === CONTEXT_TAG) {
 			value = CONTEXT_CHILD(value as Context<unknown>);
 			continue;
 		}
@@ -705,7 +738,7 @@ export function childSlot(
 	if (iterable !== null) value = iterable;
 	const preparedList =
 		compiledMapBody !== undefined
-			? { items: value as any[], keys: null }
+			? { items: value as any[], keys: null, keyed: true }
 			: prepareDeoptList(value, false, includeKeyedSingle, elementType);
 	// A LONE PURE-HOST descriptor (host/text-only subtree — no components, no
 	// portals, no render functions). Computed once per call: the slot init below
@@ -810,7 +843,7 @@ export function childSlot(
 		} else if (returned) {
 			start = parentBlock.startMarker as Comment;
 			end = parentBlock.endMarker as Comment;
-			adoptedRange = hydration !== null;
+			if (hydrating && hydration !== null) adoptedRange = true;
 		} else if (hydration !== null && isBlockOpen(anchor ?? null)) {
 			start = anchor as Comment;
 			// Hydration (nested hole): the anchor resolved via child/sibling to the
@@ -888,6 +921,7 @@ export function childSlot(
 				placeAtCommit(domParent, end, anchor ?? null);
 			} else domParent.insertBefore(end, anchor ?? null);
 		}
+		if (!CHILD_SLOTS_USED) enableChildSlots();
 		state = {
 			__kind: 'childSlot',
 			start,
@@ -921,7 +955,7 @@ export function childSlot(
 			adoptedRange = true;
 		} else hydratingUpdate = true;
 	}
-	if (adoptedRange)
+	if (hydrating && adoptedRange)
 		rebuild = ensureHydrationChildSlots().claimRange(
 			hydration!,
 			parentScope,
@@ -980,7 +1014,7 @@ export function childSlot(
 			pending.out.push(DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(host!, null) : null, host, host);
 			pending.follows = true;
 			if (sharesBlockBoundary(parentBlock, host, host))
-				pending.bound = [parentBlock, host, host, start, end];
+				setSlotBound(pending, parentBlock, host, host, start, end);
 			state.hostNode = null;
 			domParent = frag;
 		} else if (
@@ -1016,9 +1050,10 @@ export function childSlot(
 		// A hydrating update builds a list that replaces other content, or one an
 		// earlier hydrating update built, on the client.
 		if (
-			rebuild ||
-			(hydratingUpdate &&
-				(state.forSlot === null || ensureHydrationChildSlots().buildsList(hydration!, state)))
+			hydrating &&
+			(rebuild ||
+				(hydratingUpdate &&
+					(state.forSlot === null || ensureHydrationChildSlots().buildsList(hydration!, state))))
 		) {
 			// Mount each item rather than look for server items that are not there.
 			const slot = state;
@@ -1050,8 +1085,8 @@ export function childSlot(
 			mappedFallbackBody,
 		);
 		// Past the list's adopted range, as after a component's (below).
-		if (hydration !== null && !state.borrowed && state.end !== null)
-			hydration.parkPast(state.end, parentScope);
+		if (hydrating && hydration !== null && !state.borrowed && state.end !== null)
+			ensureHydrationSlots().parkPast(hydration, state.end, parentScope);
 		return;
 	}
 	// Value is NOT an array — if we were in array mode, tear the list down first.
@@ -1065,7 +1100,7 @@ export function childSlot(
 	// or the nested upgrade branch takes it over for host-with-components).
 	// Multiple or incompatible leftover raw children can't be adopted by a
 	// single-value slot — sweep them so the fresh mount starts clean.
-	if (upgradeArmed && state.hostNode === null && state.block === null) {
+	if (DESCRIPTOR_HOSTS_USED && upgradeArmed && state.hostNode === null && state.block === null) {
 		const first = getFirstChild(domParent);
 		if (
 			first !== null &&
@@ -1255,9 +1290,11 @@ export function childSlot(
 			const wasImplicitlyArmed = state.block.$$implicitBail;
 			if (taggedChildren && !wasImplicitlyArmed) {
 				// The slot previously hosted an arbitrary render function. Arm before
-				// rendering the tagged body so its context reads stamp this block.
+				// rendering the tagged body so its context reads stamp this block, and
+				// collect the reads its retained subtree already made.
 				state.block.$$implicitBail = true;
-				if (!state.block.memoInChain) promoteMemoAncestry(state.block);
+				if (CONTEXT_USED && !state.block.memoInChain) promoteMemoAncestry(state.block);
+				if (CONTEXT_DEPENDENCIES) CONTEXT_DEPENDENCIES.restampSubtree(state.block);
 			}
 			if (
 				wasImplicitlyArmed &&
@@ -1296,7 +1333,12 @@ export function childSlot(
 				return;
 			if (state.block.props !== props) journalRootProperty(state.block, 'props', state.block.props);
 			state.block.props = props;
-			renderBlock(state.block);
+			if (
+				!TRANSITION_ROOT_DRIVER ||
+				!SLICE_ACTIVE ||
+				!TRANSITION_ROOT_DRIVER.deferIfYielded(state.block)
+			)
+				renderBlock(state.block);
 			return;
 		}
 		let signalInstanceKey: SignalInstanceKey | undefined;
@@ -1314,6 +1356,7 @@ export function childSlot(
 			};
 		}
 		const retryLocation =
+			!(ROOT_SUSPENSE && (signalDocumentEnabled || ROOT_SIGNAL_OPTIONS)) ||
 			(state.block === null && state.hostNode === null && state.text === null) ||
 			parentBlock.idState.renderOwner?.signalOwner === undefined
 				? undefined
@@ -1377,7 +1420,10 @@ export function childSlot(
 		}
 		// An upgraded host's component child that adopted nothing above replaces
 		// the host's raw children the same way.
-		if ((rootShapeChanged || upgradeArmed) && usesFrontier(parentBlock, domParent)) {
+		if (
+			(rootShapeChanged || (DESCRIPTOR_HOSTS_USED && upgradeArmed)) &&
+			usesFrontier(parentBlock, domParent)
+		) {
 			// The incoming Block renders in the slot's fragment, between a pair of
 			// its own, and lands where the outgoing content stands at commit.
 			const owned = state.ownerHost !== null || (state.borrowed && state.start === null);
@@ -1439,7 +1485,7 @@ export function childSlot(
 				state.end = block.endMarker as Comment;
 				block.exclusiveMarkers = true;
 				pending.out.push(null, oldStart, oldStart, null, oldEnd, oldEnd);
-				pending.bound = [parentBlock, oldStart, oldEnd, state.start, state.end];
+				setSlotBound(pending, parentBlock, oldStart, oldEnd, state.start, state.end);
 			} else if (state.start === null && state.ownerHost === null && !state.borrowed) {
 				state.start = block.startMarker as Comment;
 			}
@@ -1502,20 +1548,24 @@ export function childSlot(
 			b.memoInChain = true;
 		}
 		state.block = b;
-		if (hydratingUpdate) {
-			hydration!.renderUpdate(b);
-		} else if (adoptedRange && !passthroughOwner && hostBody === null) {
+		if (hydrating && hydratingUpdate) {
+			ensureHydrationSlots().renderUpdate(hydration!, b);
+		} else if (hydrating && adoptedRange && !passthroughOwner && hostBody === null) {
 			// The server may have rendered more in the range, for another value.
 			// (claimRange already settled a host's.)
-			hydration!.renderClaimed(b, parentScope, slotKey);
-		} else {
+			ensureHydrationSlots().renderClaimed(hydration!, b, parentScope, slotKey);
+		} else if (
+			!TRANSITION_ROOT_DRIVER ||
+			!SLICE_ACTIVE ||
+			!TRANSITION_ROOT_DRIVER.deferIfYielded(b)
+		) {
 			renderBlock(b);
 		}
 		// Advance the cursor past this child's adopted range so a following sibling
 		// hole adopts the right node (mirrors componentSlot's post-render advance).
 		// (Hydration always adopts a marker pair, so `state.end` is non-null here.)
-		if (hydration !== null && !state.borrowed && state.end !== null) {
-			hydration.parkPast(state.end, parentScope);
+		if (hydrating && hydration !== null && !state.borrowed && state.end !== null) {
+			ensureHydrationSlots().parkPast(hydration, state.end, parentScope);
 		}
 		return;
 	}
@@ -1525,7 +1575,7 @@ export function childSlot(
 	// Swapped away from a component OR a pure-host de-opt node → tear it down first.
 	if (state.block !== null || state.hostNode !== null) clearChildContent(state);
 	const str = coerceChildText(value);
-	if (adoptedRange)
+	if (hydrating && adoptedRange)
 		ensureHydrationChildSlots().settleTextRange(hydration!, parentScope, slotKey, state, str);
 	if (str === '') {
 		// `null` / `undefined` / `false` / `true` / `''` render NOTHING — not even
@@ -1603,7 +1653,7 @@ export function textSlot(
 	ownEnd?: boolean,
 	compactable?: boolean,
 ): void {
-	if (dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
+	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
 	const vt = typeof value;
 	if (vt === 'object' || vt === 'function') {
 		childSlot(parentScope, slotKey, domParent, value, anchor, ownEnd, undefined, compactable);
@@ -1739,7 +1789,7 @@ export function bagHole(
 ): any[] | null {
 	if (
 		value === prev &&
-		always !== true &&
+		(always !== true || !DANGER_HTML_EVER_ACTIVE) &&
 		(next === null ? bag.$ <= BAG_SIZE : next[cell] === bag) &&
 		(value === null || (typeof value !== 'object' && typeof value !== 'function'))
 	)
@@ -1777,7 +1827,7 @@ export function bagChildHole(
 ): any[] | null {
 	if (
 		value === prev &&
-		always !== true &&
+		(always !== true || !DANGER_HTML_EVER_ACTIVE) &&
 		(next === null ? bag.$ <= BAG_SIZE : next[cell] === bag) &&
 		(value === null || (typeof value !== 'object' && typeof value !== 'function'))
 	)
@@ -1813,7 +1863,7 @@ function recordHole(
 		if (next[cell + 1] !== bag) text = next[cell + 1];
 	}
 	if (
-		always !== true &&
+		(always !== true || !DANGER_HTML_EVER_ACTIVE) &&
 		(value === null || (typeof value !== 'object' && typeof value !== 'function'))
 	) {
 		if (value === last) return next;
@@ -1897,7 +1947,7 @@ export function childTextHole(
 	) {
 		throw new Error(formatClientError(26, (domParent as Element).localName));
 	}
-	if (dangerouslySetInnerHTMLOwnsChild(domParent, value)) return null;
+	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return null;
 	let vt = typeof value;
 	const state = parentScope.slots[slotKey] as ChildSlot | undefined;
 	// A <textarea>'s children are text (see textareaText); a `children` prop from
@@ -1930,22 +1980,22 @@ export function childTextHole(
 					: String(value);
 		if (str === '') {
 			if (cachedNode === null) {
-				const hydration = hydrating ? CURSOR : null;
-				if (hydration === null) {
-					if (KEPT_TEXT_CONTENT !== null)
-						clearKeptText(KEPT_TEXT_CONTENT, parentScope.block, domParent);
-					return null;
+				if (hydrating && CURSOR !== null) {
+					const hydration = CURSOR;
+					// React treats a host whose child is a string or number as text content.
+					const childHydration = ensureHydrationChildSlots();
+					if ((vt === 'string' || vt === 'number') && childHydration.keepsServerContent(domParent))
+						return null;
+					return childHydration.hempty(
+						hydration,
+						domParent,
+						vt === 'string',
+						siteLoc(parentScope, slotKey),
+					);
 				}
-				// React treats a host whose child is a string or number as text content.
-				const childHydration = ensureHydrationChildSlots();
-				if ((vt === 'string' || vt === 'number') && childHydration.keepsServerContent(domParent))
-					return null;
-				return childHydration.hempty(
-					hydration,
-					domParent,
-					vt === 'string',
-					siteLoc(parentScope, slotKey),
-				);
+				if (KEPT_TEXT_CONTENT !== null)
+					clearKeptText(KEPT_TEXT_CONTENT, parentScope.block, domParent);
+				return null;
 			}
 			removeOnlyChildText(parentScope.block, domParent, cachedNode);
 			return null;
@@ -1954,25 +2004,24 @@ export function childTextHole(
 			renderText(parentScope.block, cachedNode, str);
 			return cachedNode;
 		}
-		const hydration = hydrating ? CURSOR : null;
-		if (hydration === null) {
-			if (KEPT_TEXT_CONTENT !== null)
-				clearKeptText(KEPT_TEXT_CONTENT, parentScope.block, domParent);
-			const tn = document.createTextNode(str);
-			const transaction = ROOT_RENDER_TRANSACTION;
-			// A Block this render created builds fresh DOM: skip the frontier test.
-			const parent =
-				transaction !== null &&
-				(parentScope.block.createdStamp !== transaction.createdStamp ||
-					transaction.retainedCreated !== null) &&
-				usesFrontier(parentScope.block, domParent)
-					? queueFrontier(parentScope.block, domParent, null)
-					: domParent;
-			parent.appendChild(tn);
-			return tn;
+		if (hydrating && CURSOR !== null) {
+			const hydration = CURSOR;
+			if (ensureHydrationChildSlots().keepsServerContent(domParent)) return null;
+			return hydration.htext(domParent, str, siteLoc(parentScope, slotKey));
 		}
-		if (ensureHydrationChildSlots().keepsServerContent(domParent)) return null;
-		return hydration.htext(domParent, str, siteLoc(parentScope, slotKey));
+		if (KEPT_TEXT_CONTENT !== null) clearKeptText(KEPT_TEXT_CONTENT, parentScope.block, domParent);
+		const tn = document.createTextNode(str);
+		const transaction = ROOT_RENDER_TRANSACTION;
+		// A Block this render created builds fresh DOM: skip the frontier test.
+		const parent =
+			transaction !== null &&
+			(parentScope.block.createdStamp !== transaction.createdStamp ||
+				transaction.retainedCreated !== null) &&
+			usesFrontier(parentScope.block, domParent)
+				? queueFrontier(parentScope.block, domParent, null)
+				: domParent;
+		parent.appendChild(tn);
+		return tn;
 	}
 	// Object/function value (or already in slot mode, or text the server framed
 	// slot content around on its first hydrating render): hand off to childSlot in

@@ -65,6 +65,39 @@ renderer through [compiled DOM bindings](./deferred-hydration.md#compiled-presen
 This updates declared properties on matching existing SSR nodes; structural
 rendering and application event ownership remain separate.
 
+### Share data within one server render
+
+Wrap a loader once at module scope. Two components that call `use(getProduct(id))`
+for the same ID during a render share one promise, even when Suspense retries.
+
+```tsx
+import { cache, use } from 'octane';
+import { loadProduct } from './products';
+
+const getProduct = cache(loadProduct);
+
+function Title({ id }: { id: string }) @{
+	const product = use(getProduct(id));
+	<h1>{product.title}</h1>
+}
+```
+
+Read hooks in the component, not inside the cached function. For example,
+pass `use(Theme)` as an argument to a cached formatter. A cache hit skips the
+function body, so reading context or a store there could reuse another
+component's value.
+
+Each string, static, prerender or streaming call owns a separate cache. Octane
+keys results by the original function and arguments, comparing objects by
+identity. The cache ends when rendering finishes, fails or is cancelled. It
+does not seed the client cache.
+
+In runtimes with `AsyncLocalStorage` (global or available through Node's
+`process.getBuiltinModule`), a loader can call another cached function after
+an `await` and still use the same request. Elsewhere, start shared reads before
+the first `await`. Calls after it run uncached rather than risk reading data
+from a different request.
+
 ### Stream data with signals
 
 Use `query$` from `octane/signals` for data that the page needs. Read it with
@@ -795,6 +828,38 @@ import { saveName } from 'server';
 
 Only named imports/exports are supported. Arguments and results use devalue, so
 Dates, Maps, Sets, `undefined`, and cyclic values survive the round trip.
+
+On the server a component's call runs in the same process, and `use()` seeds its
+result into the page, so hydration uses it without calling the server. A promise
+derived from the call with `then`, `catch` or `finally` is seeded the same way;
+one built by `Promise.all` or an async function is seeded as JSON, as any other
+promise is. An export that takes a `ServerCallContext` returns plain data to the
+browser, so server rendering fails on a result the browser could not receive,
+such as a `Map` or a `BigInt`, or on a stream, which hydration cannot read back.
+
+Another module calls a file's server functions by importing the file with a
+`?server` query. It receives every export of the `module server` block and none
+of the component, so a route's loader module can call them before the
+component's chunk loads:
+
+```ts
+// src/routes/thread.route.ts
+import { getThread } from './thread.tsrx?server';
+```
+
+The browser gets the same RPC stubs, under the same ids, as the file's own
+`import … from 'server'`. On the server the import re-exports the plain
+module's functions, so the block still evaluates once.
+
+TypeScript can't resolve a query, so the Vite and Rspack plugins write
+`src/serverImports.gen.d.ts`, which types each `?server` import under `src` with
+the block's functions as the file's own `import … from 'server'` sees them.
+`?octane-worker` imports get `src/workerImports.gen.d.ts` the same way.
+Commit it, so a typecheck that runs before any build reads it. It declares one
+ambient module per imported file name, such as `'*/thread.tsrx?server'`, so two
+imported files that share a name can't both be typed: neither is, and the build
+warns until one is renamed. An alias such as `@/routes/thread.tsrx?server` is
+declared by its exact name and resolves through your tsconfig `paths`.
 
 ### Serving `octane/data` through a server function
 

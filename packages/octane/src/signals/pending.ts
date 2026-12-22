@@ -10,6 +10,7 @@ import type {
 } from './graph.js';
 import {
 	REACTIVE_DIRTY,
+	REACTIVE_HAS_PENDING,
 	REACTIVE_MUTABLE,
 	REACTIVE_PENDING,
 	REACTIVE_SCOPED_STATIC,
@@ -174,13 +175,28 @@ class PendingSource implements NativeReadSource {
 	}
 }
 
+function getPending(node: ScopedNode): PendingSlot | undefined {
+	return graph.ScopedNode.pendingSlotOf(node) as PendingSlot | undefined;
+}
+
+function setPending(node: ScopedNode, slot: PendingSlot | undefined): void {
+	if (slot !== undefined) {
+		graph.ScopedNode.warmCold(node).pending = slot;
+		node.flags |= REACTIVE_HAS_PENDING;
+	} else {
+		const cold = graph.ScopedNode.coldOf(node);
+		if (cold !== undefined) cold.pending = undefined;
+		node.flags &= ~REACTIVE_HAS_PENDING;
+	}
+}
+
 function isShadow(node: ScopedNode): boolean {
-	const slot = node.pending as PendingSlot | undefined;
+	const slot = getPending(node);
 	return slot !== undefined && slot.shadow === node;
 }
 
 function canonical<T>(node: ScopedNode<T>): ScopedNode<T> {
-	const slot = node.pending as PendingSlot | undefined;
+	const slot = getPending(node);
 	return slot !== undefined && slot.shadow === node ? slot.node : node;
 }
 
@@ -208,7 +224,7 @@ function readsRepreparedWorld(): boolean {
 
 function createSlot(node: ScopedNode, batch: object): PendingSlot {
 	const slot = new PendingSlot(node, batch);
-	node.pending = slot;
+	setPending(node, slot);
 	if (live++ === 0) setPendingWorld(true);
 	pending!.host!.hold(batch, slot);
 	return slot;
@@ -223,10 +239,10 @@ function fork(slot: PendingSlot): ScopedNode {
 	if ((!registered && view === undefined) || owner.readBarrier)
 		throw new CandidateUnsupportedError(formatClientError(364));
 	const shadow = new graph.ScopedNode(owner, node.key, node.kind);
-	shadow.pending = slot;
-	shadow.state = node.state;
+	setPending(shadow, slot);
+	graph.setNodeState(shadow, graph.getNodeState(node));
 	shadow.last = node.last;
-	shadow.lastState = node.lastState;
+	graph.setNodeLastState(shadow, graph.getNodeLastState(node));
 	shadow.hasLast = node.hasLast;
 	slot.shadow = shadow;
 	if (pendingForkDerived) {
@@ -293,7 +309,7 @@ function enlistDerived(start: ScopedNode, batch: object): void {
 	const visit = (node: ScopedNode): void => {
 		if (visited.has(node)) return;
 		visited.add(node);
-		const slot = node.pending as PendingSlot | undefined;
+		const slot = getPending(node);
 		if (slot === undefined) createSlot(node, batch);
 		else {
 			if (!sameRoot(slot.batch, batch)) host.entangle(slot.batch, batch);
@@ -338,7 +354,7 @@ function evaluateUpdater(batch: object, value: (previous: unknown) => unknown, p
 }
 
 function write(node: ScopedNode, value: unknown, batch: object): void {
-	let slot = node.pending as PendingSlot | undefined;
+	let slot = getPending(node);
 	const previous = graph.strictValue(graph.refreshNode(slot?.shadow ?? node), node.key);
 	// Functional updates apply in order on top of the pending value, and read
 	// the world of the batch that queued them.
@@ -361,7 +377,7 @@ function write(node: ScopedNode, value: unknown, batch: object): void {
 }
 
 function rebase(node: ScopedNode, value: unknown): void {
-	const slot = node.pending as PendingSlot;
+	const slot = getPending(node)!;
 	const shadow = slot.shadow!;
 	const previous = graph.strictValue(graph.refreshNode(shadow), node.key);
 	const next =
@@ -375,12 +391,12 @@ function rebase(node: ScopedNode, value: unknown): void {
 function resolve<T>(node: ScopedNode<T>): ScopedNode<T> {
 	if (world === null || (committedSignals !== 0 && !readsRepreparedWorld()) || graph.historical())
 		return node;
-	let slot = node.pending as PendingSlot | undefined;
+	let slot = getPending(node);
 	if (slot === undefined) {
 		if (!pendingForkDerived || node.kind === 'signal') return node;
 		// Evaluating a computation marks it pending when it reads pending state (leave).
 		graph.refreshNode(node);
-		slot = node.pending as PendingSlot | undefined;
+		slot = getPending(node);
 		if (slot === undefined) return node;
 	}
 	if (slot.shadow === node) return node;
@@ -400,7 +416,7 @@ function enter(node: ScopedNode): unknown {
 
 function enterDerived(node: ScopedNode): unknown {
 	const previous = world;
-	const slot = node.pending as PendingSlot | undefined;
+	const slot = getPending(node);
 	// A committed computation reads committed state, whoever reads it. A render's
 	// declaration view presents that render, so it keeps the reader's world.
 	world =
@@ -422,9 +438,9 @@ function leaveDerived(previous: unknown, node: ScopedNode): void {
 	// A computation that read pending state is pending in the same batch.
 	for (let link = node.deps; link !== undefined; link = link.nextDep) {
 		const dependency = link.dep as ScopedNode;
-		const slot = dependency.pending as PendingSlot | undefined;
+		const slot = getPending(dependency);
 		if (slot === undefined || slot.shadow === dependency) continue;
-		const own = node.pending as PendingSlot | undefined;
+		const own = getPending(node);
 		if (own === undefined) createSlot(node, slot.batch);
 		else if (!sameRoot(own.batch, slot.batch)) pending!.host!.entangle(own.batch, slot.batch);
 	}
@@ -432,7 +448,7 @@ function leaveDerived(previous: unknown, node: ScopedNode): void {
 
 function hides(node: ScopedNode): boolean {
 	if (world === null || (committedSignals !== 0 && !readsRepreparedWorld())) return false;
-	const slot = node.pending as PendingSlot | undefined;
+	const slot = getPending(node);
 	return slot !== undefined && slot.shadow !== node && !!sees(slot);
 }
 
@@ -447,7 +463,7 @@ function moveReaders(slot: PendingSlot): void {
 			// A shadow installing with this one already reads the committed node.
 			// Any other computes again; a view keeps reading the node.
 			if (!isShadow(sub)) graph.link(node, sub);
-			else if (!(sub.pending as PendingSlot).promoting) graph.invalidateNode(sub);
+			else if (!getPending(sub)!.promoting) graph.invalidateNode(sub);
 		} else {
 			const observer = sub as SignalObserver;
 			observer.node = node;
@@ -457,25 +473,32 @@ function moveReaders(slot: PendingSlot): void {
 	}
 }
 
+function finishSlot(): void {
+	if (--live === 0) setPendingWorld(false);
+}
+
 function release(slot: PendingSlot, installed: boolean): void {
 	if (slot.dead) return;
 	slot.dead = true;
 	const { node, shadow } = slot;
-	if (node.pending === slot) node.pending = undefined;
-	if (--live === 0) setPendingWorld(false);
+	if (getPending(node) === slot) setPending(node, undefined);
+	finishSlot();
 	if (shadow === undefined) return;
 	graph.removeQueued(shadow);
 	while (shadow.deps) graph.unlink(shadow.deps, shadow);
 	if (shadow.subs !== undefined) moveReaders(slot);
-	for (const source of [
-		shadow.nativeSource,
-		shadow.nativeLatestSource,
-		shadow.nativeSnapshotSource,
-	])
-		(source as PendingSource | undefined)?.settle(installed);
+	const shadowCold = graph.ScopedNode.coldOf(shadow);
+	if (shadowCold !== undefined) {
+		for (const source of [
+			shadowCold.nativeSource,
+			shadowCold.nativeLatestSource,
+			shadowCold.nativeSnapshotSource,
+		])
+			(source as PendingSource | undefined)?.settle(installed);
+	}
 	graph.releaseRetention(shadow);
 	// A thenable the shadow threw must not retain it, or its owner, once released.
-	if (shadow.wakeup) shadow.wakeup.node = undefined;
+	if (shadowCold?.wakeup) shadowCold.wakeup.node = undefined;
 	shadow.compute = undefined;
 	const producer = slot.producer;
 	slot.producer = undefined;
@@ -483,8 +506,10 @@ function release(slot: PendingSlot, installed: boolean): void {
 	if (producer !== undefined) withCommittedSignals(() => producer.dispose());
 }
 
-function drop(slot: PendingSlotLike): void {
-	release(slot as PendingSlot, false);
+function drop(slot: PendingSlotLike | undefined): void {
+	// A collected private store has no graph edges left to detach.
+	if (slot === undefined) finishSlot();
+	else release(slot as PendingSlot, false);
 }
 
 interface Install {
@@ -497,7 +522,7 @@ interface Install {
 function installable(slot: PendingSlot): Install | undefined {
 	const { node, shadow } = slot;
 	if (shadow === undefined || node.owner.retired) return undefined;
-	const state = shadow.state;
+	const state = graph.getNodeState(shadow);
 	if (state === undefined) return undefined;
 	if (node.kind === 'signal') return { slot, state, receipt: undefined };
 	// Install only a result the batch read and whose inputs are still current.
@@ -505,7 +530,7 @@ function installable(slot: PendingSlot): Install | undefined {
 	if (shadow.flags & (REACTIVE_DIRTY | REACTIVE_PENDING) || state.snapshot.status === 'idle')
 		return undefined;
 	if (state.snapshot.status === 'pending') {
-		const wakeup = shadow.wakeup;
+		const wakeup = graph.ScopedNode.coldOf(shadow)?.wakeup;
 		if (wakeup ? wakeup.promise !== state.waiting || wakeup.settled : slot.producer === undefined)
 			return undefined;
 	}
@@ -562,7 +587,7 @@ function presentedShadows(
 			const dependency = link.dep as ScopedNode;
 			if (shadows.has(dependency)) presented.add(dependency);
 		}
-		const producer = (shadow.pending as PendingSlot).producer;
+		const producer = getPending(shadow)!.producer;
 		if (producer?.dependencies)
 			for (const dependency of producer.dependencies())
 				if (shadows.has(dependency)) presented.add(dependency);
@@ -639,14 +664,16 @@ function beforeDerivedCommit(install: Install, releases: (() => void)[]): void {
 }
 
 function afterDerivedCommit(node: ScopedNode, shadow: ScopedNode, state: NodeState): void {
-	const wakeup = shadow.wakeup;
+	const shadowCold = graph.ScopedNode.coldOf(shadow);
+	const wakeup = shadowCold?.wakeup;
 	if (wakeup && wakeup.promise === state.waiting) {
 		// commitState already resolved any committed wakeup displaced by this waiter.
-		shadow.wakeup = undefined;
-		node.wakeup = wakeup;
+		shadowCold!.wakeup = undefined;
+		graph.ScopedNode.warmCold(node).wakeup = wakeup;
 		wakeup.node = node;
 	}
-	if (node.lastState?.owners !== shadow.lastState?.owners) graph.releaseRetainedOwners?.(node);
+	if (graph.getNodeLastState(node)?.owners !== graph.getNodeLastState(shadow)?.owners)
+		graph.releaseRetainedOwners?.(node);
 }
 
 function propagateDerived(changed: readonly ScopedNode[]): void {
@@ -691,7 +718,8 @@ function promoteSlots(slots: readonly PendingSlot[]): void {
 		for (const slot of slots) {
 			if (slot.dead) continue;
 			const { node, shadow } = slot;
-			const state = shadow === undefined || node.owner.retired ? undefined : shadow.state;
+			const state =
+				shadow === undefined || node.owner.retired ? undefined : graph.getNodeState(shadow);
 			if (state === undefined) dropped.push(slot);
 			else installs.push({ slot, state, receipt: undefined });
 		}
@@ -713,17 +741,20 @@ function promoteSlots(slots: readonly PendingSlot[]): void {
 		const { slot, state } = install;
 		const { node, shadow } = slot as { node: ScopedNode; shadow: ScopedNode };
 		if (pendingBeforeCommit) pendingBeforeCommit(install, releases);
-		const { last, lastState, hasLast } = shadow;
+		const { last, hasLast } = shadow;
+		const lastState = graph.getNodeLastState(shadow);
+		const nodeState = graph.getNodeState(node);
+		const nodeLastState = graph.getNodeLastState(node);
 		const currentChanged =
-			node.state?.snapshot !== state.snapshot || !graph.sameState(node.state, state);
+			nodeState?.snapshot !== state.snapshot || !graph.sameState(nodeState, state);
 		const retainedChanged =
 			node.hasLast !== hasLast ||
 			!Object.is(node.last, last) ||
-			(lastState ? !graph.sameState(node.lastState, lastState) : node.lastState !== undefined);
+			(lastState ? !graph.sameState(nodeLastState, lastState) : nodeLastState !== undefined);
 		if (currentChanged) graph.commitState(node, state);
 		if (pendingAfterCommit) pendingAfterCommit(node, shadow, state);
 		node.last = last;
-		node.lastState = lastState;
+		graph.setNodeLastState(node, lastState);
 		node.hasLast = hasLast;
 		if (pendingAfterCommit && state.snapshot.status !== 'ready') graph.retainOwners?.(node);
 		// An unchanged error/idle snapshot can still expose a new latest
@@ -761,7 +792,7 @@ export function createPendingSignals(): PendingSignals {
 		enter,
 		leave,
 		hides,
-		source: (shadow) => new PendingSource(shadow.pending as PendingSlot, shadow),
+		source: (shadow) => new PendingSource(getPending(shadow)!, shadow),
 		drop,
 		promote,
 	});

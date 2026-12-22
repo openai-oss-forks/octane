@@ -21,11 +21,13 @@ import {
 	findDefaultOptionsRootCalls,
 	proveVoidRoots,
 } from './void-roots.js';
+import { findSpecializedElementCalls } from './element-capabilities.js';
 import { HOOK_NAMES, collectDepPaths, collectNestedBindingNames, hookSlotHash } from './compile.js';
 import { createLexicalAnalysis } from './compile-universal.js';
 import {
 	INITIAL_VALUE_HOOKS,
 	NATIVE_SIGNAL_HOOK_NAMES,
+	SERVER_UNCALLED_ARGUMENT,
 	SPREAD_PATH_SLOT_HOOKS,
 } from './hook-names.js';
 import {
@@ -1098,12 +1100,39 @@ function emitStrongMemo(node, owner, st) {
 	st.edits.push({ pos: node.init.end, text: `), [${dependencyText}], ${slot})` });
 }
 
+// A server render never calls this function argument of an Octane hook (see
+// SERVER_UNCALLED_ARGUMENT), so the server output replaces it with `void 0`.
+// The replacement keeps the function's line breaks: this pass has no source
+// map, so every later line must stay where it was written.
+function dropServerArgument(node, st) {
+	if (st.environment !== 'server' || !st.domRuntime) return;
+	const fn = node.arguments[SERVER_UNCALLED_ARGUMENT[node._octaneImportedHook]];
+	if (fn?.type !== 'ArrowFunctionExpression' && fn?.type !== 'FunctionExpression') return;
+	const breaks = st.source.slice(fn.start, fn.end).match(/\r\n|[\n\r\u2028\u2029]/g) ?? [];
+	const edit = { pos: fn.start, end: fn.end, text: `void 0${breaks.join('')}` };
+	st.edits.push(edit);
+	st.dropped.set(fn, edit);
+}
+
+/**
+ * Drops the edits that start inside a dropped function: its replacement owns
+ * that text. One at its end, such as the call's own slot, follows it.
+ */
+function outsideDropped(edits, dropped) {
+	if (dropped.size === 0) return edits;
+	const ranges = [...dropped.values()];
+	return edits.filter((edit) =>
+		ranges.every((range) => edit === range || edit.pos < range.pos || edit.pos >= range.end),
+	);
+}
+
 function walk(node, owner, st) {
 	if (!node || typeof node !== 'object') return;
 	if (Array.isArray(node)) {
 		for (const n of node) walk(n, owner, st);
 		return;
 	}
+	if (st.dropped.has(node)) return;
 
 	emitStrongMemo(node, owner, st);
 
@@ -1163,6 +1192,7 @@ function walk(node, owner, st) {
 		const imported =
 			node._octaneImportedHook ??
 			(st.nativeReads ? node._octaneHookRuntimeImportedHook : undefined);
+		dropServerArgument(node, st);
 		collectStateGetterEdit(node, imported, st);
 		const inferred = st.inferred.get(node);
 		if (st.manualSlots && inferred !== undefined) {
@@ -1410,6 +1440,10 @@ export function slotHooks(source, id, options) {
 	const defaultOptionsCalls = defaultOptionsRoot
 		? findDefaultOptionsRootCalls(ast, { factories: findRootFactoryImports(ast) })
 		: [];
+	const elementCalls =
+		!options?.manualSlots && environment === 'client' && domRuntime
+			? findSpecializedElementCalls(ast)
+			: { callees: [], capabilities: new Set() };
 	const canSpecializeRoot =
 		!options?.manualSlots &&
 		!options?.hmr &&
@@ -1420,6 +1454,7 @@ export function slotHooks(source, id, options) {
 		!importInfo.importsHook &&
 		!canSpecializeRoot &&
 		defaultOptionsCalls.length === 0 &&
+		elementCalls.callees.length === 0 &&
 		!nativeReadActivation &&
 		!signalLowering.usesSignals &&
 		!manualProviders.size &&
@@ -1453,10 +1488,14 @@ export function slotHooks(source, id, options) {
 		inferred = annotated.inferred;
 	}
 	const getterCalls = importInfo.importsHook ? collectStateGetterCalls(ast) : new WeakSet();
+	// Strong declaration caches by declarator offset, which annotation preserves.
+	const strongMemos = new Map(
+		[...(strongPlan?.candidates ?? [])].map(([node, hook]) => [
+			node.start,
+			{ hook, dependencies: strongPlan.candidateDependencies.get(node) },
+		]),
+	);
 	if (
-		// Manual Strong modules already reject generated declaration caches above,
-		// so their authored memo calls can keep the existing production lowering.
-		(!strongAnalysis?.enabled || options?.manualSlots === true) &&
 		// The whole-AST memo path does not apply declaration identity edits.
 		!signalLowering.usesSignals &&
 		canPrint &&
@@ -1472,6 +1511,7 @@ export function slotHooks(source, id, options) {
 		const inlined = inlinePlainHookMemos(ast, source, id, {
 			hookLocals: importInfo.locals,
 			manualSlots: options?.manualSlots === true,
+			strongMemos,
 			hookNames:
 				options?.nativeReads === true
 					? new Set([...HOOK_NAMES, ...NATIVE_SIGNAL_HOOK_NAMES])
@@ -1483,6 +1523,7 @@ export function slotHooks(source, id, options) {
 			getterCalls,
 			stateGetterHelpers: STATE_GETTER_HELPERS,
 			pureCalls,
+			elementCalls,
 		});
 		// Preserve existing memo lowering; its whole-AST result takes precedence
 		// over the optional call-only root rewrite below.
@@ -1490,12 +1531,7 @@ export function slotHooks(source, id, options) {
 	}
 	const st = {
 		strong: strongAnalysis?.enabled === true,
-		strongMemos: new Map(
-			[...(strongPlan?.candidates ?? [])].map(([node, hook]) => [
-				node.start,
-				{ hook, dependencies: strongPlan.candidateDependencies.get(node) },
-			]),
-		),
+		strongMemos,
 		manualSlots: options?.manualSlots === true,
 		nativeReads: options?.nativeReads === true,
 		domRuntime,
@@ -1513,6 +1549,8 @@ export function slotHooks(source, id, options) {
 		nextId: 0,
 		nextPuId: 0,
 		edits: [...signalLowering.edits],
+		// Function arguments a server render never calls, to their replacements.
+		dropped: new Map(),
 		decls: [],
 		parallelHelpers: new Map(),
 		provenContextBindings: collectProvenContextBindings(ast),
@@ -1535,6 +1573,25 @@ export function slotHooks(source, id, options) {
 		collectManualHookEdits(ast, findManualHookProviders(ast), st);
 	}
 	collectRootEdits(voidRoots, defaultOptionsCalls, st, options?.isVoidComponentImport);
+	const elementCapabilityCalls = [];
+	if (elementCalls.callees.length > 0) {
+		for (const { callee, helper } of elementCalls.callees) {
+			let local = st.voidRootNames.get(helper);
+			if (local === undefined) {
+				local = allocSlotName(st, `_$${helper}`);
+				st.voidRootNames.set(helper, local);
+			}
+			st.edits.push({ pos: callee.start, end: callee.end, text: local });
+		}
+		for (const installer of [...elementCalls.capabilities].sort()) {
+			let local = st.voidRootNames.get(installer);
+			if (local === undefined) {
+				local = allocSlotName(st, `_$${installer}`);
+				st.voidRootNames.set(installer, local);
+			}
+			elementCapabilityCalls.push(`${local}();`);
+		}
+	}
 	if (pureCalls.size) {
 		// A replacement covering the call's start owns that text, so its own
 		// output decides the annotation. Otherwise the mark goes first in the
@@ -1634,14 +1691,14 @@ export function slotHooks(source, id, options) {
 		'\n' +
 		signalActivation +
 		signalLowering.prelude;
-	if (activation !== null || signalLowering.usesSignals) {
+	if (activation !== null || signalLowering.usesSignals || elementCapabilityCalls.length > 0) {
 		// Plain modules may read global signals or render during evaluation.
 		// Their document capability and any render slots must already exist.
 		// No newline is inserted, retaining the surgical pass's line mapping.
 		const index = nativeReadActivationIndex(ast.body);
 		st.edits.push({
 			pos: ast.body[index]?.start ?? source.length,
-			text: `;${block.replace(/\n/g, ' ')}${activation === null ? '' : `${activation}(1); `}`,
+			text: `;${block.replace(/\n/g, ' ')}${activation === null ? '' : `${activation}(1); `}${elementCapabilityCalls.join(' ')}`,
 		});
 	}
 	// Producer twins receive every ordinary lowering within the declaration
@@ -1656,14 +1713,19 @@ export function slotHooks(source, id, options) {
 				edit.pos >= fn.start &&
 				(edit.end ?? edit.pos) <= fn.end,
 		);
-		const copy = applySourceEdits(source, [...edits, ...rename], fn.start, fn.end);
+		const copy = applySourceEdits(
+			source,
+			outsideDropped([...edits, ...rename], st.dropped),
+			fn.start,
+			fn.end,
+		);
 		st.edits.push({
 			pos: declaration.end,
 			text: declaration.type === 'FunctionDeclaration' ? `;${copy}` : `, ${name} = ${copy}`,
 		});
 	}
-	let code = applySourceEdits(source, st.edits);
-	if (activation === null && !signalLowering.usesSignals)
+	let code = applySourceEdits(source, outsideDropped(st.edits, st.dropped));
+	if (activation === null && !signalLowering.usesSignals && elementCapabilityCalls.length === 0)
 		code = code.endsWith('\n') ? code + block : code + '\n' + block;
 	return {
 		code,

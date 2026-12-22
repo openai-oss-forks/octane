@@ -1,4 +1,8 @@
-import { createNativeReadCollector, type NativeReadWitness } from './native-read-collector.js';
+import {
+	attachNativeReadWitnesses,
+	createNativeReadCollector,
+	type NativeReadWitness,
+} from './native-read-collector.js';
 import { setSignalDeclarationInvocation, supplyNativeReadSerializer } from './read-protocol.js';
 import {
 	mergeNativeSeedReads,
@@ -8,7 +12,7 @@ import {
 } from './native-read-seeds.js';
 import { serializeScopeRead } from './seed-serialization.js';
 
-interface ServerFrame {
+export interface ServerFrame {
 	collectorToken: number;
 	reads: NativeSeedReads | null;
 	/** The declaration invocation this scope interrupted, restored when it ends. */
@@ -41,6 +45,7 @@ export function createNativeServerReadDriver(
 		if (previous === undefined) reads.reads.set(source, version);
 		else if (previous !== version) reads.mixed = true;
 	});
+	const witnesses = attachNativeReadWitnesses(collector);
 	function append(reads: NativeReadWitness): void {
 		if (depth === base) record(reads);
 		else frames[depth - 1].reads = mergeNativeSeedReads(frames[depth - 1].reads, reads);
@@ -120,8 +125,8 @@ export function createNativeServerReadDriver(
 			return reads;
 		},
 		append,
-		beginWitness: collector.beginWitness,
-		finishWitness: collector.finishWitness,
-		replay: collector.replay,
+		beginWitness: witnesses.beginWitness,
+		finishWitness: witnesses.finishWitness,
+		replay: witnesses.replay,
 	};
 }

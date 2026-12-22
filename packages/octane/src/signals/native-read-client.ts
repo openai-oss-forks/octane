@@ -1,9 +1,19 @@
 import { formatClientError } from '../error-codes.client.generated.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
 import type { Block, Scope } from '../runtime.js';
 import {
+	NATIVE_READ_REBASE_USED,
+	SIGNAL_PENDING_USED,
+	SIGNAL_SCOPE_DERIVED_USED,
+	SIGNAL_WATCHED_USED,
+	nativeReadRebaseEntry,
+} from './signal-flags.js';
+import {
+	attachNativeReadWitnesses,
 	createNativeReadCollector,
 	validateNativeReadWitness,
 	type NativeReadWitness,
+	type NativeReadWitnessController,
 } from './native-read-collector.js';
 import {
 	NATIVE_TRANSITION_CONSUMER,
@@ -82,9 +92,7 @@ export function createNativeReadRefTracker(host: NativeReadRefHost): NativeReadR
 interface NativeReadHost {
 	capture(): object | null;
 	cleanup(scope: Scope, dispose: () => void): void;
-	schedule(block: Block): void;
-	/** Lazily resolved ref tracker; omitted or null in ref-free apps. */
-	refs?(create: boolean): NativeReadRefTracker | null;
+	schedule(block: Block, checkReads: boolean): void;
 	/** Failed reads may outlive a discarded mount while its existing owner retries. */
 	suspended(block: Block, reads: NativeReadWitness): void;
 }
@@ -106,7 +114,7 @@ interface Consumer {
 }
 
 /** Lets a release find the consumer behind a subscription (rebaseNativeRead). */
-const CONSUMER: unique symbol = Symbol();
+const CONSUMER: unique symbol = /* @__PURE__ */ Symbol();
 type ConsumerNotify = NativeTransitionNotify & { [CONSUMER]?: Consumer };
 
 interface Candidate extends NativeReadWitness {
@@ -129,7 +137,7 @@ interface Candidate extends NativeReadWitness {
 	index: number;
 }
 
-interface RenderFrame {
+export interface RenderFrame {
 	block: Block | null;
 	collectorToken: number;
 	/** The first candidate of this invocation, usually its only one. */
@@ -183,7 +191,7 @@ function unlink(consumer: Consumer, candidate: Candidate): void {
  * successor, as if the render had read it live, and is not rendered again. A
  * pending attempt that shares the lease revalidates and renders instead.
  */
-export function rebaseNativeRead(notify: () => void, release: NativeReadRelease): boolean {
+function rebaseNativeReadImpl(notify: () => void, release: NativeReadRelease): boolean {
 	const consumer = (notify as ConsumerNotify)[CONSUMER];
 	if (consumer === undefined) return false;
 	const { historical } = release;
@@ -222,6 +230,9 @@ export function rebaseNativeRead(notify: () => void, release: NativeReadRelease)
 	return true;
 }
 
+export const rebaseNativeRead: (notify: () => void, release: NativeReadRelease) => boolean =
+	/* @__PURE__ */ nativeReadRebaseEntry(rebaseNativeReadImpl);
+
 interface PublicationOwner {
 	generation: number;
 	disposed: boolean;
@@ -238,6 +249,75 @@ interface UnpublishedRef {
 	ref: unknown;
 }
 
+export interface NativeReadPublications {
+	stampPublication(owner: PublicationOwner, queues: readonly (readonly object[])[]): void;
+	stampQueuedPublication(owner: PublicationOwner, entry: object): void;
+	publicationCurrent(entry: object): boolean;
+	deferRef(entry: object, target: object, ref: unknown): void;
+	unpublishedRef(target: object, ref: unknown): boolean;
+	forgetUnpublishedRef(target: object): void;
+	deferredRefEntries(owner: PublicationOwner): ReadonlyMap<object, object> | undefined;
+	clearDeferredRefs(owner: PublicationOwner): void;
+	pruneDeferredRefs(owner: PublicationOwner): void;
+	replayDeferredRefs(capture: object, owner: PublicationOwner): boolean;
+}
+
+/**
+ * Commit-work publication receipts for effects, effect events, and deferred
+ * refs. Installed only when native reads and COMMIT_WORK are both active, so
+ * effect-free/ref-free signal bundles and signal-free bundles both omit it.
+ */
+export function createNativeReadPublications(
+	createRefs?: () => NativeReadRefTracker | null,
+): NativeReadPublications {
+	const publications = new WeakMap<object, Publication>();
+	const ownerPublications = new WeakMap<PublicationOwner, Publication>();
+	let refs: NativeReadRefTracker | null = null;
+
+	return {
+		stampPublication(owner, queues) {
+			const publication: Publication = { owner, generation: owner.generation };
+			ownerPublications.set(owner, publication);
+			for (const queue of queues) for (const entry of queue) publications.set(entry, publication);
+		},
+		stampQueuedPublication(owner, entry) {
+			const publication = ownerPublications.get(owner);
+			if (publication !== undefined) publications.set(entry, publication);
+		},
+		publicationCurrent(entry) {
+			const publication = publications.get(entry);
+			return (
+				publication === undefined ||
+				(!publication.owner.disposed && publication.owner.generation === publication.generation)
+			);
+		},
+		deferRef(entry, target, ref) {
+			const publication = publications.get(entry);
+			if (publication === undefined || publication.owner.disposed) return;
+			(refs ??= createRefs?.() ?? null)?.deferRef(publication.owner, entry, target, ref);
+		},
+		unpublishedRef(target, ref) {
+			return refs !== null && refs.unpublishedRef(target, ref);
+		},
+		forgetUnpublishedRef(target) {
+			refs?.forgetUnpublishedRef(target);
+		},
+		deferredRefEntries(owner) {
+			return refs?.deferredRefEntries(owner);
+		},
+		clearDeferredRefs(owner) {
+			ownerPublications.delete(owner);
+			refs?.clear(owner);
+		},
+		pruneDeferredRefs(owner) {
+			refs?.prune(owner);
+		},
+		replayDeferredRefs(capture, owner) {
+			return refs !== null && refs.replay(capture, owner);
+		},
+	};
+}
+
 /**
  * The native adapter owns no DOM queue or parent/child tree. Renderer Scopes
  * own consumers, real Blocks schedule them, and existing captures own each
@@ -247,10 +327,8 @@ export function createNativeReadDriver(host: NativeReadHost) {
 	const consumers = new WeakMap<Scope, Consumer>();
 	const captures = new WeakMap<object, CandidateSet>();
 	const frames: RenderFrame[] = [];
-	let depth = 0;
+	const stack = { frames, depth: 0 };
 	let invocations = 0;
-	let publications: WeakMap<object, Publication> | null = null;
-	let ownerPublications: WeakMap<PublicationOwner, Publication> | null = null;
 
 	function release(candidate: Candidate): void {
 		if (!candidate.active) return;
@@ -298,8 +376,13 @@ export function createNativeReadDriver(host: NativeReadHost) {
 				scope,
 				block,
 				disposed: false,
-				notify: () => {
-					if (!consumer!.disposed && !consumer!.block.disposed) host.schedule(consumer!.block);
+				notify: (checkDerived = false) => {
+					const reader = consumer!;
+					if (!reader.disposed && !reader.block.disposed)
+						host.schedule(
+							reader.block,
+							checkDerived && reader.scope === reader.block && reader.pending === null,
+						);
 				},
 				subscriptions: new Map(),
 				committed: null,
@@ -307,10 +390,12 @@ export function createNativeReadDriver(host: NativeReadHost) {
 			};
 			consumers.set(scope, consumer);
 			const owned = consumer;
-			const notify = owned.notify as ConsumerNotify;
-			notify[CONSUMER] = owned;
-			// A transition that writes what this consumer reads renders its Block.
-			notify[NATIVE_TRANSITION_CONSUMER] = block;
+			if (NATIVE_READ_REBASE_USED || SIGNAL_PENDING_USED) {
+				const notify = owned.notify as ConsumerNotify;
+				if (NATIVE_READ_REBASE_USED) notify[CONSUMER] = owned;
+				// A transition that writes what this consumer reads renders its Block.
+				if (SIGNAL_PENDING_USED) notify[NATIVE_TRANSITION_CONSUMER] = block;
+			}
 			host.cleanup(scope, () => disposeConsumer(owned));
 		}
 		return consumer;
@@ -345,7 +430,7 @@ export function createNativeReadDriver(host: NativeReadHost) {
 	}
 
 	const collector = createNativeReadCollector((owner, source, version) => {
-		const frame = frames[depth - 1];
+		const frame = frames[stack.depth - 1];
 		if (frame === undefined || frame.block === null) return;
 		const candidate = getCandidate(frame, owner as Scope);
 		const previous = candidate.reads.get(source);
@@ -398,7 +483,7 @@ export function createNativeReadDriver(host: NativeReadHost) {
 	}
 
 	function fail(block: Block, candidate: Candidate, suspended: boolean): void {
-		if (suspended && candidate.active) host.suspended(block, candidate);
+		if (ROOT_SUSPENSE && suspended && candidate.active) host.suspended(block, candidate);
 		release(candidate);
 	}
 
@@ -437,19 +522,42 @@ export function createNativeReadDriver(host: NativeReadHost) {
 				}
 				lease(candidate);
 			}
-			for (const source of candidate.reads.keys())
-				if (!previous?.reads.has(source))
-					consumer.subscriptions.get(source)?.dispose.observation?.setObserved(true);
+			if (SIGNAL_WATCHED_USED) {
+				for (const source of candidate.reads.keys())
+					if (!previous?.reads.has(source))
+						consumer.subscriptions.get(source)?.dispose.observation?.setObserved(true);
+			}
 			if (previous !== null) {
-				for (const source of previous.reads.keys())
-					if (!candidate.reads.has(source))
-						consumer.subscriptions.get(source)?.dispose.observation?.setObserved(false);
+				if (SIGNAL_WATCHED_USED) {
+					for (const source of previous.reads.keys())
+						if (!candidate.reads.has(source))
+							consumer.subscriptions.get(source)?.dispose.observation?.setObserved(false);
+				}
 				release(previous);
 			}
 		}
 	}
 
 	return {
+		// Only a settled reader whose own notification was the sole reason for
+		// this render can reuse its output. Pull here, not on each write: an
+		// intermediate value may never be observed.
+		unchangedDerivedReads(block: Block): boolean {
+			if (!SIGNAL_SCOPE_DERIVED_USED) return false;
+			const consumer = consumers.get(block);
+			if (!consumer || consumer.pending !== null || !consumer.committed) return false;
+			const candidate = consumer.committed;
+			try {
+				for (const [source, version] of candidate.reads) {
+					if (source.retired?.()) return false;
+					if (source.getVersion() !== version && !source.refreshDerived?.()) return false;
+				}
+				return validateNativeReadWitness(candidate);
+			} catch {
+				// A failed read belongs to the component and its boundary.
+				return false;
+			}
+		},
 		/** DevTools only: selected-node inspection reads this Scope's existing records only. */
 		inspectScope:
 			typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__
@@ -467,61 +575,13 @@ export function createNativeReadDriver(host: NativeReadHost) {
 						};
 					}
 				: undefined,
-		/** Receipt stamps exist only for a capture that actually read native data. */
-		stampPublication(owner: PublicationOwner, queues: readonly (readonly object[])[]): void {
-			const publication: Publication = { owner, generation: owner.generation };
-			(ownerPublications ??= new WeakMap()).set(owner, publication);
-			const receipts = (publications ??= new WeakMap());
-			for (const queue of queues) for (const entry of queue) receipts.set(entry, publication);
-		},
-		hasPublication(owner: PublicationOwner): boolean {
-			return ownerPublications?.has(owner) === true;
-		},
-		/** Reveals enumerate current refs after their candidate was already accepted. */
-		stampQueuedPublication(owner: PublicationOwner, entry: object): void {
-			const publication = ownerPublications?.get(owner);
-			if (publication !== undefined) publications!.set(entry, publication);
-		},
-		publicationCurrent(entry: object): boolean {
-			const publication = publications?.get(entry);
-			return (
-				publication === undefined ||
-				(!publication.owner.disposed && publication.owner.generation === publication.generation)
-			);
-		},
-		deferRef(entry: object, target: object, ref: unknown): void {
-			const publication = publications?.get(entry);
-			if (publication === undefined || publication.owner.disposed) return;
-			host.refs?.(true)?.deferRef(publication.owner, entry, target, ref);
-		},
-		unpublishedRef(target: object, ref: unknown): boolean {
-			const tracker = host.refs?.(false);
-			return tracker != null && tracker.unpublishedRef(target, ref);
-		},
-		forgetUnpublishedRef(target: object): void {
-			host.refs?.(false)?.forgetUnpublishedRef(target);
-		},
-		deferredRefEntries(owner: PublicationOwner): ReadonlyMap<object, object> | undefined {
-			return host.refs?.(false)?.deferredRefEntries(owner);
-		},
-		clearDeferredRefs(owner: PublicationOwner): void {
-			ownerPublications?.delete(owner);
-			host.refs?.(false)?.clear(owner);
-		},
-		pruneDeferredRefs(owner: PublicationOwner): void {
-			host.refs?.(false)?.prune(owner);
-		},
-		replayDeferredRefs(capture: object, owner: PublicationOwner): boolean {
-			const tracker = host.refs?.(false);
-			return tracker != null && tracker.replay(capture, owner);
-		},
 		beginRender(block: Block): void {
 			// Any call here can exhaust the native stack, and the renderer then ends
 			// whatever was published. Publish only state endRender can restore: the
 			// invocation is already entered, and the collector token stays -1 until
 			// the collector has entered too.
 			const outerInvocation = setSignalDeclarationInvocation(++invocations);
-			const frame = (frames[depth++] ??= {
+			const frame = (frames[stack.depth++] ??= {
 				block: null,
 				collectorToken: -1,
 				candidate: null,
@@ -549,7 +609,7 @@ export function createNativeReadDriver(host: NativeReadHost) {
 		endRender(block: Block, completed: boolean, suspended: boolean): void {
 			// A native stack overflow can stop a descendant's setup or cleanup before
 			// it ends its frame, leaving that frame above this Block's own.
-			let index = depth - 1;
+			let index = stack.depth - 1;
 			while (index >= 0 && frames[index].block !== block) index--;
 			// The first native component can install the driver inside a child of
 			// an already-running non-native Block. That outer Block has no frame.
@@ -558,7 +618,7 @@ export function createNativeReadDriver(host: NativeReadHost) {
 			try {
 				// Restoring this frame's collector token and invocation below also
 				// restores whatever abandoned frames entered. Only their reads remain.
-				for (let above = depth - 1; above > index; above--) {
+				for (let above = stack.depth - 1; above > index; above--) {
 					const abandoned = frames[above];
 					if (abandoned.candidate !== null) release(abandoned.candidate);
 					if (abandoned.candidates !== null)
@@ -582,8 +642,8 @@ export function createNativeReadDriver(host: NativeReadHost) {
 			} finally {
 				collector.endRender(frame.collectorToken);
 				setSignalDeclarationInvocation(frame.outerInvocation);
-				while (depth > index) {
-					const ended = frames[--depth];
+				while (stack.depth > index) {
+					const ended = frames[--stack.depth];
 					ended.block = null;
 					ended.candidate = null;
 					ended.candidates = null;
@@ -593,35 +653,17 @@ export function createNativeReadDriver(host: NativeReadHost) {
 				}
 			}
 		},
-		/**
-		 * The current invocation of `block`, or undefined outside its render. A
-		 * render-phase rerun is a new invocation; a child render returns to the
-		 * parent's frame intact.
-		 */
-		invocation(block: Block): { invocationData: unknown } | undefined {
-			const frame = frames[depth - 1];
-			return frame !== undefined && frame.block === block ? frame : undefined;
-		},
-		/**
-		 * The invocation numbered `id` while it is still rendering, such as the
-		 * component whose directive arm is rendering now, or undefined once it
-		 * has ended. Frames deeper in the stack began later and number higher.
-		 */
-		enclosingInvocation(
-			id: number,
-		): { invocationData: unknown; readonly capture: object | null } | undefined {
-			for (let index = depth - 1; index >= 0; index--) {
-				const frame = frames[index];
-				if (frame.invocation <= id)
-					return frame.invocation === id && frame.block !== null ? frame : undefined;
-			}
-			return undefined;
-		},
+		_stack: stack,
+		_collector: collector,
+		_captures: captures,
+		_release: release,
+		_target: target,
+		_put: put,
 		beginScope(scope: Scope, block: Block): number {
 			if (collector.isDetached()) return collector.beginScope(scope);
 			if (host.capture() === null) throw new Error(formatClientError(168));
-			if (depth === 0 || frames[depth - 1].block !== block) this.beginRender(block);
-			const frame = frames[depth - 1];
+			if (stack.depth === 0 || frames[stack.depth - 1].block !== block) this.beginRender(block);
+			const frame = frames[stack.depth - 1];
 			// An empty successful render replaces its prior dependencies. A Scope
 			// that has never read a native source needs no consumer or read map.
 			// The Block's own candidate was already prepared by beginRender.
@@ -637,9 +679,6 @@ export function createNativeReadDriver(host: NativeReadHost) {
 		resumeLifecycle(token: number): void {
 			collector.resume(token, true);
 		},
-		beginWitness: collector.beginWitness,
-		finishWitness: collector.finishWitness,
-		replay: collector.replay,
 		validateCapture(capture: object): boolean {
 			return validate(captures.get(capture));
 		},
@@ -650,21 +689,70 @@ export function createNativeReadDriver(host: NativeReadHost) {
 			accept(candidates);
 			return candidates.length > 0;
 		},
-		spliceCapture(capture: object, parent: object | null): void {
-			const candidates = captures.get(capture);
-			if (candidates === undefined) return;
-			if (parent === null) throw new Error(formatClientError(169));
-			captures.delete(capture);
-			const destination = target(parent);
-			for (let index = 0; index < candidates.length; index++) put(destination, candidates[index]);
-		},
-		discardCapture(capture: object): void {
-			const candidates = captures.get(capture);
-			if (candidates === undefined) return;
-			captures.delete(capture);
-			for (let index = 0; index < candidates.length; index++) release(candidates[index]);
-		},
 	};
 }
 
 export type NativeReadDriver = ReturnType<typeof createNativeReadDriver>;
+
+export function hasNativeReadCapture(driver: NativeReadDriver, capture: object): boolean {
+	const candidates = driver._captures.get(capture);
+	return candidates !== undefined && candidates.length > 0;
+}
+
+export function spliceNativeReadCapture(
+	driver: NativeReadDriver,
+	capture: object,
+	parent: object | null,
+): void {
+	const candidates = driver._captures.get(capture);
+	if (candidates === undefined) return;
+	if (parent === null) throw new Error(formatClientError(169));
+	driver._captures.delete(capture);
+	const destination = driver._target(parent);
+	for (let index = 0; index < candidates.length; index++)
+		driver._put(destination, candidates[index]);
+}
+
+export function discardNativeReadCapture(driver: NativeReadDriver, capture: object): void {
+	const candidates = driver._captures.get(capture);
+	if (candidates === undefined) return;
+	driver._captures.delete(capture);
+	for (let index = 0; index < candidates.length; index++) driver._release(candidates[index]);
+}
+
+/**
+ * The current invocation of `block`, or undefined outside its render. Standalone
+ * so declaration-staging lookups tree-shake when no redeclarable facade loads.
+ */
+export function nativeReadInvocation(
+	driver: NativeReadDriver,
+	block: Block,
+): { invocationData: unknown } | undefined {
+	const { frames, depth } = driver._stack;
+	const frame = frames[depth - 1];
+	return frame !== undefined && frame.block === block ? frame : undefined;
+}
+
+/**
+ * The invocation numbered `id` while it is still rendering, or undefined once
+ * it has ended. Frames deeper in the stack began later and number higher.
+ */
+export function nativeReadEnclosingInvocation(
+	driver: NativeReadDriver,
+	id: number,
+): { invocationData: unknown; readonly capture: object | null } | undefined {
+	const { frames, depth } = driver._stack;
+	for (let index = depth - 1; index >= 0; index--) {
+		const frame = frames[index];
+		if (frame.invocation <= id)
+			return frame.invocation === id && frame.block !== null ? frame : undefined;
+	}
+	return undefined;
+}
+
+/** Attach memo/warm-plan witness tracking to a client driver on demand. */
+export function attachClientNativeReadWitnesses(
+	driver: NativeReadDriver,
+): NativeReadWitnessController {
+	return attachNativeReadWitnesses(driver._collector);
+}

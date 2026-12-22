@@ -151,6 +151,30 @@ function slotBaseHooks(ast, state, options) {
 	function visit(node) {
 		if (node === null || typeof node !== 'object') return node;
 		if (Array.isArray(node)) return mapChildren(node, visit);
+		const cache =
+			node.type === 'VariableDeclarator' ? options.strongMemos.get(node.start) : undefined;
+		if (cache !== undefined) {
+			// The surgical pass's emitStrongMemo as an inferred, slotted memo call,
+			// which the lowering below inlines like an authored one. The binding
+			// pattern's defaults and computed keys keep their own hook slots.
+			const mapped = mapChildren(node, visit);
+			const native = options.nativeReads && cache.hook === 'useMemo';
+			const call = inheritHookMemoOrigin(
+				b.call(
+					native
+						? requireHelper(state, 'nativePuMemo')
+						: requireHelper(state, cache.hook, 'octane'),
+					cache.hook === 'useMemo' ? b.arrow([], mapped.init) : mapped.init,
+					inferredDependencyList(cache, state, node.init),
+					allocateHookSlot(state, node.init),
+				),
+				node.init,
+			);
+			return {
+				...mapped,
+				init: { ...call, _octaneImportedHook: cache.hook, _octaneNativeInferredMemo: native },
+			};
+		}
 		if (!options.manualSlots) {
 			const deleting = node.type === 'UnaryExpression' && node.operator === 'delete';
 			const lowered = lowerHookMethodChain(
@@ -410,7 +434,7 @@ export function inlinePlainHookMemos(ast, source, id, options) {
 	// Even a sibling function's eval can observe newly added module imports.
 	// Keep the entire rare-eval module on the unchanged surgical path.
 	if (source.startsWith('#!') || hasInlineMemoDirectEval(ast)) return null;
-	let hasMemo = false;
+	let hasMemo = options.strongMemos.size > 0;
 	let hasUse = false;
 	walkNodes(ast, (node) => {
 		if (node.type !== 'CallExpression') return;
@@ -448,6 +472,32 @@ export function inlinePlainHookMemos(ast, source, id, options) {
 		);
 	}
 	const origin = ast.body[0] ?? ast;
+	const capabilityStmts = [];
+	if (options.elementCalls?.callees?.length > 0) {
+		const calleesByStart = new Map();
+		for (const { callee, helper } of options.elementCalls.callees) {
+			calleesByStart.set(callee.start, {
+				end: callee.end,
+				local: requireHelper(state, helper),
+			});
+		}
+		const rewriteElementCallees = (node) => {
+			if (node === null || typeof node !== 'object') return node;
+			if (node.type === 'Identifier') {
+				const match = calleesByStart.get(node.start);
+				if (match !== undefined && match.end === node.end) {
+					return { ...node, name: match.local };
+				}
+			}
+			return mapChildren(node, rewriteElementCallees);
+		};
+		transformed = rewriteElementCallees(transformed);
+		for (const installer of [...options.elementCalls.capabilities].sort()) {
+			capabilityStmts.push(
+				inheritHookMemoOrigin(b.stmt(b.call(requireHelper(state, installer))), origin),
+			);
+		}
+	}
 	const activation = options.nativeReadActivation
 		? inheritHookMemoOrigin(
 				b.stmt(b.call(requireHelper(state, 'enableNativeReadCollection'), b.literal(1))),
@@ -475,18 +525,19 @@ export function inlinePlainHookMemos(ast, source, id, options) {
 		inheritHookMemoOrigin(b.import_declaration(specifiers, request), origin),
 	);
 	const start = nativeReadActivationIndex(transformed.body);
+	const needsPrelude = activation !== null || capabilityStmts.length > 0;
 	const program = {
 		...transformed,
-		body:
-			activation === null
-				? [...transformed.body, ...imports, ...trailing]
-				: [
-						...transformed.body.slice(0, start),
-						...imports,
-						...trailing,
-						activation,
-						...transformed.body.slice(start),
-					],
+		body: !needsPrelude
+			? [...transformed.body, ...imports, ...trailing]
+			: [
+					...transformed.body.slice(0, start),
+					...imports,
+					...trailing,
+					...(activation === null ? [] : [activation]),
+					...capabilityStmts,
+					...transformed.body.slice(start),
+				],
 	};
 	return print(program, source, id);
 }

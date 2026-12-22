@@ -276,8 +276,8 @@ catalogs:
     '@sanity/client': 7.26.2
     '@sanity/core-loader': 2.2.1
     '@sanity/react-loader': 2.2.1
-    '@ripple-ts/adapter': ^0.4.0
-    '@ripple-ts/vite-plugin': ^0.4.0
+    '@ripple-ts/adapter': ^0.5.9
+    '@ripple-ts/vite-plugin': ^0.5.9
     '@solidjs/web': '2.0.0'
     '@stylexjs/babel-plugin': '0.19.0'
     '@stylexjs/stylex': '0.19.0'
@@ -305,7 +305,7 @@ catalogs:
     '@volar/language-core': 2.4.28
     '@volar/typescript': 2.4.28
     '@tsrx/content-mapper': 0.1.6
-    '@tsrx/core': ^0.13.0
+    '@tsrx/core': ^0.13.3
     '@tsrx/prettier-plugin': ^0.7.22
     '@tsrx/typescript-plugin': ^0.7.22
     '@tsrx/ripple': ^0.2.11
@@ -481,7 +481,7 @@ catalogs:
     '@react-email/render': 2.0.6
     react-error-boundary: 6.1.2
     react-resizable-panels: 4.12.2
-    ripple: ^0.4.0
+    ripple: ^0.5.9
     rxjs: ^7.8.2
     rulesync: ^8.32.0
     solid-js: '2.0.0'
@@ -616,9 +616,7 @@ minimumReleaseAgeExclude:
   - '@tanstack/octane-pacer@0.3.0'
   - '@tanstack/octane-store@0.13.0'
   - '@tanstack/octane-table@9.3.0'
-  - '@ripple-ts/adapter@0.4.0'
-  - '@ripple-ts/vite-plugin@0.4.0'
-  - '@tsrx/core@0.13.0'
+  - '@tsrx/core@0.13.3'
   - '@tsrx/prettier-plugin@0.7.22'
   - '@tsrx/react@0.5.18'
   - '@tsrx/ripple@0.2.11'
@@ -626,8 +624,7 @@ minimumReleaseAgeExclude:
   - '@tsrx/typescript-plugin@0.7.22'
   - '@tsrx/vite-plugin-react@0.0.139'
   - '@tsrx/vite-plugin-solid@0.0.136'
-  - ripple@0.4.0
-  - '@tsrx/runtime@0.2.5'
+  - '@tsrx/runtime@0.2.5 || 0.2.6'
   - '@tsrx/react-runtime@0.2.0'
   - '@tsrx/solid-runtime@0.1.13'
   - '@tsrx/content-mapper@0.1.6'
@@ -689,13 +686,13 @@ patchedDependencies:
   # Let type-only output name dynamic tags with a platform-chosen local
   # (`imports.dynamicTypeLocal`), so the Volar print can type `<{Tag}>` against
   # a host-typed alias while keeping the dynamic helper import. Not yet in
-  # tsrx-org/tsrx (checked through @tsrx/core 0.13.0). SCOPE: bundle-volar.mjs
+  # tsrx-org/tsrx (checked through @tsrx/core 0.13.3). SCOPE: bundle-volar.mjs
   # freezes this install's @tsrx/core into the published `octane/compiler/volar`.
   # Guarded by "type-checks dynamic tags against the element or component named
   # by the tag" in packages/octane/tests/compiler/volar.test.ts. The return
   # keyword (tsrx-org/tsrx#1391), member span (#1392) and nested directive
   # context (#1551) hunks are released in 0.13.0.
-  '@tsrx/core@0.13.0': patches/@tsrx__core@0.13.0.patch
+  '@tsrx/core@0.13.3': patches/@tsrx__core@0.13.3.patch
   # The same type-only import rule for the native parser: the compat facade's
   # scope check mirrors acorn-typescript's lexical import bindings, and the
   # compiler parses .tsrx with it first in Node. Not yet fixed upstream in

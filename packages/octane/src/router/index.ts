@@ -52,10 +52,32 @@ export type { SearchRecord, SearchValidator, StandardSchemaV1 } from './search.j
 // Types
 // ---------------------------------------------------------------------------
 
-/** Augment with `interface Register { router: typeof router }` to type `useRouter()`. */
+/**
+ * Augment with `interface Register { router: typeof router }` to type
+ * `useRouter()`, and with `paths: '/' | '/thread/$id'` to check the hrefs of
+ * `Link` and `navigate`. A generated `routeTree.gen.ts` registers `paths`.
+ */
 // eslint-disable-next-line @typescript-eslint/no-empty-interface
 export interface Register {}
 export type RegisteredRouter = Register extends { router: infer R } ? R : Router;
+
+type HrefSegment<S extends string> = S extends `$${string}` ? string : S;
+type HrefRest<R extends string> = R extends `{-$${string}}/${infer T}`
+	? HrefRest<T> | `/${string}${HrefRest<T>}`
+	: R extends `{-$${string}}`
+		? '' | `/${string}`
+		: R extends `${infer S}/${infer T}`
+			? `/${HrefSegment<S>}${HrefRest<T>}`
+			: `/${HrefSegment<R>}`;
+/** The hrefs a route path matches: `'/thread/$id'` gives `` `/thread/${string}` ``. */
+export type HrefOf<P extends string> = P extends `/${infer R}` ? HrefRest<R> : never;
+/**
+ * What `Link` and `navigate` accept: any string, or once `Register` has
+ * `paths`, a registered path (with a search or hash) or a relative href.
+ */
+export type Href = Register extends { paths: infer P extends string }
+	? HrefOf<P> | `${HrefOf<P>}${'?' | '#'}${string}` | `${'.' | '?' | '#'}${string}`
+	: string;
 
 type Segments<P extends string> = P extends `${infer A}/${infer B}` ? A | Segments<B> : P;
 type Required_<S> = S extends '$'
@@ -189,6 +211,10 @@ export interface Route<
 	TSearch = SearchRecord,
 	TAction = unknown,
 > {
+	/**
+	 * Relative to the parent route; `_name` is a pathless layout. A file route
+	 * declares its full path, which `fileRoute` replaces with the relative one.
+	 */
 	readonly path: TPath;
 	readonly options: RouteOptions<TPath, TData, TSearch, TAction>;
 	/** This route's loader data, from a component it renders or any below it. */
@@ -216,7 +242,10 @@ export interface RouterLocation {
 }
 
 export interface Match {
-	/** The route's id: its full path, `__root__` for a root layout, `<parent>/` for an index. */
+	/**
+	 * The route's id: its full path, `__root__` for a root layout, `<parent>/`
+	 * for an index, and `<parent>/_name` for a pathless layout.
+	 */
 	readonly id: string;
 	/** `route:<id>:<params>[:<deps>]`: the match's scope key. */
 	readonly key: string;
@@ -316,6 +345,17 @@ export interface RouterOptions {
 	 * so an app without view transitions does not ship their runtime.
 	 */
 	addTransitionType?: (type: string) => void;
+	/**
+	 * Wraps each set of loader starts (a navigation's, a preload's, a
+	 * revalidation's) and must call `start` once, synchronously, so a transport
+	 * can join their same-tick requests: `(start) => batchServerCalls(policy,
+	 * start)` sends their `module server` calls as one request. A call made
+	 * after an `await`, such as after `parentData()`, is not in it. Deferred
+	 * values start right after, outside the batch, since one may be a
+	 * subscription. Passed in, so an app that does not batch ships no batching
+	 * runtime.
+	 */
+	batchLoaders?: (start: () => void) => void;
 	/** Compared with every single-flight response's; a mismatch reloads the document. */
 	buildId?: string;
 	/** Sees every loader, action and beforeLoad error; may return an HTTP status. */
@@ -360,11 +400,11 @@ export interface Router {
 	readonly options: RouterOptions;
 	/** The matches for a pathname, root first; `[]` when nothing matches. Pure. */
 	match(pathname: string): readonly Match[];
-	navigate(href: string, options?: NavigateOptions): Promise<void>;
-	/** Imports nothing and renders nothing: starts the loaders of `href` and holds them. */
-	preloadRoute(href: string): Promise<void>;
+	navigate(href: Href, options?: NavigateOptions): Promise<void>;
+	/** Renders nothing: starts the loaders and route-file imports of `href` and holds them. */
+	preloadRoute(href: Href): Promise<void>;
 	/** Preloads `href` once `element` scrolls into view, through one shared observer. Returns the cleanup. */
-	preloadWhenVisible(element: Element, href: string): () => void;
+	preloadWhenVisible(element: Element, href: Href): () => void;
 	/** Marks loaders stale and reloads the active ones. With no filter, all of them. */
 	invalidate(filter?: {
 		route?: string | Route<string, any, any, any>;
@@ -473,6 +513,96 @@ export function route<
 	return self;
 }
 
+/** A route file imported on demand: `() => import('./routes/thread.$id.tsrx')`. */
+export type RouteFile = () => Promise<unknown>;
+
+export interface RouteFiles {
+	/**
+	 * Octane's `lazy`, passed in rather than imported: the generated tree
+	 * imports it from `octane`, which a server build resolves to the server
+	 * runtime.
+	 */
+	readonly lazy: (load: () => PromiseLike<any>) => ComponentBody<any>;
+	/** The path relative to the parent route. */
+	readonly path: string;
+	/** The full path the route's sidecar declares, which this checks. */
+	readonly fullPath: string;
+	readonly component?: RouteFile;
+	readonly pending?: RouteFile;
+	readonly catch?: RouteFile;
+	readonly notFound?: RouteFile;
+	readonly children?: readonly Route<string, any, any, any>[];
+}
+
+/** Starts a route file's import: its promise while it loads, `null` once it has. */
+type FileStart = () => Promise<unknown> | null;
+const routeFiles = new WeakMap<Route<string, any, any, any>, readonly FileStart[]>();
+const FILE_KINDS = ['component', 'pending', 'catch', 'notFound'] as const;
+
+/**
+ * Places `r`, the route a `*.route.ts` sidecar exports or a bare
+ * `route(fullPath)`, in the route tree that `routeTree.gen.ts` generates, and
+ * gives it its code-split components. It mutates and returns `r`, because
+ * `r.useLoaderData()` and its siblings find their match by identity. A
+ * navigation imports the files beside the loaders and holds until both arrive.
+ */
+export function fileRoute<R extends Route<string, any, any, any>>(r: R, files: RouteFiles): R {
+	if (r.path !== files.fullPath)
+		throw new Error(
+			`octane/router: the sidecar of ${files.fullPath} declares route('${r.path}'); declare route('${files.fullPath}')`,
+		);
+	const starts: FileStart[] = [];
+	for (const kind of FILE_KINDS) {
+		const file = files[kind];
+		if (!file) continue;
+		if (r.options[kind])
+			throw new Error(
+				`octane/router: ${files.fullPath} has a ${kind} in its sidecar and a ${kind} file; keep one`,
+			);
+		let module: unknown;
+		// Callers share one attempt; a failed one is forgotten, so the next caller imports again.
+		let loading: Promise<unknown> | null = null;
+		// The render takes the latest attempt, failed or not: the one its navigation started.
+		let latest: Promise<unknown> | null = null;
+		const start: FileStart = () =>
+			module !== undefined
+				? null
+				: (loading ??= latest =
+						file().then(
+							(m) => (module = m),
+							(error) => {
+								loading = null;
+								throw error;
+							},
+						));
+		starts.push(start);
+		// Once loaded, the module is handed to lazy() synchronously, so it renders without suspending.
+		r.options[kind] = files.lazy(() =>
+			module !== undefined
+				? ({ then: (resolve: (m: unknown) => void) => resolve(module) } as any)
+				: (latest ?? start()),
+		);
+	}
+	(r as { path: string }).path = files.path;
+	if (files.children) r.options.children = files.children;
+	routeFiles.set(r, starts);
+	return r;
+}
+
+/** Starts the imports of the matches' route files; returns those still loading. */
+function loadFiles(matches: readonly Match[]): Promise<unknown>[] {
+	const loading: Promise<unknown>[] = [];
+	for (const m of matches) {
+		const starts = routeFiles.get(m.route);
+		if (!starts) continue;
+		for (const start of starts) {
+			const p = start();
+			if (p) loading.push(p);
+		}
+	}
+	return loading;
+}
+
 interface CompiledRoute {
 	readonly id: string;
 	readonly path: string;
@@ -512,6 +642,8 @@ interface Entry {
 }
 
 const PARAM_NAME = /^(?:\$(.+)|\{-\$(.+)\})$/;
+/** A route path of only `_name` segments: a pathless layout. */
+const PATHLESS = /^\/*_[^/]+(?:\/_[^/]+)*$/;
 const NOT_FOUND_ID = '__notFound__';
 
 function joinPath(parent: string, path: string): string {
@@ -531,6 +663,7 @@ const isThenable = (value: unknown): value is PromiseLike<unknown> =>
 	typeof value === 'object' && value !== null && typeof (value as any).then === 'function';
 
 const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
+const ignore = (): void => {};
 
 /** Resolves once `data$` holds a settled value or error and is not refreshing. */
 /** Whether `data$` holds a settled value or error and is not refreshing. */
@@ -566,11 +699,15 @@ function readSeeds(hydrate: RouterOptions['hydrate']): RouterDehydration | null 
 export function createRouter(options: RouterOptions): Router {
 	const history = options.history ?? createBrowserHistory();
 	const isServer = options.isServer ?? typeof document === 'undefined';
+	// A server router answers the post itself; only a browser posts to the server.
+	const singleFlight = options.singleFlight === true && !isServer;
 	const rootContext = options.context ?? {};
 	const compiled: CompiledRoute[] = [];
 	// Matching is by full path; an index child (path '' or '/') takes its
-	// parent's path, so it, the deeper route, wins it. Ids stay unique as in
-	// TanStack Router: a root layout is `__root__`, an index child `<parent>/`.
+	// parent's path, so it, the deeper route, wins it. A pathless layout
+	// (`_name`) adds no segment and is never matched itself, only through its
+	// children. Ids stay unique as in TanStack Router: a root layout is
+	// `__root__`, an index child `<parent>/`, a pathless layout `<parent>/_name`.
 	const byPath = new Map<string, CompiledRoute>();
 	const byRoute = new Map<Route<string, any, any, any>, CompiledRoute>();
 	const entries = new Map<string, Entry>();
@@ -598,10 +735,14 @@ export function createRouter(options: RouterOptions): Router {
 
 	const visit = (routes: readonly Route<string, any, any, any>[], parent: CompiledRoute | null) => {
 		for (const r of routes) {
-			const path = joinPath(parent?.path ?? '', r.path);
-			const index = parent !== null && path === parent.path;
-			const id =
-				parent === null && path === '/' && r.options.children
+			const pathless = PATHLESS.test(r.path);
+			const path = pathless ? (parent?.path ?? '/') : joinPath(parent?.path ?? '', r.path);
+			const index = !pathless && parent !== null && path === parent.path;
+			const id = pathless
+				? (parent === null || parent.id === '__root__' ? '' : parent.id) +
+					'/' +
+					r.path.replace(/^\/+/, '')
+				: parent === null && path === '/' && r.options.children
 					? '__root__'
 					: index
 						? (parent.id === '__root__' ? '' : parent.id) + '/'
@@ -629,7 +770,7 @@ export function createRouter(options: RouterOptions): Router {
 			};
 			chain.push(c);
 			compiled.push(c);
-			byPath.set(path, c);
+			if (!pathless) byPath.set(path, c);
 			byRoute.set(r, c);
 			if (r.options.children) visit(r.options.children, c);
 		}
@@ -1009,6 +1150,39 @@ export function createRouter(options: RouterOptions): Router {
 
 	let staged: readonly Match[] = [];
 
+	/** Deferred starts held while `options.batchLoaders` runs; null outside it. */
+	let held: (() => void)[] | null = null;
+
+	/**
+	 * Runs `start`, which starts loaders, inside `options.batchLoaders`, then the
+	 * deferred values it started, outside it: a deferred value may be a
+	 * subscription, which a finite batch rejects. Both happen in this tick.
+	 */
+	function startLoads(start: () => void): void {
+		const batch = options.batchLoaders;
+		if (!batch || held) return start();
+		const later: (() => void)[] = (held = []);
+		try {
+			batch(start);
+		} finally {
+			held = null;
+			for (const run of later) run();
+		}
+	}
+
+	/** Starts deferred values now, or after the loader batch in progress. */
+	function startDeferred(run: () => void): void {
+		if (held) held.push(run);
+		else run();
+	}
+
+	function retryDeferred(e: Entry): void {
+		if (e.deferred.size !== 0)
+			startDeferred(() => {
+				for (const d of e.deferred.values()) d.retry();
+			});
+	}
+
 	/**
 	 * Creates or revives a match's entry; creating its resources starts its loads.
 	 * A match that stays on screen, such as a layout over a sibling navigation,
@@ -1051,11 +1225,14 @@ export function createRouter(options: RouterOptions): Router {
 			(fresh as { data$: Resource<unknown> | null }).data$ = load
 				? createResource(scope, 'loader', () => load(argument))
 				: null;
-			for (const [key, q] of c.deferred)
-				fresh.deferred.set(
-					key,
-					createResource(scope, `defer:${key}`, () => q(argument)),
-				);
+			if (c.deferred.size !== 0)
+				startDeferred(() => {
+					for (const [key, q] of c.deferred)
+						fresh.deferred.set(
+							key,
+							createResource(scope, `defer:${key}`, () => q(argument)),
+						);
+				});
 			e = fresh;
 		} else {
 			e.match = m;
@@ -1069,11 +1246,11 @@ export function createRouter(options: RouterOptions): Router {
 				e.redirect = null;
 				e.loadedAt = t;
 				e.data$?.retry();
-				for (const d of e.deferred.values()) d.retry();
+				retryDeferred(e);
 			} else if (!shown && !fresh) {
 				e.loadedAt = t;
 				e.data$?.retry(); // quiet: the cached value stays on screen
-				for (const d of e.deferred.values()) d.retry();
+				retryDeferred(e);
 			}
 		}
 		clearTimeout(e.gc);
@@ -1108,10 +1285,17 @@ export function createRouter(options: RouterOptions): Router {
 		// Loaders may ask for parentData() while their entries are created.
 		staged = matches;
 		let ready = true;
-		for (const m of matches) {
-			const data$ = ensure(m, location, cause, !refresh && onScreen(m))?.data$;
-			if (data$ && data$.snapshot().status !== 'ready') ready = false;
-		}
+		startLoads(() => {
+			for (const m of matches) {
+				const data$ = ensure(m, location, cause, !refresh && onScreen(m))?.data$;
+				if (data$ && data$.snapshot().status !== 'ready') ready = false;
+			}
+		});
+		// Route files import beside the loaders; a navigation holds for them as for data.
+		// A failed import is reported by the lazy() component that renders it, not here.
+		const files = loadFiles(matches);
+		for (const file of files) file.catch(ignore);
+		if (files.length) ready = false;
 		hold(matches);
 		return ready;
 	}
@@ -1288,19 +1472,21 @@ export function createRouter(options: RouterOptions): Router {
 		ctx: ShouldReloadContext,
 	): Promise<void> {
 		const waits: Promise<void>[] = [];
-		for (const e of new Set(entries.values())) {
-			if (!pick(e.match, e.route)) continue;
-			if (e.route.route.options.shouldReload?.(ctx) === false) continue;
-			e.loadedAt = -Infinity;
-			e.preloadUntil = 0;
-			if (!active.includes(e.match)) continue;
-			e.loadedAt = now();
-			if (e.data$) {
-				e.data$.retry();
-				waits.push(loaded(e));
+		startLoads(() => {
+			for (const e of new Set(entries.values())) {
+				if (!pick(e.match, e.route)) continue;
+				if (e.route.route.options.shouldReload?.(ctx) === false) continue;
+				e.loadedAt = -Infinity;
+				e.preloadUntil = 0;
+				if (!active.includes(e.match)) continue;
+				e.loadedAt = now();
+				if (e.data$) {
+					e.data$.retry();
+					waits.push(loaded(e));
+				}
+				retryDeferred(e);
 			}
-			for (const d of e.deferred.values()) d.retry();
-		}
+		});
 		return Promise.all(waits).then(() => {});
 	}
 
@@ -1319,7 +1505,7 @@ export function createRouter(options: RouterOptions): Router {
 		const leaf = [...resolution.matches]
 			.reverse()
 			.find((m) => m.id !== NOT_FOUND_ID && m.route.options.action);
-		if (!leaf && !options.singleFlight)
+		if (!leaf && !singleFlight)
 			throw new Error(`octane/router: no route action handles ${to.pathname}`);
 		const set = (state: FetcherState['state'], data?: unknown) => {
 			if (fetcher !== undefined)
@@ -1345,7 +1531,7 @@ export function createRouter(options: RouterOptions): Router {
 		const answered = new Map<string, unknown>();
 		const skipped = new Set<string>();
 		try {
-			if (options.singleFlight) {
+			if (singleFlight) {
 				const response = await fetch(to.href, {
 					method: 'POST',
 					body: formData,
@@ -1441,6 +1627,9 @@ export function createRouter(options: RouterOptions): Router {
 			.filter((d): d is Resource<unknown> => !!d)
 			.map(settled);
 		const all = Promise.all(waits);
+		// The render needs the route files: the critical timeout bounds data, not code.
+		const files = loadFiles(resolution.matches);
+		if (files.length) await Promise.all(files);
 		if (options.criticalTimeoutMs !== undefined)
 			await Promise.race([all, new Promise((r) => setTimeout(r, options.criticalTimeoutMs))]);
 		else await all;
@@ -1544,7 +1733,7 @@ export function createRouter(options: RouterOptions): Router {
 		void go(history.current().href, 'pop', {});
 	});
 	let viewport: IntersectionObserver | null = null;
-	const visible = new Map<Element, string>();
+	const visible = new Map<Element, Href>();
 	const blockers = new Set<(event: NavigationEvent) => boolean>();
 	const unblockUnload = history.blockUnload?.(() =>
 		[...blockers].some((b) =>
@@ -1577,7 +1766,8 @@ export function createRouter(options: RouterOptions): Router {
 					if (!record.isIntersecting || target === undefined) continue;
 					viewport!.unobserve(record.target);
 					visible.delete(record.target);
-					void this.preloadRoute(target);
+					// A failed preload is the click's to report.
+					this.preloadRoute(target).catch(ignore);
 				}
 			});
 			visible.set(element, href);
@@ -1592,19 +1782,22 @@ export function createRouter(options: RouterOptions): Router {
 			const location = parse({ href, key: current.key, state: undefined }, current);
 			let resolution = resolve(location, 'preload');
 			if (isThenable(resolution)) resolution = await resolution;
-			const waits: Promise<void>[] = [];
-			for (const m of resolution.matches) {
-				const shown = onScreen(m);
-				const e = ensure(m, location, 'preload', shown);
-				if (!e) continue;
-				if (!shown) {
-					const hold = m.route.options.preloadStaleTime ?? 30_000;
-					if (e.preloadUntil < now()) e.loadedAt = now();
-					e.preloadUntil = now() + hold;
-					release(e, Math.max(hold, m.route.options.gcTime ?? 300_000));
+			const matches = resolution.matches;
+			const waits: Promise<unknown>[] = loadFiles(matches);
+			startLoads(() => {
+				for (const m of matches) {
+					const shown = onScreen(m);
+					const e = ensure(m, location, 'preload', shown);
+					if (!e) continue;
+					if (!shown) {
+						const hold = m.route.options.preloadStaleTime ?? 30_000;
+						if (e.preloadUntil < now()) e.loadedAt = now();
+						e.preloadUntil = now() + hold;
+						release(e, Math.max(hold, m.route.options.gcTime ?? 300_000));
+					}
+					waits.push(loaded(e));
 				}
-				waits.push(loaded(e));
-			}
+			});
 			await Promise.all(waits);
 		},
 		invalidate(filter = {}) {

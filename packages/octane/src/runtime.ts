@@ -32,6 +32,10 @@
 // so no bundler's order can reach a binding before its declaration.
 
 export {} from './hydration-flag.js';
+export {} from './rollback-flag.js';
+export {} from './capability-flags.js';
+export {} from './hydrate-suspense-driver.js';
+export {} from './hydrate-capability-drivers.js';
 export {} from './render-slice.js';
 export {} from './hook-slot-cache.js';
 export {} from './dom-binding-claims.js';
@@ -104,6 +108,7 @@ export {
 	invokeManualHook,
 	withSlot,
 	useEffectEvent,
+	TRANSITION_ROOT_DRIVER,
 } from './runtime/drivers.js';
 export {
 	nativeStyleBinding,
@@ -165,10 +170,13 @@ export {
 	useEffect,
 	useLayoutEffect,
 	useLayoutSnapshot,
+	useTrackedLayoutSnapshot,
 	useInsertionEffect,
 	useMemo,
 	useCallback,
 	hookMemoEqual,
+	nativeCalculationMatches,
+	publishCalculation,
 	markCompilerMemo,
 	compilerMemoWitness,
 	compilerMemoRegion,
@@ -183,6 +191,7 @@ export {
 	useRef,
 	useLazyRef,
 	useInitialValue,
+	useDebouncedValue,
 	useDebugValue,
 	useImperativeHandle,
 	useId,
@@ -190,7 +199,6 @@ export {
 export type { LinkedStatePrevious, LinkedStateOptions } from './runtime/hooks.js';
 export {
 	seedOrCreate,
-	useBatch,
 	registerWarmPlan,
 	warmMemo,
 	nativeWarmMemo,
@@ -217,7 +225,7 @@ export {
 	memoTake3,
 	memoTake4,
 } from './runtime/use.js';
-export { startTransition, useDeferredValue } from './runtime/transitions.js';
+export { startTransition, startStoreTransition, useDeferredValue } from './runtime/transitions.js';
 export {
 	createContext,
 	__createCompiledContext,
@@ -225,8 +233,6 @@ export {
 	CompiledContext,
 	compilerOwnsContextProvider,
 	renderClientContextProvider,
-	use,
-	useRendererThenable,
 	useContext,
 	bindRendererRegionOwner,
 	createHostContextRequest,
@@ -240,10 +246,17 @@ export type { PortalDescriptor } from './runtime/portals.js';
 export {
 	Hydrate,
 	__HydrateCompiled,
+	__HydrateCompiledPrefetch,
+	__HydrateCompiledBuiltin,
+	__HydrateCompiledBuiltinPrefetch,
+	__HydrateSplit,
 	__HydrateIndependent,
 	__PermanentStaticHydrate,
 } from './runtime/hydrate-boundary.js';
 export {
+	use,
+	useBatch,
+	useRendererThenable,
 	Suspense,
 	__Suspense,
 	ViewTransition,
@@ -260,18 +273,23 @@ export {
 export {
 	componentSlotLite,
 	commitHostSources,
+	commitPlainHostSources,
 	commitCompiledHostSources,
 } from './runtime/render.js';
 export {
 	createRoot,
 	__createRootDefaultOptions,
+	__createRootPlainOptions,
 	__createVoidRoot,
 	__createVoidRootDefaultOptions,
+	__createVoidRootPlainOptions,
 	__voidRootProps,
 	hydrateRoot,
 	__hydrateRootDefaultOptions,
+	__hydrateRootPlainOptions,
 	__hydrateVoidRoot,
 	__hydrateVoidRootDefaultOptions,
+	__hydrateVoidRootPlainOptions,
 	createIndependentHydrateActivator,
 } from './runtime/roots.js';
 export type { Root, RootOptions } from './runtime/roots.js';
@@ -337,6 +355,7 @@ export {
 	setStyleProperties,
 	snapshotSpread,
 	setInputProps,
+	enableOrderedInputProps,
 	enableOrderedInputSources,
 	enableFormSources,
 	setHostPropSources,
@@ -345,6 +364,8 @@ export {
 	hostSourceChildren,
 	setSpread,
 	enableDescriptorFormActions,
+	enableFormControlAttrs,
+	enableAutoFocusAttr,
 } from './runtime/host-props.js';
 export {
 	Fragment,
@@ -356,21 +377,26 @@ export {
 	createScopedElement,
 	nativeCreateScopedElement,
 	createElement,
+	tag,
+	__createElement,
 	createHostElement,
 	createElementAt,
 	createElementFromConfig,
+	enableKeyedDescriptors,
 	componentSlotFromConfig,
 	isValidElement,
 	cloneElement,
+	__cloneElement,
 	Children,
 } from './runtime/elements.js';
 export type { OctaneNode } from './runtime/elements.js';
-export { devHtmlNesting } from './runtime/diagnostics.js';
+export { devHtmlNesting, registerWorkerNotes } from './runtime/diagnostics.js';
 export {
 	provideContext,
 	markSingleRoot,
 	markChildrenBlock,
 	descriptorChildren,
+	propSlot,
 	isChildrenBlock,
 	memoPublish,
 	memoPublishAlways,
@@ -434,7 +460,8 @@ export {
 	resetFloatResourceState,
 	scriptResource,
 } from './runtime/head.js';
-export { bagRecord, bagDone } from './runtime/commit.js';
+export { bagRecord } from './runtime/drivers.js';
+export { bagDone } from './runtime/commit.js';
 export {
 	template,
 	scriptTemplate,

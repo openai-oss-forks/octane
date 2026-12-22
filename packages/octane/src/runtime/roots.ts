@@ -11,6 +11,7 @@ import {
 	requeuePassiveEffect,
 } from './render.js';
 import { hydrating } from '../hydration-flag.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
 import type { BindingHandle } from '../dom-bindings.js';
 import {
 	type BindingHandoffCapability,
@@ -28,6 +29,7 @@ import {
 import { applyElementDefaultProps } from '../shared-value-helpers.js';
 import { __profileTrackComponent } from '../profiling.js';
 import {
+	__devtoolsRecordHydrationMismatch,
 	__devtoolsSetNameResolver,
 	__devtoolsSetChildWalker,
 	__devtoolsRegisterRoot,
@@ -80,13 +82,23 @@ import type {
 import {
 	ROOT_ERROR_HANDLERS,
 	registerRootOptions,
+	installRootErrorOptions,
 	installRootOptions,
 	reportUncaughtError,
 	installHydrationDriver,
 	PRESENTATION_HYDRATION_DRIVER,
 	installPresentationHydrationDriver,
+	CLIENT_CACHE_DRIVER,
 } from './drivers.js';
-import { rootSignalInstanceKey, stampSignalInstanceKey, renderBlock } from './signal-owners.js';
+import {
+	ELEMENT_DESCRIPTORS,
+	GENERIC_ROOTS_USED,
+	installGenericRoot,
+	ROOT_SIGNAL_OPTIONS,
+	ACTIVITY_SLOTS_USED,
+} from '../capability-flags.js';
+import { HYDRATE_SUSPENSE_DRIVER } from '../hydrate-suspense-driver.js';
+import { stampRootSignalInstanceKey, renderBlock } from './signal-owners.js';
 import {
 	ownNativeAdoption,
 	scheduled,
@@ -132,12 +144,14 @@ import {
 	renderReturnedValue,
 	unmountBlock,
 } from './block.js';
-import { HYDRATE_NOTIFY_SLOT, findHydrateSeedSidecar } from './hydrate-boundary.js';
+import {
+	HYDRATE_NOTIFY_SLOT,
+	findHydrateSeedSidecar,
+	hydrateBoundaryRange,
+} from './hydrate-boundary.js';
 import {
 	EFFECT_RECONNECT_CONTEXT,
-	suspenseRetryBatchForSubtree,
 	type ErrorSlot,
-	tryBlockImpl,
 	type ScheduledVisibilityOwner,
 	findScheduledVisibilityOwner,
 	findSuspenseHiddenTry,
@@ -585,7 +599,7 @@ export function releaseRootContainer(container: RootContainer, token: object | n
 }
 
 function warnCreateRootElementOption(options: RootOptions | undefined): RootOptions | undefined {
-	if (isElementDescriptor(options)) {
+	if (ELEMENT_DESCRIPTORS && isElementDescriptor(options)) {
 		if (process.env.NODE_ENV !== 'production') {
 			console.error(
 				'You passed a JSX element to createRoot. You probably meant to call root.render instead. ' +
@@ -622,7 +636,10 @@ function createRootWithOutputHandler(
 	outputHandler: OutputHandler | null,
 ): Root {
 	assertValidRootContainer(container);
-	if (options?.bindingLeases !== undefined || options?.controlLeases !== undefined)
+	if (
+		ROOT_SIGNAL_OPTIONS &&
+		(options?.bindingLeases !== undefined || options?.controlLeases !== undefined)
+	)
 		throw new Error(formatClientError(76));
 	options = warnCreateRootElementOption(options);
 	const ownerToken = claimRootContainer(container);
@@ -644,19 +661,29 @@ function createRootWithOutputHandler(
 		},
 		outputHandler,
 		ownerToken,
-		options?.signalOwner ?? (signalDocumentEnabled ? documentSignalOwner(container) : undefined),
+		(ROOT_SIGNAL_OPTIONS ? options?.signalOwner : undefined) ??
+			(signalDocumentEnabled ? documentSignalOwner(container) : undefined),
 		options,
 	);
 }
 
 export function createRoot(container: RootContainer, options?: RootOptions): Root {
+	installGenericRoot();
 	installRootOptions();
 	return createRootWithOutputHandler(container, options, renderReturnedValue);
 }
 
 /** Compiler-only generic root whose source call supplies no options argument. */
 export function __createRootDefaultOptions(container: RootContainer): Root {
+	installGenericRoot();
 	return createRootWithOutputHandler(container, undefined, renderReturnedValue);
+}
+
+/** Compiler-only generic root whose literal options carry only error/id fields. */
+export function __createRootPlainOptions(container: RootContainer, options?: RootOptions): Root {
+	installGenericRoot();
+	installRootErrorOptions();
+	return createRootWithOutputHandler(container, options, renderReturnedValue);
 }
 
 /** Compiler-only root for a statically proven void `@{}` entry component. */
@@ -668,6 +695,15 @@ export function __createVoidRoot(container: RootContainer, options?: RootOptions
 /** Compiler-only void root whose source call supplies no options argument. */
 export function __createVoidRootDefaultOptions(container: RootContainer): Root {
 	return createRootWithOutputHandler(container, undefined, null);
+}
+
+/** Compiler-only void root whose literal options carry only error/id fields. */
+export function __createVoidRootPlainOptions(
+	container: RootContainer,
+	options?: RootOptions,
+): Root {
+	installRootErrorOptions();
+	return createRootWithOutputHandler(container, options, null);
 }
 
 /**
@@ -735,8 +771,17 @@ function installHydrationFallback(
 			);
 			discarded.forEach(retireEventHostTree);
 			removeNodes(discarded);
-			if (process.env.NODE_ENV !== 'production' && diagnostic !== undefined)
+			if (process.env.NODE_ENV !== 'production' && diagnostic !== undefined) {
+				if (
+					typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' &&
+					__OCTANE_PROFILE_ENABLED__ &&
+					failure instanceof HydrationMismatch &&
+					failure.report !== undefined
+				) {
+					__devtoolsRecordHydrationMismatch(failure.report);
+				}
 				console.error(diagnostic);
+			}
 			if (report !== undefined && transaction.caught !== true)
 				queueMicrotask(() => invokeRootErrorHandler(report, failure));
 		};
@@ -777,6 +822,7 @@ export function hydrateRoot(
 	propsOrOptions?: any,
 	rootOptions?: RootOptions,
 ): Root {
+	installGenericRoot();
 	installRootOptions();
 	return hydrateRootWithOutputHandler(
 		container,
@@ -792,11 +838,30 @@ export function __hydrateRootDefaultOptions(
 	container: RootContainer,
 	bodyOrElement: ComponentBody | ElementDescriptor,
 ): Root {
+	installGenericRoot();
 	return hydrateRootWithOutputHandler(
 		container,
 		bodyOrElement,
 		undefined,
 		undefined,
+		renderReturnedValue,
+	);
+}
+
+/** Compiler-only generic hydration whose literal options carry only error/id fields. */
+export function __hydrateRootPlainOptions(
+	container: RootContainer,
+	bodyOrElement: ComponentBody | ElementDescriptor,
+	propsOrOptions?: any,
+	rootOptions?: RootOptions,
+): Root {
+	installGenericRoot();
+	installRootErrorOptions();
+	return hydrateRootWithOutputHandler(
+		container,
+		bodyOrElement,
+		propsOrOptions,
+		rootOptions,
 		renderReturnedValue,
 	);
 }
@@ -821,6 +886,17 @@ export function __hydrateVoidRootDefaultOptions(
 	return hydrateRootWithOutputHandler(container, body, props, undefined, null);
 }
 
+/** Compiler-only void hydration whose literal options carry only error/id fields. */
+export function __hydrateVoidRootPlainOptions(
+	container: RootContainer,
+	body: ComponentBody,
+	props?: any,
+	options?: RootOptions,
+): Root {
+	installRootErrorOptions();
+	return hydrateRootWithOutputHandler(container, body, props, options, null);
+}
+
 function hydrateRootWithOutputHandler(
 	container: RootContainer,
 	bodyOrElement: ComponentBody | ElementDescriptor,
@@ -835,9 +911,9 @@ function hydrateRootWithOutputHandler(
 	let body: ComponentBody;
 	let props: any;
 	let rootKey: any = null;
-	if (isElementDescriptor(bodyOrElement)) {
+	if (ELEMENT_DESCRIPTORS && isElementDescriptor(bodyOrElement)) {
 		rootKey = bodyOrElement.key ?? null;
-		if (typeof bodyOrElement.type === 'function') {
+		if (!GENERIC_ROOTS_USED || typeof bodyOrElement.type === 'function') {
 			body = bodyOrElement.type as ComponentBody;
 			props = bodyOrElement.props;
 		} else {
@@ -845,7 +921,7 @@ function hydrateRootWithOutputHandler(
 			props = bodyOrElement;
 		}
 		rootOptions = propsOrOptions as RootOptions | undefined;
-	} else if (bodyOrElement === undefined) {
+	} else if (GENERIC_ROOTS_USED && bodyOrElement === undefined) {
 		if (process.env.NODE_ENV !== 'production') {
 			console.error(
 				'Must provide initial children as second argument to hydrateRoot. ' +
@@ -854,14 +930,14 @@ function hydrateRootWithOutputHandler(
 		}
 		body = EMPTY_ROOT_BODY;
 		props = undefined;
-	} else if (typeof bodyOrElement === 'function') {
-		body = bodyOrElement;
+	} else if (!GENERIC_ROOTS_USED || typeof bodyOrElement === 'function') {
+		body = bodyOrElement as ComponentBody;
 		props = propsOrOptions;
 	} else {
 		body = ROOT_RENDERABLE_BODY;
 		props = bodyOrElement;
 	}
-	const bindingLeases = registerRootOptions
+	const bindingLeases = ROOT_SIGNAL_OPTIONS
 		? rootOptions?.bindingLeases?.map((handle) => {
 				const capability = handle as BindingHandle & Partial<BindingHandoffCapability>;
 				const lease = capability[BINDING_HANDOFF]?.();
@@ -878,7 +954,7 @@ function hydrateRootWithOutputHandler(
 		: undefined;
 	if (bindingLeases !== undefined && new Set(bindingLeases).size !== bindingLeases.length)
 		throw new Error(formatClientError(78));
-	const controlLeases = registerRootOptions
+	const controlLeases = ROOT_SIGNAL_OPTIONS
 		? rootOptions?.controlLeases?.map((handle) => {
 				const lease = handle?.[CONTROL_HANDOFF]?.();
 				if (
@@ -899,13 +975,13 @@ function hydrateRootWithOutputHandler(
 		new Set(controlLeases.map((lease) => lease.control)).size !== controlLeases.length
 	)
 		throw new Error(formatClientError(78));
-	if (registerRootOptions && (bindingLeases !== undefined || controlLeases !== undefined))
+	if (ROOT_SIGNAL_OPTIONS && (bindingLeases !== undefined || controlLeases !== undefined))
 		installPresentationHydrationDriver();
 	const signalOwner =
-		(registerRootOptions ? rootOptions?.signalOwner : undefined) ??
+		(ROOT_SIGNAL_OPTIONS ? rootOptions?.signalOwner : undefined) ??
 		(signalDocumentEnabled ? documentSignalOwner(container) : undefined);
 	const initialDocumentSignals =
-		!registerRootOptions || rootOptions?.initialDocumentSignals === undefined
+		!ROOT_SIGNAL_OPTIONS || rootOptions?.initialDocumentSignals === undefined
 			? undefined
 			: NATIVE_SIGNAL_HYDRATION
 				? captureInitialDocumentSignals(
@@ -1019,13 +1095,13 @@ function hydrateRootWithOutputHandler(
 				},
 	);
 	const owner = idState.renderOwner!;
-	if (registerRootOptions && initialDocumentSignals !== undefined)
+	if (ROOT_SIGNAL_OPTIONS && initialDocumentSignals !== undefined)
 		owner.initialDocumentSignals = initialDocumentSignals;
-	if (registerRootOptions && controlLeases !== undefined) {
+	if (ROOT_SIGNAL_OPTIONS && controlLeases !== undefined) {
 		owner.controlLeases = new Map(controlLeases.map((lease) => [lease.control, lease]));
 		for (const lease of controlLeases) lease.owner = owner;
 	}
-	if (registerRootOptions && bindingLeases !== undefined) {
+	if (ROOT_SIGNAL_OPTIONS && bindingLeases !== undefined) {
 		owner.bindingLeases = new Set(bindingLeases);
 		owner.bindingContainer = container;
 		for (const lease of bindingLeases) claimBindingHandoff(lease, owner);
@@ -1091,7 +1167,7 @@ function hydrateRootWithOutputHandler(
 		try {
 			if (protocolSkew) throw new HydrationMismatch(formatClientError(348));
 			if (
-				registerRootOptions &&
+				ROOT_SIGNAL_OPTIONS &&
 				owner.initialDocumentSignals !== undefined &&
 				NATIVE_SIGNAL_HYDRATION
 			)
@@ -1121,13 +1197,13 @@ function hydrateRootWithOutputHandler(
 				hydration.node = getNextSibling(firstNode);
 			}
 			renderBlock(rootBlock);
-			if (hydration.deferred !== null) claimDeferred(hydration);
+			if (ROOT_SUSPENSE && hydration.deferred !== null) claimDeferred(hydration);
 			drainHydrationRenderPhaseUpdates(rootBlock, true);
 			// Mount empty server Activities only after every adopted sibling has
 			// consumed its server ID and seed positions.
-			if (hydration.deferredActivities.length !== 0)
+			if (ACTIVITY_SLOTS_USED && hydration.deferredActivities !== null)
 				hydration.suspend(() => {
-					for (const activate of hydration.deferredActivities) activate();
+					for (const activate of hydration.deferredActivities!) activate();
 				});
 			settleTexts(hydration);
 			completed = true;
@@ -1155,6 +1231,7 @@ function hydrateRootWithOutputHandler(
 				}
 			} else if (error instanceof NativeAdoptionMiss) {
 				nativeRecovery = error;
+				if (CLIENT_CACHE_DRIVER) CLIENT_CACHE_DRIVER.suspend(owner.transaction!);
 				rollbackRootRender(owner.transaction!);
 				unmountBlock(rootBlock, false);
 			} else {
@@ -1198,7 +1275,7 @@ function hydrateRootWithOutputHandler(
 				idState,
 				rootOptions?.identifierSeed ?? 0,
 			);
-			if (isElementDescriptor(bodyOrElement)) root.render(bodyOrElement);
+			if (ELEMENT_DESCRIPTORS && isElementDescriptor(bodyOrElement)) root.render(bodyOrElement);
 			else root.render(body, props);
 			return;
 		}
@@ -1240,7 +1317,9 @@ export function createIndependentHydrateActivator(
 		let notified = false;
 		const notify = (scope: Scope): void => {
 			if (notified || scope.block.disposed) return;
-			const retryBatch = suspenseRetryBatchForSubtree(scope.block);
+			const retryBatch = HYDRATE_SUSPENSE_DRIVER
+				? HYDRATE_SUSPENSE_DRIVER.retryBatch(scope.block)
+				: null;
 			if (retryBatch !== null) {
 				// A pending arm can commit before the adopted primary. Keep the
 				// announcement and captured commands with the reveal, after its
@@ -1286,8 +1365,8 @@ export function createIndependentHydrateActivator(
 			// This frame stands in for the server's Hydrate instance, whose children
 			// render directly under the island's `[prefix, 'root']` signal identity.
 			// Resolve it to that root key so it contributes no invocation segment.
-			stampSignalInstanceKey(scope, rootSignalInstanceKey(scope.block.idState));
-			tryBlockImpl(scope, 0, scope.block.parentNode, content, null, null, scope.block.endMarker);
+			stampRootSignalInstanceKey(scope);
+			hydrateBoundaryRange(scope, 0, scope.block.parentNode, content, null, scope.block.endMarker);
 		};
 		const adapter: ComponentBody = (_props, scope) => {
 			rootOwner = scope.block.idState.renderOwner;

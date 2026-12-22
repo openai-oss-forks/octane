@@ -8,23 +8,28 @@
 // slot. ESM lets only the declaring module assign a binding, so each installer
 // lives here too.
 
-import { startHydration } from '../hydration-flag.js';
-import { RESTORE_EVENT_LIST } from '../event-names.js';
+import { hydrating, startHydration } from '../hydration-flag.js';
+import { RESTORE_EVENT_LIST, RESTORE_EVENT_FLAGS } from '../event-names.js';
 import { __devtoolsSetNativeReadInspector } from '../devtools-hook.js';
 import { formatClientError } from '../error-codes.client.generated.js';
 import {
 	type NativeReadDriver,
-	type NativeReadRefTracker,
+	type NativeReadPublications,
+	attachClientNativeReadWitnesses,
 	createNativeReadDriver,
+	createNativeReadPublications,
 	createNativeReadRefTracker,
 } from '../signals/native-read-client.js';
+import type { NativeReadWitnessController } from '../signals/native-read-collector.js';
 import {
 	registerSignalDeclarationStage,
 	supplyNativeAdoptionMiss,
 } from '../signals/read-protocol.js';
-import { signalOwnerUse } from '../signals/owner-context.js';
+import {
+	NATIVE_PRODUCER_PUBLICATION_USED,
+	markSignalOwnerActive,
+} from '../signals/signal-flags.js';
 import { enableSignalDocument } from '../signals/document-owner.js';
-import { enableOrderedInputProps } from './host-props.js';
 import type { VtScopeDriver, VtCallbackDriver, VtRelayDriver } from './view-transition.js';
 import type {
 	HookSlot,
@@ -38,6 +43,7 @@ import type {
 	UncommittedRefAttaches,
 	SuspenseRefEntry,
 	OffscreenCapture,
+	EffectSlot,
 } from './types.js';
 import {
 	currentSignalDeclarationStage,
@@ -93,6 +99,7 @@ import {
 } from './hooks.js';
 import {
 	type TransitionRootDriver,
+	type TransitionSuspenseDriver,
 	installPendingSignalHost,
 	transitionMemoCells,
 	foldTransitionUpdate,
@@ -100,23 +107,47 @@ import {
 	dropTransitionRender,
 	holdsUnrenderedTransition,
 	discardHeldRoot,
+	supersedeRootRequest,
 	placeUrgentBeforeTransitions,
 	queueTransitionBlock,
 	splitsTransitionCue,
 	splitTransitionCue,
 	armTransitionFalls,
+	deferOverlappingStores,
 	cancelTransitionFall,
 	addTransitionHookToBatch,
 	publishTransitionHookBatch,
 	fallTransitionHook,
 	markTransitionCue,
+	beginTransitionSlice,
+	finishTransitionSlice,
+	resumePausedTransitions,
+	checkSliceYield,
+	deferSliceWork,
+	deferBlockIfYielded,
+	recordSliceBailout,
+	inhibitSlice,
+	hasPausedTransitions,
+	isOwnerPaused,
+	canBypassPausedForBlock,
+	setDisjointUrgentOwner,
+	preemptPausedTransition,
+	preemptQueuedPausedTransitions,
+	preemptAllPausedTransitions,
+	setPendingPausedReveal,
+	hasDeferredHiddenReveal,
+	takeDeferredHiddenReveal,
+	clearDeferredHiddenReveal,
+	markDiscreteMicrotask,
+	deferDiscreteHiddenReveal,
 } from './transitions.js';
 import { blockRare, enqueueEffectEventUpdate, keepTransitionWork } from './block.js';
-import { hideTryContentAndMountPending, findScheduledVisibilityOwner } from './suspense.js';
+import { findScheduledVisibilityOwner } from './suspense.js';
 import {
 	CURRENT_SCOPE,
 	CURRENT_BLOCK,
 	ROOT_RENDER_TRANSACTION,
+	ROOT_DISCARD_STAMP,
 	WIP_CAPTURE,
 	setWipCapture,
 	renderVisibleTry,
@@ -145,19 +176,29 @@ import {
 	registerActivityPortal,
 	detachDeoptTreeRefs,
 } from './activity.js';
-import { JOURNAL_OPS, withRefDetachSuppression } from './commit.js';
+import {
+	BAG_SIZE,
+	BAG_STAGED,
+	BAG_QUEUED,
+	BAG_POOL,
+	bagResume,
+	commitQueuedBag,
+	JOURNAL_OPS,
+	withRefDetachSuppression,
+} from './commit.js';
 import {
 	snapshotSubmitDispatch,
 	publishRegisteredManualFormPending,
 	settleSubmitTransition,
 	flushFormResets,
 } from './actions.js';
-import { delegateEvents } from './events.js';
+import { type HandlerBundle, EMPTY_ARGS, __delegateEvents } from './events.js';
 import {
 	type tryMemoBail,
 	spliceOffscreenCapture,
 	discardOffscreenCapture,
 } from './component-slots.js';
+import { reconcileKeyed } from './lists.js';
 import {
 	reconcileDeoptHost,
 	hostElementBody,
@@ -186,12 +227,29 @@ import {
 	type HydrationChildSlots,
 	type HydrationOptionalDom,
 	type HydrationSuspense,
+	type HydrationSlots,
 	createHydrationUseSeeds,
 	createHydrationChildSlots,
 	createHydrationOptionalDom,
 	createHydrationSuspense,
+	createHydrationSlots,
 } from './hydration.js';
 import { ROOT_SUSPENSE, installRootRollback, installRootSuspense } from '../rollback-flag.js';
+import {
+	COMMIT_WORK,
+	markCommitWork,
+	enableCatchArm,
+	markEffectEventUpdatesUsed,
+	markEffectEventActionsUsed,
+	markControlledSyncsUsed,
+	enableKeyedLists,
+	markMutationEffectsUsed,
+	markPassiveEffectsUsed,
+	enableDescriptorHosts,
+	markActivitySlotsUsed,
+	markRootSignalOptions,
+	markSignalBindingsEnabled,
+} from '../capability-flags.js';
 
 // The consumer's bundler substitutes the whole Node environment expression below,
 // so the source guard must stay written out literally. Declared module-locally — never
@@ -208,6 +266,7 @@ declare const __OCTANE_PROFILE_ENABLED__: boolean;
 export let RENDERER_REGION_OWNER_COUNT = 0;
 export function updateRendererRegionOwnerCount(delta: 1 | -1): void {
 	RENDERER_REGION_OWNER_COUNT += delta;
+	if (delta > 0) enableCatchArm();
 }
 
 // Every producer of commit-phase callbacks installs this before its first
@@ -216,9 +275,8 @@ export function updateRendererRegionOwnerCount(delta: 1 | -1): void {
 // attaches and detaches (Fragment refs queue one), and controlled forms. A
 // bundle with none never writes it, so a commit, and the capture that carries
 // its work, skips those phases.
-export let COMMIT_WORK = false;
 export function installCommitWork(): void {
-	COMMIT_WORK = true;
+	markCommitWork();
 	installCapture();
 }
 
@@ -232,15 +290,6 @@ export interface CaptureDriver {
 	discard(capture: OffscreenCapture | null): void;
 }
 export let CAPTURE_DRIVER: CaptureDriver | null = null;
-// Only non-root offscreen captures (Suspense/ErrorBoundary/Hydrate) populate
-// `capture.renderedBlocks`. Root-transaction captures learn rendered blocks
-// from JOURNAL_RENDER instead, so apps without boundaries fold out
-// `recordCapturedRender` and `invalidateRender`.
-export let NON_ROOT_CAPTURE = false;
-
-export function markNonRootCapture(): void {
-	NON_ROOT_CAPTURE = true;
-}
 
 export function installCapture(): void {
 	if (!CAPTURE_DRIVER) {
@@ -293,8 +342,19 @@ export function setAbortedUnmountRoot(root: Scope | null): void {
 // these declarations sit here, away from their features. Read every optional
 // driver in this module that way, NATIVE_READ_DRIVER included.
 export let TRANSITION_TASK_DRIVER: TransitionTaskDriver | null = null;
+export let TRANSITION_TASK_FACTORY: (() => TransitionTaskDriver | null) | null = null;
 export let TRANSITION_ROOT_DRIVER: TransitionRootDriver | null = null;
+export let TRANSITION_SUSPENSE_DRIVER: TransitionSuspenseDriver | null = null;
 export let SCHEDULED_VISIBILITY_DRIVER: ScheduledVisibilityDriver | null = null;
+// Time-slicing state for transition host tasks. Only transitions.ts writes
+// these via setSliceState, so bundles without transitions fold every
+// `if (SLICE_ACTIVE)` / `if (SLICE_YIELDED)` guard to false.
+export let SLICE_ACTIVE = false;
+export let SLICE_YIELDED = false;
+export function setSliceState(active: boolean, yielded: boolean): void {
+	SLICE_ACTIVE = active;
+	SLICE_YIELDED = yielded;
+}
 
 interface HostedRefDriver {
 	readonly skipped: RefAttach[] | null;
@@ -397,6 +457,21 @@ export function openJournalWindow(): number {
 	return checkpoint;
 }
 
+/** Re-enter a yielded boundary's existing journal window without pushing a duplicate JOURNAL_OPS. */
+export function reenterJournalWindow(
+	checkpoint: number,
+	bagWindow: number,
+	opsCheckpoint: number,
+): void {
+	TRANSITION_JOURNAL_WINDOWS.push(TRANSITION_JOURNAL_CHECKPOINT);
+	TRANSITION_JOURNAL_BAG_WINDOWS.push(TRANSITION_JOURNAL_BAG_WINDOW);
+	OPS_CHECKPOINTS.push(OPS_CHECKPOINT);
+	TRANSITION_JOURNAL_CHECKPOINT = checkpoint;
+	TRANSITION_JOURNAL_BAG_WINDOW = bagWindow;
+	OPS_CHECKPOINT = opsCheckpoint;
+	TRANSITION_JOURNAL_DEPTH++;
+}
+
 /** Close the window openJournalWindow opened (disarmTransitionJournal). */
 export function closeJournalWindow(): void {
 	TRANSITION_JOURNAL_CHECKPOINT = TRANSITION_JOURNAL_WINDOWS.pop()!;
@@ -420,9 +495,13 @@ export function markRootRenderRollback(rolling: boolean): boolean {
 export let activityRefState: WeakMap<Element | FragmentInstance, ActivityRefState> | null = null;
 // Cells install their own commit drains so apps without these hooks can omit them.
 // Captured updates already passed cell creation and use the same live drains.
+export function installEffectEventActions(): void {
+	markEffectEventActionsUsed();
+	installCommitWork();
+}
 export let drainEffectEventUpdates: typeof drainQueuedEffectEventUpdates = noop;
-// Only enqueueEffect publishes effect slots, so only it installs their commit
-// work, with live calls so the first effects may appear during a ref callback.
+// Only effect hooks publish effect slots, so each phase family installs only
+// its own commit drains, keeping layout-only and passive-only apps separate.
 export let drainMutationEffects: typeof drainRegisteredMutationEffects = () => null;
 export let runLayoutEffects: typeof runRegisteredLayoutEffects = noop;
 export let drainPassivePhase: typeof drainRegisteredPassivePhase = noop;
@@ -430,12 +509,15 @@ export let drainDeferredPassiveUnmounts: typeof drainRegisteredPassiveUnmounts =
 export let schedulePassiveFlush: typeof scheduleRegisteredPassiveFlush = noop;
 // Only an effect slot queues effects, passive unmounts or a render's effect
 // retirement, and every scope.effectSlots comes from enqueueEffect.
-export let EFFECT_HOOKS = false;
-export function installEffectDrivers(): void {
-	EFFECT_HOOKS = true;
+export function installMutationEffectDrivers(): void {
+	markMutationEffectsUsed();
 	installCommitWork();
 	drainMutationEffects = drainRegisteredMutationEffects;
 	runLayoutEffects = runRegisteredLayoutEffects;
+}
+export function installPassiveEffectDrivers(): void {
+	markPassiveEffectsUsed();
+	installCommitWork();
 	drainPassivePhase = drainRegisteredPassivePhase;
 	drainDeferredPassiveUnmounts = drainRegisteredPassiveUnmounts;
 	schedulePassiveFlush = scheduleRegisteredPassiveFlush;
@@ -446,6 +528,25 @@ export function installEffectDrivers(): void {
 // Alien graph, consumer maps, callbacks, or per-Scope fields are allocated by
 // the default runtime.
 export let NATIVE_READ_DRIVER: NativeReadDriver | null = null;
+let NATIVE_READ_PUBLICATIONS_FACTORY: (() => NativeReadPublications) | null = null;
+export let NATIVE_READ_PUBLICATIONS: NativeReadPublications | null = null;
+export let NATIVE_READ_WITNESSES: NativeReadWitnessController | null = null;
+// Installed only by cache(fn). No per-root or per-block fields for other applications.
+interface ClientCacheDriver {
+	schedule(owner: RootRenderOwner): void;
+	suspend(transaction: RootRenderTransaction): void;
+	claim(transaction: RootRenderTransaction): void;
+	release(owner: RootRenderOwner, commit?: RootRenderTransaction): void;
+	layout(transactions: RootRenderTransaction[], active: boolean): void;
+	hold(boundary: object): void;
+	reveal(boundary: object): void;
+}
+
+export let CLIENT_CACHE_DRIVER: ClientCacheDriver | null = null;
+export function installClientCache(driver: ClientCacheDriver): void {
+	CLIENT_CACHE_DRIVER = driver;
+}
+
 // Until withSlot first runs, the private path stack is empty. Direct component
 // hooks use their own slot; only custom-hook callers retain path composition.
 export let resolveSlot: (slot: HookSlot | undefined, derived?: boolean) => HookSlot | undefined = (
@@ -454,6 +555,27 @@ export let resolveSlot: (slot: HookSlot | undefined, derived?: boolean) => HookS
 	if (process.env.NODE_ENV !== 'production' && slot !== undefined) checkHookOwner();
 	return slot;
 };
+
+// Swap the slot resolver only on a cache miss. use() and useContext() have
+// no slots, so they consult the same throwing function directly.
+export let rejectCachedHook: (() => never) | undefined;
+
+function invalidCacheHook(): never {
+	throw new Error(formatClientError(377));
+}
+
+export function callCachedFunction(fn: (...args: any[]) => unknown, args: unknown[]): unknown {
+	const previous = resolveSlot;
+	const previousGuard = rejectCachedHook;
+	resolveSlot = rejectCachedHook = invalidCacheHook;
+	try {
+		return fn.apply(null, args);
+	} finally {
+		resolveSlot = previous;
+		rejectCachedHook = previousGuard;
+	}
+}
+
 // Only controlled bindings install event restoration. Keeping its concrete
 // entry points at that owner lets event-only applications drop the restore
 // graph without adding a wrapper call to dispatch. Read the live capability:
@@ -489,12 +611,6 @@ export let FORM_RESET_DRIVER: typeof flushFormResets | null = null;
 export function installFormResetDriver(): void {
 	installTransitionFallRender();
 	FORM_RESET_DRIVER = flushFormResets;
-}
-/** Flips true forever on first warm — gates useMemo's ancestor walk so apps
- * that never warm never pay for it. */
-export let WARM_EVER = false;
-export function markWarmEver(): void {
-	WARM_EVER = true;
 }
 /** Installed when a warm plan registers so apps without warm plans drop recordRealWarmMemo. */
 export let WARM_RECORD: typeof recordRealWarmMemo | null = null;
@@ -585,7 +701,7 @@ export let HOST_PLACE_UPGRADED: typeof placeUpgradedList | null = null;
 export function enableHostDescriptors(): void {
 	// The public factories install on every call; later calls stay one check.
 	if (HOST_BODY) return;
-	enableOrderedInputProps();
+	enableDescriptorHosts();
 	HOST_BODY = hostElementBody;
 	HOST_RECONCILE = reconcileDeoptHost;
 	HOST_ADOPTS = adoptsPureHost;
@@ -595,17 +711,6 @@ export function enableHostDescriptors(): void {
 	HOST_PLACE_UPGRADED = placeUpgradedList;
 }
 
-/**
- * Element descriptors as renderable values. Every factory that builds one sets
- * this first (enableElementDescriptors), so the child slots and lists of a
- * bundle without one keep no descriptor dispatch: no component, Fragment or
- * keyed-element handling, and no descriptor list-item updates.
- */
-export let ELEMENT_DESCRIPTORS = false;
-/** @internal */
-export function enableElementDescriptors(): void {
-	ELEMENT_DESCRIPTORS = true;
-}
 // Only memo() marks a memo boundary, so it installs the bail that compares the
 // boundary's props, and applications without memo() skip that call per update.
 export let MEMO_BAIL: typeof tryMemoBail | null = null;
@@ -660,6 +765,7 @@ export interface PresentationHydrationDriver {
 }
 export let PRESENTATION_HYDRATION_DRIVER: PresentationHydrationDriver | null = null;
 export function installPresentationHydrationDriver(): void {
+	installCapture();
 	PRESENTATION_HYDRATION_DRIVER ??= {
 		currentPresentations,
 		retryPresentations,
@@ -673,12 +779,6 @@ export function installPresentationHydrationDriver(): void {
 		presentationMiss,
 		presentationRange,
 	};
-}
-
-/** Set by `<Hydrate>` when discarded server nodes must be tracked for intent replay. */
-export let HYDRATE_DISCARD_TRACKING = false;
-export function enableHydrateDiscardTracking(): void {
-	HYDRATE_DISCARD_TRACKING = true;
 }
 
 // Double-keyed feature hydration sub-drivers. `installHydrationDriver()` (only
@@ -717,52 +817,92 @@ let HYDRATION_SUSPENSE_USED = false;
 export let HYDRATION_SUSPENSE: HydrationSuspense | null = null;
 export function ensureHydrationSuspense(): HydrationSuspense {
 	HYDRATION_SUSPENSE_USED = true;
+	installCapture();
 	return (HYDRATION_SUSPENSE ??= HYDRATION_SUSPENSE_FACTORY!());
 }
 
-// Only root entry points whose ABI permits options install this. Besides
-// registering callbacks, its presence means a root may have an explicit signal
-// owner; default-options-only applications cannot have one.
+let HYDRATION_SLOTS_FACTORY: (() => HydrationSlots) | null = null;
+let HYDRATION_SLOTS_USED = false;
+export let HYDRATION_SLOTS: HydrationSlots | null = null;
+export function ensureHydrationSlots(): HydrationSlots {
+	HYDRATION_SLOTS_USED = true;
+	return (HYDRATION_SLOTS ??= HYDRATION_SLOTS_FACTORY!());
+}
+
+// Only root entry points whose ABI permits options install these. Plain-option
+// entries (error callbacks / identifierPrefix only) install error handlers
+// without setting ROOT_SIGNAL_OPTIONS, so signal-free apps drop signal-owner
+// and presentation-lease machinery even when passing onUncaughtError/etc.
 export let ROOT_ERROR_HANDLERS: WeakMap<Block, RootErrorHandlers> | null = null;
 export let registerRootOptions: typeof registerEnabledRootErrorHandlers | null = null;
+export function installRootErrorOptions(): void {
+	registerRootOptions = registerEnabledRootErrorHandlers;
+}
 export function installRootOptions(): void {
 	registerRootOptions = registerEnabledRootErrorHandlers;
+	markRootSignalOptions();
 }
 export let reportCaughtError: typeof registeredReportCaughtError = noop;
 export let reportUncaughtError: typeof registeredReportUncaughtError = () => false;
 export let publishInlineCaughtErrorReports: typeof registeredPublishInlineCaughtErrorReports = noop;
 
-// Potential bindings retain invocation identities before a late signal module
-// arrives. They do not create document/instance owners until a genuine facade or
-// handle enables the shared document capability.
-export let SIGNAL_BINDINGS_ENABLED = false;
-
 /** @internal Compiler/runtime module-signal capability version 1. */
 export function enableSignalBindings(abi = 1, potentialOnly = false): void {
 	if (abi !== 1) throw new TypeError(formatClientError(74));
-	SIGNAL_BINDINGS_ENABLED = true;
+	markSignalBindingsEnabled();
 	installCapture();
-	signalOwnerUse.active = true;
+	markSignalOwnerActive();
 	SIGNAL_CHILD = bindImplicitSignalChild;
 	SIGNAL_COMMIT_RETRY = retryPendingCommit;
 	if (!potentialOnly) enableSignalDocument(abi);
 }
 
-let nativeReadRefTracker: NativeReadRefTracker | null = null;
+export function ensureNativeReadPublications(): NativeReadPublications {
+	return (NATIVE_READ_PUBLICATIONS ??= NATIVE_READ_PUBLICATIONS_FACTORY!());
+}
+
+export function ensureNativeReadWitnesses(): NativeReadWitnessController {
+	return (NATIVE_READ_WITNESSES ??= attachClientNativeReadWitnesses(ensureNativeReadDriver()));
+}
+
+export function setTransitionTaskDriver(driver: TransitionTaskDriver | null): void {
+	if (driver !== null) TRANSITION_TASK_DRIVER = driver;
+}
 
 export function ensureNativeReadDriver(): NativeReadDriver {
 	if (NATIVE_READ_DRIVER) return NATIVE_READ_DRIVER;
 	// A render whose native reads changed before its commit is dropped.
 	installRootRollback();
 	installCapture();
-	// Native producers share the landed host-task queue without installing
-	// the transition root or offscreen-rendering capabilities.
-	TRANSITION_TASK_DRIVER ??= {
-		queue: queueTransitionBlock,
-		adopt: adoptTransitionQueue,
-		upgrade: upgradeTransitionBlock,
-	};
 	registerSignalDeclarationStage(currentSignalDeclarationStage);
+	// Installed through this factory so signal-free esbuild bundles never pull
+	// transition-task helpers from scheduleNativeRead, while writable-only Vite
+	// bundles fold NATIVE_PRODUCER_PUBLICATION_USED to false.
+	TRANSITION_TASK_FACTORY ??= () =>
+		NATIVE_PRODUCER_PUBLICATION_USED
+			? {
+					queue: queueTransitionBlock,
+					adopt: adoptTransitionQueue,
+					upgrade: upgradeTransitionBlock,
+				}
+			: null;
+	// Installed through this factory so signal-free esbuild bundles never pull
+	// publication or deferred-ref helpers from acceptNativeCapture/drainRefAttaches.
+	NATIVE_READ_PUBLICATIONS_FACTORY ??= () =>
+		COMMIT_WORK
+			? createNativeReadPublications(() =>
+					REF_ATTACH_DRIVER
+						? createNativeReadRefTracker({
+								replayRefs: (capture, owner) =>
+									replayNativeUnpublishedRefs(
+										capture as OffscreenCapture,
+										owner as RootRenderOwner,
+									),
+								refDisposed: (entry) => blockSubtreeDisposed((entry as RefAttach).block),
+							})
+						: null,
+				)
+			: null!;
 	NATIVE_READ_DRIVER = createNativeReadDriver({
 		capture: () => WIP_CAPTURE,
 		cleanup: registerHookCleanup,
@@ -770,16 +910,6 @@ export function ensureNativeReadDriver(): NativeReadDriver {
 		suspended: (block, reads) => {
 			if (ROOT_SUSPENSE) retainNativeRetryReads(block, reads);
 		},
-		refs: (create) =>
-			REF_ATTACH_DRIVER
-				? create
-					? (nativeReadRefTracker ??= createNativeReadRefTracker({
-							replayRefs: (capture, owner) =>
-								replayNativeUnpublishedRefs(capture as OffscreenCapture, owner as RootRenderOwner),
-							refDisposed: (entry) => blockSubtreeDisposed((entry as RefAttach).block),
-						}))
-					: nativeReadRefTracker
-				: null,
 	});
 	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 		__devtoolsSetNativeReadInspector(inspectNativeReadScope);
@@ -788,6 +918,7 @@ export function ensureNativeReadDriver(): NativeReadDriver {
 
 export function ensureTransitionDrivers(): void {
 	if (!TRANSITION_ROOT_DRIVER) {
+		installRootRollback();
 		TRANSITION_ROOT_DRIVER = {
 			fold: foldTransitionUpdate,
 			queue: queueTransitionUpdate,
@@ -795,16 +926,35 @@ export function ensureTransitionDrivers(): void {
 			keep: keepTransitionWork,
 			splitCue: splitTransitionCue,
 			armFalls: armTransitionFalls,
+			deferOverlappingStores,
 			settleFalls: settleTransitionFalls,
-			drop: dropTransitionRender,
-			retry: retryTransitionHolder,
-			unsuspend: unsuspendTransitionHolder,
-			holdsUnrendered: holdsUnrenderedTransition,
-			wake: wakeHeldTransitions,
+			drop(transaction, resumed) {
+				if (ROOT_SUSPENSE) ensureTransitionSuspense();
+				return dropTransitionRender(transaction, resumed);
+			},
 			discard: discardHeldRoot,
+			supersedeRequest: supersedeRootRequest,
 			placeUrgent: placeUrgentBeforeTransitions,
+			drainYielded: false,
+			paused: false,
+			beginSlice: beginTransitionSlice,
+			finishSlice: finishTransitionSlice,
+			resumePaused: resumePausedTransitions,
+			checkYield: checkSliceYield,
+			defer: deferSliceWork,
+			deferIfYielded: deferBlockIfYielded,
+			recordBailout: recordSliceBailout,
+			inhibit: inhibitSlice,
+			hasPaused: hasPausedTransitions,
+			isPaused: isOwnerPaused,
+			canBypassPaused: canBypassPausedForBlock,
+			setDisjointOwner: setDisjointUrgentOwner,
+			preempt: preemptPausedTransition,
+			preemptQueued: preemptQueuedPausedTransitions,
+			preemptAll: preemptAllPausedTransitions,
 		};
 		installPendingSignalHost();
+		if (ROOT_SUSPENSE && SCHEDULED_VISIBILITY_DRIVER?.reveal != null) ensureTransitionSuspense();
 	}
 	TRANSITION_TASK_DRIVER ??= {
 		queue: queueTransitionBlock,
@@ -813,16 +963,58 @@ export function ensureTransitionDrivers(): void {
 	};
 }
 
+function ensureTransitionSuspense(): TransitionSuspenseDriver | null {
+	if (!ROOT_SUSPENSE || !TRANSITION_ROOT_DRIVER) return null;
+	return (TRANSITION_SUSPENSE_DRIVER ??= {
+		retry: retryTransitionHolder,
+		unsuspend: unsuspendTransitionHolder,
+		holdsUnrendered: holdsUnrenderedTransition,
+		wake: wakeHeldTransitions,
+		setPausedReveal: setPendingPausedReveal,
+		hasDeferredReveal: hasDeferredHiddenReveal,
+		takeDeferredReveal: takeDeferredHiddenReveal,
+		clearDeferredReveal: clearDeferredHiddenReveal,
+		markDiscrete: markDiscreteMicrotask,
+		deferDiscreteReveal: deferDiscreteHiddenReveal,
+	});
+}
+
 export function ensureScheduledVisibilityDriver(): void {
-	SCHEDULED_VISIBILITY_DRIVER ??= {
+	const driver = (SCHEDULED_VISIBILITY_DRIVER ??= {
 		find: findScheduledVisibilityOwner,
-		holdsNativeRead,
-		reveal: attemptHiddenReveal,
-		hidePending: hideTryContentAndMountPending,
-		visible: renderVisibleTry,
+		holdsNativeRead: null,
+		reveal: null,
+		visible: null,
 		rehide: null,
 		retryActivity: null,
-	};
+	});
+	if (driver.reveal === null) {
+		driver.find = findScheduledVisibilityOwner;
+		driver.holdsNativeRead = holdsNativeRead;
+		driver.reveal = attemptHiddenReveal;
+		driver.visible = renderVisibleTry;
+		if (ROOT_SUSPENSE && TRANSITION_ROOT_DRIVER) ensureTransitionSuspense();
+	}
+}
+
+export function installActivityVisibilityDriver(
+	find: ScheduledVisibilityDriver['find'],
+	rehide: NonNullable<ScheduledVisibilityDriver['rehide']>,
+	retryActivity: NonNullable<ScheduledVisibilityDriver['retryActivity']>,
+): void {
+	if (SCHEDULED_VISIBILITY_DRIVER === null) {
+		SCHEDULED_VISIBILITY_DRIVER = {
+			find,
+			holdsNativeRead: null,
+			reveal: null,
+			visible: null,
+			rehide,
+			retryActivity,
+		};
+	} else {
+		SCHEDULED_VISIBILITY_DRIVER.rehide = rehide;
+		SCHEDULED_VISIBILITY_DRIVER.retryActivity = retryActivity;
+	}
 }
 
 /**
@@ -851,9 +1043,9 @@ export function queueRefAttach(scope: Scope, ref: any, el: Element | FragmentIns
 		op: transaction !== null ? transaction.ops.length : COMMIT_OP,
 	};
 	(WIP_CAPTURE !== null ? WIP_CAPTURE.refs : refAttachQueue).push(entry);
-	if (WIP_CAPTURE === null && NATIVE_READ_DRIVER) {
+	if (WIP_CAPTURE === null && NATIVE_READ_PUBLICATIONS) {
 		const owner = scope.block.idState.renderOwner;
-		if (owner !== undefined) NATIVE_READ_DRIVER.stampQueuedPublication(owner, entry);
+		if (owner !== undefined) NATIVE_READ_PUBLICATIONS.stampQueuedPublication(owner, entry);
 	}
 }
 // Only manual-slot provider invocations install this capability. Ordinary custom
@@ -907,6 +1099,8 @@ export function invokeManualHook<T>(
 
 export function withSlot<T>(sym: HookSlot, fn: (...a: any[]) => T, ...args: any[]): T;
 export function withSlot<T>(sym: HookSlot, fn: (...a: any[]) => T, ...args: any[]): T {
+	// A custom hook inside a cached call must not replace its throwing resolver.
+	if (rejectCachedHook) rejectCachedHook();
 	resolveSlot = resolveCustomSlot;
 	const driver = MANUAL_HOOK_DRIVER;
 	const pending = driver?.pending;
@@ -951,6 +1145,7 @@ export function useEffectEvent<F extends (...args: any[]) => any>(fn: F, slot?: 
 	if (rare.eventRender === 0) rare.eventRender = 1;
 	let s = scope.hooks?.get(slot) as EffectEventCell | undefined;
 	if (s === undefined) {
+		markEffectEventUpdatesUsed();
 		installCommitWork();
 		drainEffectEventUpdates = drainQueuedEffectEventUpdates;
 		s = { impl: fn, active: true };
@@ -990,9 +1185,10 @@ export function useEffectEvent<F extends (...args: any[]) => any>(fn: F, slot?: 
  */
 export function installHydrationDriver(): void {
 	startHydration();
-	// A hydration attempt that misses or suspends is dropped and retried.
+	// A hydration attempt that misses or suspends (including raw thrown wakeables)
+	// is dropped and retried. Commit-work, presentation, signal, and boundary paths
+	// install capture on demand.
 	installRootSuspense();
-	installCapture();
 	supplyNativeAdoptionMiss();
 	HYDRATION_DRIVER ??= {
 		releaseNativeAdoptions,
@@ -1005,10 +1201,12 @@ export function installHydrationDriver(): void {
 		HYDRATION_OPTIONAL_DOM_USED ? createHydrationOptionalDom() : null!;
 	HYDRATION_SUSPENSE_FACTORY ??= () =>
 		HYDRATION_SUSPENSE_USED ? createHydrationSuspense() : null!;
+	HYDRATION_SLOTS_FACTORY ??= () => (HYDRATION_SLOTS_USED ? createHydrationSlots() : null!);
 }
 
 let activityRefCreated: ((block: Block, target: Element | FragmentInstance) => void) | null = null;
-export let activityInsertionEffectCreated: ((block: Block) => void) | null = null;
+export let activityInsertionEffectCreated: ((block: Block, effect: EffectSlot) => void) | null =
+	null;
 export let activityRefOwners: WeakMap<Block, boolean> | null = null;
 let liveActivityCount = 0;
 
@@ -1016,7 +1214,8 @@ export function noop(): void {}
 
 export function queueControlledCommit<T>(queue: T[], item: T): void {
 	if (drainControlledSyncs === noop) {
-		COMMIT_WORK = true;
+		markCommitWork();
+		markControlledSyncsUsed();
 		drainControlledSyncs = drainQueuedControlledSyncs;
 	}
 	queue.push(item);
@@ -1058,7 +1257,8 @@ function devFormLifetime(owner: Scope): { active: boolean } {
 
 export function queueDevFormCheck(queue: DevFormCheck[], el: Element, owner: Scope | null): void {
 	if (drainControlledSyncs === noop) {
-		COMMIT_WORK = true;
+		markCommitWork();
+		markControlledSyncsUsed();
 		drainControlledSyncs = drainQueuedControlledSyncs;
 	}
 	const check = { element: el, lifetime: owner === null ? null : devFormLifetime(owner) };
@@ -1105,21 +1305,35 @@ export function armControlledBase(el: Element): ControlledState {
 		// The restore pass rides the delegated dispatchers — an armed control
 		// must hear its native edit events even when NO component listens
 		// (React attaches root listeners eagerly; octane delegates lazily).
-		delegateEvents(RESTORE_EVENT_LIST);
+		__delegateEvents(RESTORE_EVENT_LIST, RESTORE_EVENT_FLAGS);
 	}
 	return ctrl;
 }
 
 // Only applications using Activity retain portal visibility bookkeeping.
 export let activityPortalCreated: ((block: Block) => void) | null = null;
+let activityTrackingGeneration = 0;
+
+export function ensureActivityRefState(): WeakMap<Element | FragmentInstance, ActivityRefState> {
+	return (activityRefState ??= new WeakMap());
+}
+
+export function ensureActivityRefOwners(): WeakMap<Block, boolean> {
+	return (activityRefOwners ??= new WeakMap());
+}
 
 export function retainActivityTracking(): void {
-	liveActivityCount++;
-	activityPortalCreated ??= registerActivityPortal;
-	activityRefCreated ??= registerActivityRef;
-	activityInsertionEffectCreated ??= registerActivityInsertionEffect;
-	activityRefState ??= new WeakMap();
-	activityRefOwners ??= new WeakMap();
+	markActivitySlotsUsed();
+	if (liveActivityCount++ === 0) {
+		// A hidden Activity withholds its subtree's insertion effects from the
+		// queue it read before rendering that subtree. A capture installed later,
+		// by the subtree's first effect hook, would take those effects instead.
+		installCapture();
+		activityTrackingGeneration++;
+		activityPortalCreated = registerActivityPortal;
+		activityRefCreated = registerActivityRef;
+		activityInsertionEffectCreated = registerActivityInsertionEffect;
+	}
 }
 
 export function releaseActivityTracking(): void {
@@ -1127,12 +1341,12 @@ export function releaseActivityTracking(): void {
 	activityRefCreated = null;
 	activityInsertionEffectCreated = null;
 	activityPortalCreated = null;
-	const refs = activityRefState;
+	const generation = activityTrackingGeneration;
 	// The block's cleanup runs before descendant ref teardowns. Keep their
 	// committed records until this synchronous deletion/commit finishes, then
 	// remove the optional hooks entirely. A new Activity cancels this release.
 	queueMicrotask(() => {
-		if (liveActivityCount === 0 && activityRefState === refs) {
+		if (liveActivityCount === 0 && activityTrackingGeneration === generation) {
 			activityRefState = null;
 			activityRefOwners = null;
 		}
@@ -1159,4 +1373,93 @@ function registerEnabledRootErrorHandlers(root: Block, options: RootOptions | un
 		onUncaughtError,
 		onRecoverableError,
 	});
+}
+
+export let BAGS_STAGED = false;
+
+/**
+ * Record one binding the compiled template found changed, or any binding of a
+ * resumed bag (the bag itself when it equals the committed value, so a later
+ * render can revert a cell).
+ *
+ * A compiled handler bundle compares itself in the template and, when it changed
+ * or its bag resumed, passes its callback against the bag as its committed
+ * value, then itself and its captures (or, for arity N, its argument array): it
+ * records the whole pending bundle, so the commit function tests its first cell
+ * alone. A resumed bundle that did not change commits its own values back. A
+ * handler's signal authority refreshes in the template, through
+ * setEventHandler, which this recorder never names: a template without
+ * handlers does not retain it.
+ *
+ * Lives below `TRANSITION_JOURNAL` alongside `BAGS_STAGED` so oxc folds the
+ * journal check when absent and assigning `BAGS_STAGED` needs no helper call
+ * on the first staged update.
+ */
+// Keyed list reconciliation driver. Only @for, mapSlot, keyed descriptors, and
+// portals install it; unkeyed de-opt arrays use the compact positional
+// reconciler in lists.ts so non-keyed childSlot bundles drop reconcileKeyed.
+export let KEYED_RECONCILER: typeof reconcileKeyed | null = null;
+
+export function installKeyedReconciler(): void {
+	enableKeyedLists();
+	KEYED_RECONCILER = reconcileKeyed;
+}
+
+export function bagRecord(
+	s: Scope,
+	next: any[] | null,
+	cell: number,
+	value: unknown,
+	committed: unknown,
+	bundle?: HandlerBundle,
+	a0?: unknown,
+	a1?: unknown,
+): any[] | null {
+	const bag = s.slots[0] as any;
+	const changed = value !== committed;
+	if (next === null) {
+		// The render's first record stages the bag, inline: a changed row costs
+		// its recorders and `C` alone.
+		let state = bag.$;
+		if (!changed && state <= BAG_SIZE) return null;
+		const size = state & BAG_SIZE;
+		if (state > BAG_SIZE) next = bagResume(bag);
+		else {
+			next = bag.next;
+			if (typeof next === 'function') {
+				// Kept packed: the commit function reads every cell. A longer pooled
+				// array's extra cells go unread.
+				const commit = next;
+				next = bag.next = BAG_POOL.pop() ?? [];
+				while (next.length < size + 3) next.push(bag);
+				next[size + 2] = commit;
+			}
+			// A loop, not fill(): a builtin call costs more than a few cells.
+			for (let i = size - 1; i >= 0; i--) next![i] = bag;
+			bag.$ = state |= BAG_STAGED;
+		}
+		// A render that may be dropped queues `C` now, a resumed bag included;
+		// one that cannot commits it from the template's trailing bagDone.
+		const transaction = ROOT_RENDER_TRANSACTION;
+		if (
+			(state & BAG_QUEUED) === 0 &&
+			transaction !== null &&
+			!hydrating &&
+			((TRANSITION_JOURNAL && TRANSITION_JOURNAL_DEPTH !== 1) ||
+				s.block.createdStamp !== ROOT_DISCARD_STAMP)
+		) {
+			next![size] = s;
+			next![size + 1] = transaction.ops.length;
+			bag.$ = state | BAG_QUEUED;
+			BAGS_STAGED = true;
+			transaction.ops.push(commitQueuedBag, bag);
+		}
+	}
+	next![cell] = changed ? value : bag;
+	if (bundle !== undefined) {
+		const args = bundle.args;
+		if (args !== EMPTY_ARGS) next![cell + 1] = changed ? a0 : bag;
+		if (args === 2 || args === -2) next![cell + 2] = changed ? a1 : bag;
+	}
+	return next;
 }

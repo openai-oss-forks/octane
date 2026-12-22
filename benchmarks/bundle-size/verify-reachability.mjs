@@ -132,6 +132,14 @@ const EXPECTED_SNAPSHOTS = Object.freeze({
 		portalCleaned: true,
 		cleaned: true,
 	},
+	'guest-home': {
+		adopted: true,
+		initial: 'Atlas',
+		label: 'Read Fables',
+		moved: true,
+		heading: 'About the library',
+		cleaned: true,
+	},
 	'split-shell': {
 		adopted: true,
 		greeting: 'welcome',
@@ -145,6 +153,20 @@ const EXPECTED_SNAPSHOTS = Object.freeze({
 		pending: 'loading',
 		resolved: 'ready',
 		transition: 'next',
+		cleaned: true,
+	},
+	'activity-only': {
+		initiallyHidden: true,
+		updatedWhileHidden: true,
+		revealedText: 'v2:1',
+		revealedVisible: true,
+		rehidden: true,
+		cleaned: true,
+	},
+	'activity-transition': {
+		initiallyHidden: true,
+		updatedHidden: true,
+		revealedText: 'v2:2',
 		cleaned: true,
 	},
 	'render-errors': {
@@ -268,6 +290,8 @@ export async function verifyScenario(id, code, serverMarkup) {
 		virtualConsole,
 	});
 	const { window } = dom;
+	// The router resets scroll after committing a route. jsdom has no viewport.
+	if (id === 'guest-home') window.scrollTo = () => {};
 	const container = window.document.createElement('div');
 	container.id = id === 'cli-spa-starter' ? 'root' : 'octane-reachability-root';
 	window.document.body.appendChild(container);

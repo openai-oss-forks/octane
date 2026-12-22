@@ -34,7 +34,7 @@ export function inferRspackEnvironment(target) {
 	return 'client';
 }
 
-const LOADER_OPTION_KEYS = new Set([
+const SHARED_OPTION_KEYS = [
 	'root',
 	'environment',
 	'hmr',
@@ -49,9 +49,16 @@ const LOADER_OPTION_KEYS = new Set([
 	'universalRuntime',
 	'layerSpecializations',
 	'textTypes',
+];
+// The plugin sets `crossOriginWorkerHost` from Rspack's `output.publicPath`,
+// and passes `sharedWorkerHost` on.
+const LOADER_OPTION_KEYS = new Set([
+	...SHARED_OPTION_KEYS,
+	'crossOriginWorkerHost',
+	'sharedWorkerHost',
 ]);
 const PLUGIN_OPTION_KEYS = new Set([
-	...LOADER_OPTION_KEYS,
+	...SHARED_OPTION_KEYS,
 	'parallel',
 	'runtime',
 	'transpile',
@@ -59,7 +66,9 @@ const PLUGIN_OPTION_KEYS = new Set([
 	'clientBuildMode',
 	'dataWorker',
 	'dataClient',
+	'sharedWorkerHost',
 	'data',
+	'routes',
 ]);
 const LAYER_SPECIALIZATION_KEYS = new Set(['runtime', 'renderers', 'universalRuntime']);
 
@@ -209,6 +218,27 @@ function normalizeOptions(value, plugin) {
 	if (plugin && options.dataClient !== undefined && options.dataWorker !== undefined) {
 		throw new TypeError('@octanejs/rspack-plugin: pass `dataClient` or `dataWorker`, not both.');
 	}
+	if (options.sharedWorkerHost !== undefined && options.sharedWorkerHost !== 'dataWorker') {
+		throw new TypeError("@octanejs/rspack-plugin: `sharedWorkerHost` must be 'dataWorker'.");
+	}
+	if (
+		plugin &&
+		options.sharedWorkerHost !== undefined &&
+		options.dataWorker === undefined &&
+		options.dataClient === undefined
+	) {
+		throw new TypeError(
+			"@octanejs/rspack-plugin: `sharedWorkerHost: 'dataWorker'` needs `dataWorker` or `dataClient`.",
+		);
+	}
+	if (
+		plugin &&
+		options.routes !== undefined &&
+		typeof options.routes !== 'boolean' &&
+		(options.routes === null || typeof options.routes !== 'object' || Array.isArray(options.routes))
+	) {
+		throw new TypeError('@octanejs/rspack-plugin: `routes` must be a boolean or { dir?, out? }.');
+	}
 	if (plugin && options.dataClient !== undefined && options.data === false) {
 		throw new TypeError(
 			'@octanejs/rspack-plugin: `dataClient` needs the generated `octane/data/manifest`; drop `data: false`.',
@@ -239,6 +269,7 @@ function normalizeOptions(value, plugin) {
 	assertBooleanOption(options, 'profile');
 	assertBooleanOption(options, 'strong');
 	assertBooleanOption(options, 'requireDirective');
+	assertBooleanOption(options, 'crossOriginWorkerHost');
 	if (
 		options.exclude !== undefined &&
 		(!Array.isArray(options.exclude) || options.exclude.some((entry) => typeof entry !== 'string'))
@@ -300,6 +331,12 @@ function normalizeOptions(value, plugin) {
 		...(options.textTypes === undefined
 			? null
 			: { textTypes: Object.freeze({ tsconfig: options.textTypes.tsconfig }) }),
+		...(options.crossOriginWorkerHost === undefined
+			? null
+			: { crossOriginWorkerHost: options.crossOriginWorkerHost }),
+		...(options.sharedWorkerHost === undefined
+			? null
+			: { sharedWorkerHost: options.sharedWorkerHost }),
 		...(plugin && parallel !== undefined ? { parallel } : null),
 		...(plugin && options.clientBuildMode !== undefined
 			? { clientBuildMode: options.clientBuildMode }
@@ -309,6 +346,7 @@ function normalizeOptions(value, plugin) {
 		...(plugin && options.dataWorker !== undefined ? { dataWorker: options.dataWorker } : null),
 		...(plugin && options.dataClient !== undefined ? { dataClient: options.dataClient } : null),
 		...(plugin && options.data !== undefined ? { data: options.data } : null),
+		...(plugin && options.routes !== undefined ? { routes: options.routes } : null),
 		...(plugin && options.cssModuleConstants !== undefined
 			? { cssModuleConstants: options.cssModuleConstants }
 			: null),
@@ -346,7 +384,8 @@ export function getOctaneRspackBuildInfo(module) {
 		typeof value.canonicalId === 'string' &&
 		(value.transformKind === 'compile' ||
 			value.transformKind === 'slots' ||
-			value.transformKind === 'client-only-stub') &&
+			value.transformKind === 'client-only-stub' ||
+			value.transformKind === 'server-stubs') &&
 		typeof value.serverRpc === 'boolean' &&
 		(value.resourceQuery === undefined || typeof value.resourceQuery === 'string') &&
 		(value.independentWidgets === undefined || Array.isArray(value.independentWidgets)) &&

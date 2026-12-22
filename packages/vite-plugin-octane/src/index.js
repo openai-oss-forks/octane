@@ -14,6 +14,7 @@ import {
 	analyzeIslandsShell,
 } from 'octane/compiler/bundler';
 import {
+	createRpcRegistry,
 	createServerCallHost,
 	handleRpcRequest as handleServerRpcRequest,
 	runServerRequest,
@@ -52,7 +53,7 @@ import { patch_global_fetch, is_rpc_request } from '@ripple-ts/adapter/rpc';
 import { get_route_entry_export_name, get_route_entry_path } from './routes.js';
 
 // Re-export route classes + config helpers (public API surface).
-export { RenderRoute, ServerRoute } from './routes.js';
+export { RenderRoute, RouterRoute, ServerRoute } from './routes.js';
 export { OCTANE_NONCE_STATE_KEY } from './constants.js';
 export {
 	DEFAULT_OUTDIR,
@@ -87,6 +88,9 @@ const requireFromPlugin = createRequire(import.meta.url);
 // Mirrors octane/compiler/vite's full-compiler surface. Keeping this list in
 // sync is especially important for production `module server` discovery.
 const OCTANE_EXTENSIONS = ['.tsrx', '.tsx'];
+const RPC_PATH_PREFIX = '/_$_ripple_rpc_$_/';
+// The id each compiled browser stub sends: `_$__serverRpc("<id>", …)`.
+const SERVER_RPC_ID = /_\$__serverRpc(?:Stream)?\("([a-f0-9]{8})"/g;
 
 /** Preserve Vite's HTML asset URL contract for the separately emitted entry.
  * @param {string} filename @param {string} htmlFile @param {ResolvedConfig} config
@@ -240,7 +244,7 @@ function has_islands_route(config) {
  * @returns {boolean}
  */
 function has_only_islands_routes(config) {
-	const routes = config?.router.routes.filter((route) => route.type === 'render') ?? [];
+	const routes = config?.router.routes.filter((route) => route.type !== 'server') ?? [];
 	return routes.length > 0 && routes.every((route) => route.hydrate === 'islands');
 }
 
@@ -394,9 +398,13 @@ function createIslandsShellWarnings(server, projectRoot) {
 function collect_hydrate_module_paths(config) {
 	if (!has_route_config(config)) return [];
 	const cfg = /** @type {ResolvedOctaneConfig} */ (config);
-	const entries = cfg.router.routes
-		.filter((r) => r.type === 'render')
-		.flatMap((r) => [get_route_entry_path(/** @type {RenderRoute} */ (r).entry), r.layout]);
+	const entries = cfg.router.routes.flatMap((r) =>
+		r.type === 'render'
+			? [get_route_entry_path(r.entry), r.layout]
+			: r.type === 'router'
+				? [r.routes]
+				: [],
+	);
 	if (cfg.router.preHydrate) entries.push(cfg.router.preHydrate);
 	if (cfg.data) entries.push(cfg.data);
 	entries.push(
@@ -451,10 +459,12 @@ async function hydrate_entry_features(context, config, entries, clientBuild, pro
 		rootBoundary,
 		independentHydration: clientBuild.metadata().capabilities.independentHydration,
 		streamedSignals: clientBuild.hasStreamedSignals,
-		// A root boundary or the data module's DataRoot wraps the route in a body no proof covers.
+		// A root boundary, the data module's DataRoot, or a RouterRoute's provider
+		// wraps the route in a body no proof covers.
 		voidRoot:
 			!rootBoundary &&
 			!config.data &&
+			!config.router.routes.some((route) => route.type === 'router') &&
 			imports.length > 0 &&
 			(await provenVoidImports(context, RESOLVED_VIRTUAL_HYDRATE_ID, imports)).length ===
 				imports.length,
@@ -486,7 +496,7 @@ async function hydrate_entry_features(context, config, entries, clientBuild, pro
  * it). An explicit `profile` (true or false) always takes precedence over
  * `devtools`.
  *
- * @param {{ hmr?: boolean, output?: 'js' | 'ts', profile?: boolean, devtools?: boolean, strong?: boolean, textTypes?: import('octane/compiler/vite').OctaneVitePluginOptions['textTypes'], knownAttributeSpreads?: import('octane/compiler/vite').OctaneVitePluginOptions['knownAttributeSpreads'], domBindingFixedProps?: import('octane/compiler/vite').OctaneVitePluginOptions['domBindingFixedProps'], opaqueSignalHandles?: boolean, exclude?: string[], requireDirective?: boolean, renderers?: import('@octanejs/app-core').ExperimentalRendererConfigOptions, cssModuleConstants?: import('octane/compiler/vite').OctaneVitePluginOptions['cssModuleConstants'], dataWorker?: string, dataClient?: string, data?: boolean }} [inlineOptions]
+ * @param {{ hmr?: boolean, output?: 'js' | 'ts', profile?: boolean, devtools?: boolean, strong?: boolean, textTypes?: import('octane/compiler/vite').OctaneVitePluginOptions['textTypes'], knownAttributeSpreads?: import('octane/compiler/vite').OctaneVitePluginOptions['knownAttributeSpreads'], domBindingFixedProps?: import('octane/compiler/vite').OctaneVitePluginOptions['domBindingFixedProps'], opaqueSignalHandles?: boolean, exclude?: string[], requireDirective?: boolean, renderers?: import('@octanejs/app-core').ExperimentalRendererConfigOptions, cssModuleConstants?: import('octane/compiler/vite').OctaneVitePluginOptions['cssModuleConstants'], dataWorker?: string, dataClient?: string, sharedWorkerHost?: 'dataWorker', data?: boolean, crossOriginIsolation?: boolean }} [inlineOptions]
  * @returns {Plugin[]}
  */
 export function octane(inlineOptions = {}) {
@@ -522,6 +532,8 @@ export function octane(inlineOptions = {}) {
 	let islandsEntryFile = null;
 	/** @type {Set<string>} Vite-root paths of modules containing `module server` */
 	const serverModuleModules = new Set();
+	/** @type {Map<string, string>} Dev: server function id → the Vite-root path declaring it */
+	const serverFunctionModules = new Map();
 	/** @type {ViteDevServer | undefined} */
 	let devServer;
 	const clientBuild = createClientBuildState((buildId) => {
@@ -597,11 +609,6 @@ export function octane(inlineOptions = {}) {
 						// raw Octane dependency to `exclude`; preserve that list here.
 						...new Set([...exclude, 'octane', 'octane/compiler', ...SERVER_ONLY_ADAPTER_IDS]),
 					],
-				},
-				// Raw binding packages are supplied recursively by the compiler plugin;
-				// these core entrypoints remain explicit metaframework dependencies.
-				ssr: {
-					noExternal: ['octane', 'octane/compiler'],
 				},
 			};
 
@@ -694,6 +701,13 @@ export function octane(inlineOptions = {}) {
 			}
 
 			return base;
+		},
+
+		configEnvironment(name) {
+			// The compiler plugin adds raw bindings. The app plugin adds core entrypoints.
+			if (name === 'ssr') {
+				return { resolve: { noExternal: ['octane', 'octane/compiler'] } };
+			}
 		},
 
 		/**
@@ -915,6 +929,7 @@ export function octane(inlineOptions = {}) {
 						devClientBuild: !isBuild,
 						...features,
 						data: Boolean(loaded?.data),
+						router: loaded?.router.routes.some((route) => route.type === 'router') ?? false,
 					}),
 				);
 				return fs.readFileSync(file, 'utf-8');
@@ -944,17 +959,25 @@ export function octane(inlineOptions = {}) {
 		/**
 		 * Observe the compiler's client output after the pre-transform. A generated
 		 * __serverRpc or __serverRpcStream call is an exact, syntax-level signal that
-		 * this source owns a `module server`; production uses the collected paths as
-		 * static SSR imports.
+		 * this source owns a `module server`, including through its `?server`
+		 * stubs. Production uses the collected paths as static SSR imports; dev
+		 * RPC loads a function's module on its first call.
 		 */
 		transform(code, id, options) {
-			if (!isBuild || options?.ssr || !is_octane_module_path(id.split('?')[0])) return null;
+			if (options?.ssr || !is_octane_module_path(id.split('?')[0])) return null;
 			if (!code.includes('_$__serverRpc')) return null;
 			const file = id.split('?')[0];
 			const relative = path.relative(root, file);
 			const isWithinRoot =
 				relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-			serverModuleModules.add(isWithinRoot ? '/' + relative.split(path.sep).join('/') : file);
+			const moduleId = isWithinRoot ? '/' + relative.split(path.sep).join('/') : file;
+			if (isBuild) {
+				serverModuleModules.add(moduleId);
+			} else {
+				for (const [, hash] of code.matchAll(SERVER_RPC_ID)) {
+					serverFunctionModules.set(hash, moduleId);
+				}
+			}
 			return null;
 		},
 
@@ -1050,7 +1073,14 @@ export function octane(inlineOptions = {}) {
 
 					// RPC requests for `module server` declarations.
 					if (is_rpc_request(url.pathname)) {
-						await handleRpcRequest(req, res, vite, octaneConfig.server.trustProxy, octaneConfig);
+						await handleRpcRequest(
+							req,
+							res,
+							vite,
+							octaneConfig.server.trustProxy,
+							octaneConfig,
+							serverFunctionModules,
+						);
 						return;
 					}
 
@@ -1060,7 +1090,7 @@ export function octane(inlineOptions = {}) {
 						return;
 					}
 
-					// A catch-all RenderRoute ('/*splat') also matches every module /
+					// A catch-all RenderRoute ('/*splat') or RouterRoute also matches every module /
 					// asset / Vite-internal request. Those belong to Vite's transform
 					// middleware, not SSR — skip them BEFORE the (per-request) config
 					// reload below so module requests stay cheap. ServerRoutes are not
@@ -1071,7 +1101,7 @@ export function octane(inlineOptions = {}) {
 					if (typeof config.publicDir === 'string' && config.publicDir !== '') {
 						fileRoots.push(config.publicDir);
 					}
-					if (match.route.type === 'render' && isViteOwnedUrl(url, fileRoots)) {
+					if (match.route.type !== 'server' && isViteOwnedUrl(url, fileRoots)) {
 						next();
 						return;
 					}
@@ -1121,14 +1151,15 @@ export function octane(inlineOptions = {}) {
 							},
 							signalOwners,
 							async () => {
-								if (freshMatch.route.type === 'render') {
+								const route = freshMatch.route;
+								if (route.type !== 'server') {
 									return runMiddlewareChain(
 										context,
 										globalMiddlewares,
-										freshMatch.route.before || [],
+										route.before || [],
 										async () =>
 											handleRenderRoute(
-												/** @type {RenderRoute} */ (freshMatch.route),
+												route,
 												context,
 												vite,
 												octaneConfig ?? undefined,
@@ -1138,16 +1169,18 @@ export function octane(inlineOptions = {}) {
 										[],
 									);
 								}
-								return handleServerRoute(freshMatch.route, context, globalMiddlewares);
+								return handleServerRoute(route, context, globalMiddlewares);
 							},
 						);
 
+						setDevServerHeaders(res, vite);
 						await sendWebResponse(res, response);
 					} catch (error) {
 						console.error('[@octanejs/vite-plugin] Request error:', error);
 						vite.ssrFixStacktrace(/** @type {Error} */ (error));
 						// sendWebResponse already aborted a response whose headers were sent.
 						if (res.headersSent) return;
+						setDevServerHeaders(res, vite);
 						res.statusCode = 500;
 						res.setHeader('Content-Type', 'text/html');
 						res.end(
@@ -1480,7 +1513,9 @@ export function octane(inlineOptions = {}) {
 	 *   cssModuleConstants?: import('octane/compiler/vite').OctaneVitePluginOptions['cssModuleConstants'],
 	 *   dataWorker?: string,
 	 *   dataClient?: string,
+	 *   sharedWorkerHost?: 'dataWorker',
 	 *   data?: boolean,
+	 *   crossOriginIsolation?: boolean,
 	 *   __onIndependentWidgets?: (id: string, environment: string, templates: any[], streamedSignals: boolean) => void,
 	 *   __clientBuildId?: () => string,
 	 * }}
@@ -1516,7 +1551,13 @@ export function octane(inlineOptions = {}) {
 	}
 	if (inlineOptions.dataWorker !== undefined) compilerOptions.dataWorker = inlineOptions.dataWorker;
 	if (inlineOptions.dataClient !== undefined) compilerOptions.dataClient = inlineOptions.dataClient;
+	if (inlineOptions.sharedWorkerHost !== undefined) {
+		compilerOptions.sharedWorkerHost = inlineOptions.sharedWorkerHost;
+	}
 	if (inlineOptions.data !== undefined) compilerOptions.data = inlineOptions.data;
+	if (inlineOptions.crossOriginIsolation !== undefined) {
+		compilerOptions.crossOriginIsolation = inlineOptions.crossOriginIsolation;
+	}
 	const compilerPlugin = /** @type {Plugin} */ (octaneCompiler(compilerOptions));
 	const compilerConfigHook = compilerPlugin.config;
 	if (typeof compilerConfigHook === 'function') {
@@ -1566,6 +1607,27 @@ export function defineConfig(/** @type {OctaneConfigOptions} */ options) {
 // server/node-http.js (shared with the production server + serverless wrapper).
 // ============================================================================
 
+// Headers that frame one body's bytes. Vite sets its own for the bodies it
+// serves; a configured value would misframe the bodies written here.
+const BODY_FRAMING_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding']);
+
+/**
+ * Vite adds `server.headers`, and with them the `crossOriginIsolation` headers,
+ * only to the responses its own middlewares serve. Set them on a response
+ * Octane's dev middleware writes itself, before that response's own headers,
+ * which replace any of the same name.
+ *
+ * @param {import('node:http').ServerResponse} res
+ * @param {import('vite').ViteDevServer} vite
+ */
+function setDevServerHeaders(res, vite) {
+	for (const [name, value] of Object.entries(vite.config.server.headers ?? {})) {
+		if (value !== undefined && !BODY_FRAMING_HEADERS.has(name.toLowerCase())) {
+			res.setHeader(name, value);
+		}
+	}
+}
+
 /**
  * Handle a dev RPC request for `module server` declarations.
  *
@@ -1574,12 +1636,25 @@ export function defineConfig(/** @type {OctaneConfigOptions} */ options) {
  * @param {import('vite').ViteDevServer} vite
  * @param {boolean} trustProxy
  * @param {OctaneConfigOptions | null} config
+ * @param {Map<string, string>} serverFunctionModules
  */
-async function handleRpcRequest(req, res, vite, trustProxy, config) {
+async function handleRpcRequest(req, res, vite, trustProxy, config, serverFunctionModules) {
 	try {
 		const webRequest = nodeRequestToWebRequest(req, res, { trustProxy });
 		const asyncContext = getDevAsyncContext(config);
 		const signalOwners = await loadDevSignalRequestHooks(vite);
+		// A function registers when its module evaluates. Load a module only the
+		// browser has reached, such as a lazy route's `?server` import, before
+		// middleware asks which function a call names.
+		/** @param {string} hash */
+		const loadServerFunction = async (hash) => {
+			const moduleId = serverFunctionModules.get(hash);
+			if (moduleId === undefined) return;
+			const rpcModules = /** @type {any} */ (globalThis).rpc_modules ?? createRpcRegistry();
+			/** @type {any} */ (globalThis).rpc_modules = rpcModules;
+			if (!rpcModules.has(hash)) await vite.ssrLoadModule(moduleId);
+		};
+		await loadServerFunction(new URL(webRequest.url).pathname.slice(RPC_PATH_PREFIX.length));
 
 		const response = await handleServerRpcRequest(webRequest, {
 			async resolveFunction(hash) {
@@ -1610,7 +1685,12 @@ async function handleRpcRequest(req, res, vite, trustProxy, config) {
 			},
 			async batchServerFunctions(body, invoke, limits) {
 				const { executeServerFunctionBatch } = await vite.ssrLoadModule('octane/server');
-				return executeServerFunctionBatch(body, invoke, limits);
+				return executeServerFunctionBatch(
+					body,
+					(/** @type {Parameters<typeof invoke>[0]} */ member, /** @type {AbortSignal} */ signal) =>
+						loadServerFunction(member.hash).then(() => invoke(member, signal)),
+					limits,
+				);
 			},
 			resultLimits: config?.server?.rpc?.resultLimits,
 			asyncContext,
@@ -1621,11 +1701,13 @@ async function handleRpcRequest(req, res, vite, trustProxy, config) {
 			maxBodyBytes: config?.server?.rpc?.maxBodyBytes,
 		});
 
+		setDevServerHeaders(res, vite);
 		await sendWebResponse(res, response);
 	} catch (error) {
 		console.error('[@octanejs/vite-plugin] RPC error:', error);
 		// sendWebResponse already aborted a response whose headers were sent.
 		if (res.headersSent) return;
+		setDevServerHeaders(res, vite);
 		res.statusCode = 500;
 		res.setHeader('Content-Type', 'application/json');
 		res.end(JSON.stringify({ error: 'Internal Server Error' }));

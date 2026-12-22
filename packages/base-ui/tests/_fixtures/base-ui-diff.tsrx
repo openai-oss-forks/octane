@@ -6,6 +6,8 @@ import { Meter } from '@octanejs/base-ui/meter';
 import { NumberField } from '@octanejs/base-ui/number-field';
 import { Progress } from '@octanejs/base-ui/progress';
 import { Tabs } from '@octanejs/base-ui/tabs';
+import { Collapsible } from '@octanejs/base-ui/collapsible';
+import { Accordion } from '@octanejs/base-ui/accordion';
 import { Toggle } from '@octanejs/base-ui/toggle';
 import { ToggleGroup } from '@octanejs/base-ui/toggle-group';
 import { Avatar } from '@octanejs/base-ui/avatar';
@@ -24,6 +26,8 @@ import { Popover } from '@octanejs/base-ui/popover';
 import { Menu } from '@octanejs/base-ui/menu';
 import { Toast } from '@octanejs/base-ui/toast';
 import { Menubar } from '@octanejs/base-ui/menubar';
+import { NavigationMenu } from '@octanejs/base-ui/navigation-menu';
+import { Drawer } from '@octanejs/base-ui/drawer';
 import { ContextMenu } from '@octanejs/base-ui/context-menu';
 import { Tooltip } from '@octanejs/base-ui/tooltip';
 import { PreviewCard } from '@octanejs/base-ui/preview-card';
@@ -70,10 +74,15 @@ export function SeparatorVertical() @{
 	<Separator orientation="vertical" className="sep" />
 }
 
-// render-prop ELEMENT form — the separator's props (role/aria/data-*) are cloned onto
-// a user-supplied <hr/>, external className concatenates.
+// A render function that returns a user-supplied <hr/> with the separator's props
+// (role/aria/data-*) spread onto it; the external className concatenates.
 export function SeparatorRenderElement() @{
 	<Separator className="sep" render={(props) => <hr {...props} data-user="1" />} />
+}
+
+// An element passed as `render`, which Octane rejects (Octane only).
+export function SeparatorElementRender() @{
+	<Separator render={(<hr />) as never} />
 }
 
 // render-prop FUNCTION form — the callback receives merged props and returns JSX.
@@ -803,6 +812,65 @@ export function PopoverHoverCloseDelay() @{
 	</div>
 }
 
+// Popover whose `openOnHover` changes after mount: the trigger's hover listeners must follow it.
+export function PopoverHoverToggle(props: { openOnHover: boolean }) @{
+	const hostRef = useRef(null);
+	<div>
+		<div ref={hostRef} class="pop-host" />
+		<Popover.Root>
+			<Popover.Trigger
+				className="pop-trigger"
+				openOnHover={props.openOnHover}
+				delay={0}
+				closeDelay={0}
+			>
+				Open
+			</Popover.Trigger>
+			<Popover.Portal container={hostRef}>
+				<Popover.Positioner className="pop-positioner">
+					<Popover.Popup className="pop-popup">
+						<Popover.Close className="pop-close">Close</Popover.Close>
+					</Popover.Popup>
+				</Popover.Positioner>
+			</Popover.Portal>
+		</Popover.Root>
+	</div>
+}
+
+// An open Popover whose portal container switches between two hosts.
+export function PopoverContainerSwitch(props: { second: boolean }) @{
+	const firstRef = useRef(null);
+	const secondRef = useRef(null);
+	<div>
+		<div ref={firstRef} class="host-first" />
+		<div ref={secondRef} class="host-second" />
+		<Popover.Root defaultOpen>
+			<Popover.Trigger className="pop-trigger">Open</Popover.Trigger>
+			<Popover.Portal container={props.second ? secondRef : firstRef}>
+				<Popover.Positioner className="pop-positioner">
+					<Popover.Popup className="pop-popup">Content</Popover.Popup>
+				</Popover.Positioner>
+			</Popover.Portal>
+		</Popover.Root>
+	</div>
+}
+
+// An open, non-modal Popover whose portal node takes its `id` from a prop.
+export function PopoverPortalId(props: { portalId: string }) @{
+	const hostRef = useRef(null);
+	<div>
+		<div ref={hostRef} class="pop-host" />
+		<Popover.Root defaultOpen>
+			<Popover.Trigger className="pop-trigger">Open</Popover.Trigger>
+			<Popover.Portal container={hostRef} id={props.portalId}>
+				<Popover.Positioner className="pop-positioner">
+					<Popover.Popup className="pop-popup">Content</Popover.Popup>
+				</Popover.Positioner>
+			</Popover.Portal>
+		</Popover.Root>
+	</div>
+}
+
 // Dialog.Viewport — the scrollable positioning container between the portal and the popup.
 // It carries role="presentation", `hidden` while unmounted, and the nested/open state attributes.
 export function DialogViewportOpen() @{
@@ -854,6 +922,35 @@ export function PopoverViewportOpen() @{
 					</Popover.Popup>
 				</Popover.Positioner>
 			</Popover.Portal>
+		</Popover.Root>
+	</div>
+}
+
+// Popover.Viewport with two triggers whose payloads pick the content, for the morphing transition.
+export function PopoverViewportTriggers() @{
+	const containerRef = useRef(null);
+	<div>
+		<div ref={containerRef} class="portal-host" />
+		<Popover.Root>
+			{({ payload }: { payload: unknown }) => (
+				<>
+					<Popover.Trigger className="trig-0" payload={0}>
+						Trigger 0
+					</Popover.Trigger>
+					<Popover.Trigger className="trig-1" payload={1}>
+						Trigger 1
+					</Popover.Trigger>
+					<Popover.Portal container={containerRef}>
+						<Popover.Positioner>
+							<Popover.Popup initialFocus={false}>
+								<Popover.Viewport>
+									<span class="content">{'Content ' + String(payload)}</span>
+								</Popover.Viewport>
+							</Popover.Popup>
+						</Popover.Positioner>
+					</Popover.Portal>
+				</>
+			)}
 		</Popover.Root>
 	</div>
 }
@@ -1438,6 +1535,57 @@ export function MenuSubmenuInteractive() @{
 	</div>
 }
 
+// Menu whose trigger opens on hover with no delay, for the patient-click behavior.
+export function MenuHoverTrigger() @{
+	const hostRef = useRef(null);
+	<div>
+		<div ref={hostRef} class="menu-host" />
+		<Menu.Root modal={false}>
+			<Menu.Trigger className="menu-trigger" openOnHover delay={0} closeDelay={0}>
+				Open menu
+			</Menu.Trigger>
+			<Menu.Portal container={hostRef}>
+				<Menu.Positioner className="menu-positioner">
+					<Menu.Popup className="menu-popup">
+						<Menu.Item className="menu-item">Cut</Menu.Item>
+					</Menu.Popup>
+				</Menu.Positioner>
+			</Menu.Portal>
+		</Menu.Root>
+	</div>
+}
+
+// Menu with a two-item submenu, for keyboard navigation inside the submenu.
+export function MenuSubmenuKeyboard() @{
+	const hostRef = useRef(null);
+	<div>
+		<div ref={hostRef} class="menu-host" />
+		<Menu.Root modal={false}>
+			<Menu.Trigger className="menu-trigger">Open menu</Menu.Trigger>
+			<Menu.Portal container={hostRef}>
+				<Menu.Positioner className="menu-positioner">
+					<Menu.Popup className="menu-popup">
+						<Menu.Item className="menu-item">Cut</Menu.Item>
+						<Menu.SubmenuRoot>
+							<Menu.SubmenuTrigger className="menu-subtrigger" openOnHover={false}>
+								Share
+							</Menu.SubmenuTrigger>
+							<Menu.Portal container={hostRef}>
+								<Menu.Positioner className="submenu-positioner">
+									<Menu.Popup className="submenu-popup">
+										<Menu.Item className="submenu-item submenu-email">Email</Menu.Item>
+										<Menu.Item className="submenu-item submenu-message">Message</Menu.Item>
+									</Menu.Popup>
+								</Menu.Positioner>
+							</Menu.Portal>
+						</Menu.SubmenuRoot>
+					</Menu.Popup>
+				</Menu.Positioner>
+			</Menu.Portal>
+		</Menu.Root>
+	</div>
+}
+
 // Menubar (CLOSED) — a CompositeRoot of Menu.Triggers sharing one FloatingTree. The `menubar` arm
 // of Menu's parent union, transcribed in stage 1 and inert until now, makes each trigger render as
 // a CompositeItem with `role="menuitem"` instead of a standalone button.
@@ -1534,6 +1682,13 @@ export function ContextMenuInteractive() @{
 			</ContextMenu.Portal>
 		</ContextMenu.Root>
 	</div>
+}
+
+// ContextMenu that can be disabled after mount (Octane only).
+export function ContextMenuToggleDisabled(props: { disabled: boolean }) @{
+	<ContextMenu.Root disabled={props.disabled}>
+		<ContextMenu.Trigger className="ctx-trigger">Right click me</ContextMenu.Trigger>
+	</ContextMenu.Root>
 }
 
 // Menubar (interactive) — for behavior tests: pressing a trigger opens its menu, and the sibling
@@ -1648,4 +1803,89 @@ export function ToastHighPriority() @{
 		<ToastAddHighPriority />
 		<ToastList />
 	</Toast.Provider>
+}
+
+// Navigation menu whose viewport renders inline, without a positioner, beside a control outside it.
+export function NavigationMenuInlineViewport() @{
+	<div>
+		<NavigationMenu.Root>
+			<NavigationMenu.List>
+				<NavigationMenu.Item value="one">
+					<NavigationMenu.Trigger className="nav-one">One</NavigationMenu.Trigger>
+					<NavigationMenu.Content>
+						<a class="nav-one-link" href="#one">
+							One link
+						</a>
+					</NavigationMenu.Content>
+				</NavigationMenu.Item>
+				<NavigationMenu.Item value="two">
+					<NavigationMenu.Trigger className="nav-two">Two</NavigationMenu.Trigger>
+					<NavigationMenu.Content>
+						<a class="nav-two-link" href="#two">
+							Two link
+						</a>
+					</NavigationMenu.Content>
+				</NavigationMenu.Item>
+			</NavigationMenu.List>
+			<NavigationMenu.Viewport className="nav-viewport" />
+		</NavigationMenu.Root>
+		<button class="nav-outside">Outside</button>
+	</div>
+}
+
+// jsdom has no layout, so give the swipe area and popup a height for the swipe math.
+function withHeight(element: HTMLElement | null) {
+	if (element) {
+		Object.defineProperty(element, 'offsetHeight', { configurable: true, value: 100 });
+	}
+}
+
+// Drawer opened by swiping up from its swipe area, which the test can disable mid-gesture.
+export function DrawerSwipeOpen(props: { disabled: boolean }) @{
+	<Drawer.Root>
+		<Drawer.SwipeArea className="drawer-swipe-area" disabled={props.disabled} ref={withHeight} />
+		<Drawer.Portal>
+			<Drawer.Viewport>
+				<Drawer.Popup className="drawer-popup" ref={withHeight}>
+					{'Drawer'}
+				</Drawer.Popup>
+			</Drawer.Viewport>
+		</Drawer.Portal>
+	</Drawer.Root>
+}
+
+// jsdom reports no transition or animation for these panels, so they open without motion.
+export function CollapsibleNoMotion() @{
+	<Collapsible.Root>
+		<Collapsible.Trigger className="collapsible-trigger">{'Toggle'}</Collapsible.Trigger>
+		<Collapsible.Panel>{'Body'}</Collapsible.Panel>
+	</Collapsible.Root>
+}
+
+// An initially open panel that stays in the DOM when closed. Pass its motion as inline
+// styles: jsdom's getComputedStyle resolves those, though not stylesheet rules.
+export function CollapsibleHiddenUntilFound(props: { motion: Record<string, string> }) @{
+	<Collapsible.Root defaultOpen>
+		<Collapsible.Trigger className="collapsible-trigger">{'Toggle'}</Collapsible.Trigger>
+		<Collapsible.Panel className="collapsible-panel" hiddenUntilFound style={props.motion}>
+			{'Body'}
+		</Collapsible.Panel>
+	</Collapsible.Root>
+}
+
+export function AccordionNoMotion() @{
+	<Accordion.Root>
+		<Accordion.Item value="a">
+			<Accordion.Header>
+				<Accordion.Trigger className="accordion-a">{'A'}</Accordion.Trigger>
+			</Accordion.Header>
+			<Accordion.Panel>{'Panel A'}</Accordion.Panel>
+		</Accordion.Item>
+		<Accordion.Item value="b">
+			<Accordion.Header>
+				<Accordion.Trigger className="accordion-b">{'B'}</Accordion.Trigger>
+			</Accordion.Header>
+			<Accordion.Panel>{'Panel B'}</Accordion.Panel>
+		</Accordion.Item>
+	</Accordion.Root>
 }

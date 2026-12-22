@@ -21,6 +21,7 @@ import {
 	type NativeTransitionNotify,
 	NATIVE_TRANSITION_CONSUMER,
 } from '../signals/read-protocol.js';
+import { SIGNAL_PENDING_USED } from '../signals/signal-flags.js';
 import { currentSignalOwner } from '../signals/owner-context.js';
 import { signalDocumentEnabled, enableSignalDocument } from '../signals/document-owner.js';
 import { registerHydrationControlSignalWriter } from '../signals/early-values.js';
@@ -38,16 +39,18 @@ import {
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
 	TRANSITION_JOURNAL_DEPTH,
+	bagRecord,
 } from './drivers.js';
 import {
 	scopeSignalOwner,
 	runWithBlockSignalOwner,
 	type NativeStyleBinding,
 } from './signal-owners.js';
-import { queueOwnRefDetach, FRAGMENT_REFS } from './refs.js';
+import { queueOwnRefDetach } from './refs.js';
+import { FRAGMENT_REFS, DANGER_HTML_EVER_ACTIVE } from '../capability-flags.js';
 import { journalUndo, journalRootProperty, activeFragments, scheduleRender } from './engine.js';
 import { registerHookCleanup } from './hooks.js';
-import { CURSOR, type HydrationCapability } from './hydration.js';
+import { CURSOR, KEPT_TEXT_CONTENT, type HydrationCapability } from './hydration.js';
 import {
 	teardownPortalState,
 	registerValuePortalFragmentOwners,
@@ -76,11 +79,12 @@ import {
 	enableHostFormSources,
 	setCompiledHostPropSources,
 	setCompiledSpread,
+	lookupGetter,
 } from './host-props.js';
 import { coerceChildText, clearChildContent } from './component-slots.js';
 import { renderSignalChildSlot, type SignalChildSlotRenderer } from './child-slots.js';
 import { teardownChildForSlot } from './deopt.js';
-import { BAG_SIZE, bagRecord, journalBag, journalObjectOnce } from './commit.js';
+import { BAG_SIZE, journalBag, journalObjectOnce } from './commit.js';
 import { getFirstChild, getNextSibling, htext, htextSwap, bindingText } from './templates.js';
 import { isEventKey } from './events.js';
 import { setValue, setChecked, setSelectValue, drainDevFormDiagnostics } from './forms.js';
@@ -226,7 +230,8 @@ export interface DirectSignalBinding {
  * committed values, from its commit and from this subscription.
  */
 export function bindingTransitionNotify(binding: { scope: Scope }, notify: () => void): () => void {
-	(notify as NativeTransitionNotify)[NATIVE_TRANSITION_CONSUMER] = binding.scope.block;
+	if (SIGNAL_PENDING_USED)
+		(notify as NativeTransitionNotify)[NATIVE_TRANSITION_CONSUMER] = binding.scope.block;
 	return notify;
 }
 
@@ -523,7 +528,7 @@ export function queueDirectSignalControlAdoption(
 	// Use the render attempt's existing commit queue: failed/WIP attempts discard
 	// this publication, and committed actions run outside the native read guard.
 	// Ignore edits already published by an offered owner when fencing a restored value.
-	enqueueEffectEventCommitAction(() => {
+	const adopt = () => {
 		if (binding.disposed || binding.scope.block.disposed || !binding.pendingControl) return;
 		withCommittedSignals(() =>
 			runWithBlockSignalOwner(binding.scope, () => {
@@ -541,14 +546,15 @@ export function queueDirectSignalControlAdoption(
 				// A synchronous subscriber can dispatch a newer native edit. Leave the
 				// DOM authoritative until that exact revision has also been published.
 				if (!consumeHydrationControl(element, snapshot.revision)) {
-					queueDirectSignalControlAdoption(binding, priorEditRevision);
+					enqueueEffectEventCommitAction(adopt);
 					return;
 				}
 				binding.pendingControl = false;
 				writeDirectSignalBinding(binding, readSignalBinding(binding.handle!));
 			}),
 		);
-	});
+	};
+	enqueueEffectEventCommitAction(adopt);
 }
 
 export function activateDirectSignalBinding(
@@ -1174,7 +1180,7 @@ function queueSignalHostControlAdoption(
 	binding: SignalHostPropSourcesBinding,
 	priorValue: unknown,
 ): void {
-	enqueueEffectEventCommitAction(() => {
+	const adopt = () => {
 		if (binding.disposed || binding.scope.block.disposed || !binding.pendingControl) return;
 		withCommittedSignals(() =>
 			runWithBlockSignalOwner(binding.scope, () => {
@@ -1193,14 +1199,15 @@ function queueSignalHostControlAdoption(
 				}
 				if (binding.disposed || binding.scope.block.disposed) return;
 				if (!consumeHydrationControl(binding.element, snapshot.revision)) {
-					queueSignalHostControlAdoption(binding, priorValue);
+					enqueueEffectEventCommitAction(adopt);
 					return;
 				}
 				binding.pendingControl = false;
 				updateSignalHostPropSources(binding);
 			}),
 		);
-	});
+	};
+	enqueueEffectEventCommitAction(adopt);
 }
 
 function createSignalHostPropSourcesBinding(
@@ -1326,6 +1333,52 @@ export function prepareSignalHostPropSources(
 	});
 }
 
+function styleHasSignalHandle(style: unknown): boolean {
+	if (style === null || typeof style !== 'object') return false;
+	if (isSignalHandle(style)) return true;
+	const obj = style as Record<string, unknown>;
+	for (const key in obj) {
+		if (lookupGetter === undefined || lookupGetter.call(obj, key) !== undefined) return true;
+		const v = obj[key];
+		if (typeof v === 'object' && v !== null && isSignalHandle(v)) return true;
+	}
+	return false;
+}
+
+function sourcesHaveSignalHandle(sources: readonly HostPropSource[]): boolean {
+	for (let i = 0; i < sources.length; i++) {
+		const source = sources[i];
+		if (!source[0]) {
+			const name = source[1];
+			if (name === 'children') continue;
+			const v = source[2];
+			if (typeof v === 'object' && v !== null) {
+				if (name === 'style' ? styleHasSignalHandle(v) : isSignalHandle(v)) return true;
+			}
+			continue;
+		}
+		const spread = source[1];
+		if (spread === null || typeof spread !== 'object') continue;
+		const spreadObj = spread as Record<string, unknown>;
+		for (const name in spreadObj) {
+			if (name === 'children') continue;
+			if (lookupGetter === undefined || lookupGetter.call(spreadObj, name) !== undefined)
+				return true;
+			const v = spreadObj[name];
+			if (typeof v === 'object' && v !== null) {
+				if (name === 'style' ? styleHasSignalHandle(v) : isSignalHandle(v)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+interface PlainSignalHostPropSources {
+	readonly [SIGNAL_HOST_PROP_SOURCES]: false;
+	resolved: Record<string, unknown> | undefined;
+	cleanupRegistered: boolean;
+}
+
 /** @internal Compiler target that uses the installed host capabilities. */
 export function bindCompiledSignalHostPropSources(
 	scope: Scope,
@@ -1342,6 +1395,31 @@ export function bindCompiledSignalHostPropSources(
 		(previous as SignalHostPropSourcesBinding)[SIGNAL_HOST_PROP_SOURCES] === true
 			? (previous as SignalHostPropSourcesBinding)
 			: undefined;
+	if (binding === undefined && !sourcesHaveSignalHandle(sources)) {
+		const holder: PlainSignalHostPropSources =
+			typeof previous === 'object' &&
+			previous !== null &&
+			(previous as PlainSignalHostPropSources)[SIGNAL_HOST_PROP_SOURCES] === false
+				? (previous as PlainSignalHostPropSources)
+				: { [SIGNAL_HOST_PROP_SOURCES]: false, resolved: undefined, cleanupRegistered: false };
+		if (TRANSITION_JOURNAL && previous === holder) journalObjectOnce(holder);
+		const resolved = setCompiledHostPropSources(
+			element,
+			sources,
+			holder.resolved,
+			scope,
+			hasNestedChildren,
+			readStyle,
+		);
+		holder.resolved = resolved;
+		if (!holder.cleanupRegistered && Object.prototype.hasOwnProperty.call(resolved, 'ref')) {
+			holder.cleanupRegistered = true;
+			registerHookCleanup(scope, () => {
+				if (holder.resolved !== undefined) queueOwnRefDetach(holder.resolved, element);
+			});
+		}
+		return holder;
+	}
 	if (binding === undefined) {
 		binding = createSignalHostPropSourcesBinding(
 			scope,
@@ -1351,6 +1429,16 @@ export function bindCompiledSignalHostPropSources(
 			hasNestedChildren,
 			readStyle,
 		);
+		if (
+			typeof previous === 'object' &&
+			previous !== null &&
+			(previous as PlainSignalHostPropSources)[SIGNAL_HOST_PROP_SOURCES] === false
+		) {
+			const priorHolder = previous as PlainSignalHostPropSources;
+			binding.resolved = priorHolder.resolved;
+			if (TRANSITION_JOURNAL) journalObjectOnce(priorHolder);
+			priorHolder.resolved = undefined;
+		}
 	} else {
 		// The resolved props must roll back with the DOM; otherwise a retry
 		// mistakes discarded event/control writes for already committed values.
@@ -1531,8 +1619,22 @@ function bindSignalChildWith(
 	// primitive then does nothing, as childTextHoleUpdate's raw-value guard does,
 	// without a DOM read. Raw HTML still claims the host first.
 	const textToken = onlyChild && previous != null && typeof previous !== 'object';
-	if (textToken && previous === value && !dangerouslySetInnerHTMLOwnsChild(domParent, value))
+	if (
+		textToken &&
+		previous === value &&
+		!(DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value))
+	)
 		return value;
+	if (
+		onlyChild &&
+		previous === null &&
+		value == null &&
+		!hydrating &&
+		(!hydrationStarted || KEPT_TEXT_CONTENT === null) &&
+		!(DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) &&
+		parentScope.slots[slotKey] === undefined
+	)
+		return null;
 	const prior =
 		typeof previous === 'object' &&
 		previous !== null &&
@@ -1567,7 +1669,7 @@ function bindSignalChildWith(
 				state!.hostNode === null &&
 				state!.portal === null &&
 				state!.implicitSignal === undefined &&
-				!dangerouslySetInnerHTMLOwnsChild(domParent, value)
+				!(DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value))
 			) {
 				if (previous !== value) setRenderText(node, value === true ? '' : value);
 				return value;
@@ -1739,7 +1841,8 @@ export function renderPortalChild(
 	}
 	const portalDesc = value as PortalDescriptor;
 	if (state.forSlot !== null) {
-		if (ROOT_RENDER_TRANSACTION !== null && hydration === null) clearChildContent(state);
+		if (ROOT_RENDER_TRANSACTION !== null && !(hydrationStarted && hydration !== null))
+			clearChildContent(state);
 		else teardownChildForSlot(state);
 	}
 	if (state.block !== null || state.text !== null || state.hostNode !== null) {
@@ -1755,6 +1858,7 @@ export function renderPortalChild(
 		domParent,
 		undefined,
 		portalDesc.key,
+		state,
 	);
 	// Conditional portals and portals inside directive helpers use childSlot
 	// rather than the compiler's direct portal helper. Their retained end anchor

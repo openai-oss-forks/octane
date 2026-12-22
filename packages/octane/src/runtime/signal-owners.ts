@@ -6,15 +6,30 @@
 
 import {
 	TRANSITION_ROOT_DRIVER,
+	TRANSITION_SUSPENSE_DRIVER,
 	NATIVE_READ_DRIVER,
+	NATIVE_READ_PUBLICATIONS,
+	NATIVE_READ_WITNESSES,
+	REF_ATTACH_DRIVER,
 	FRAGMENT_REF_TRAMPOLINE,
-	SIGNAL_BINDINGS_ENABLED,
 	ensureNativeReadDriver,
+	ensureNativeReadPublications,
+	ensureNativeReadWitnesses,
 	ensureHydrationSuspense,
-	registerRootOptions,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
 } from './drivers.js';
+import {
+	COMMIT_WORK,
+	SIGNAL_BINDINGS_ENABLED,
+	ROOT_SIGNAL_OPTIONS,
+	FOR_SLOTS_USED,
+	STRUCTURAL_SIGNAL_INSTANCE_KEY_USED,
+	markStructuralSignalInstanceKeyUsed,
+	CHILDREN_SIGNAL_OWNERS_USED,
+	SIGNAL_RETRY_OWNERS_RETAINED,
+	markSignalRetryOwnersRetained,
+} from '../capability-flags.js';
 import { hydrating } from '../hydration-flag.js';
 import { ROOT_SUSPENSE } from '../rollback-flag.js';
 import { __normalizeBindingStyle } from '../dom-binding-styles.js';
@@ -23,6 +38,10 @@ import { formatClientError } from '../error-codes.client.generated.js';
 import { BOUNDARY_CLIENT, boundaryIdCount } from '../hydration-protocol.js';
 import { CONTEXT_TAG } from '../runtime-tags.js';
 import type { NativeReadWitness } from '../signals/native-read-collector.js';
+import {
+	nativeReadEnclosingInvocation,
+	nativeReadInvocation,
+} from '../signals/native-read-client.js';
 import { type NativeReadRetry, createNativeReadRetry } from '../signals/native-read-retry.js';
 import {
 	earlySignalValuesEnabled,
@@ -84,7 +103,7 @@ import {
 	discardHookFolds,
 	restoreRenderPhaseUpdate,
 	BlockImpl,
-	LiteBlockImpl,
+	type LiteBlockImpl,
 	ScopeImpl,
 	unmountBlock,
 	registerSlot,
@@ -141,14 +160,10 @@ export interface SignalRetryNode {
 // A replacement renders before the live slot may publish it. Only signal-owned
 // WIPs need this prospective location; the weak metadata never owns their life.
 export const SIGNAL_RETRY_LOCATIONS = /* @__PURE__ */ new WeakMap<Scope, SignalRetryLocation>();
-// Set once any attempt has retained an owner for its retry. Until then no scope
-// can claim one, so owner resolution skips the boundary walk.
-let SIGNAL_RETRY_OWNERS_RETAINED = false;
-
 function signalRetryOwners(holder: {
 	retrySignalOwners?: SignalRetryOwners | undefined;
 }): SignalRetryOwners {
-	SIGNAL_RETRY_OWNERS_RETAINED = true;
+	if (!SIGNAL_RETRY_OWNERS_RETAINED) markSignalRetryOwnersRetained();
 	return (holder.retrySignalOwners ??= { paths: {}, owners: new Set() });
 }
 
@@ -211,7 +226,7 @@ const signalRetryPath = function signalRetryPath(scope: Scope, root: Scope): unk
 	// A lite body's DOM context is not a Scope. Start at its real ancestor;
 	// signalRetrySlot descends the registered children and retains each lite
 	// call-site segment on the way to this target.
-	if (parent instanceof LiteBlockImpl) parent = parent.ownerBlock;
+	if (parent !== null && !parent.block) parent = (parent as unknown as LiteBlockImpl).ownerBlock;
 	if (parent === null) return null;
 	const segment =
 		location === undefined
@@ -255,7 +270,7 @@ export const retainSignalRetryScope = function retainSignalRetryScope(
 ): void {
 	// These entry guards must read the live capabilities directly: wrapping
 	// the check hides the signal-free case from production tree shaking.
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const owner = scope.signalOwner;
 	if (owner) {
 		const path = signalRetryPath(scope, root);
@@ -287,7 +302,7 @@ export const handOverSignalRetryScope = function handOverSignalRetryScope(
 	root: Scope,
 	state: TrySlot,
 ): void {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const owner = scope.signalOwner;
 	const path = owner ? signalRetryPath(scope, root) : null;
 	if (path !== null) {
@@ -312,7 +327,7 @@ export const handOverSignalRetryScope = function handOverSignalRetryScope(
 export function clearSignalRetryOwners(holder: {
 	retrySignalOwners?: SignalRetryOwners | undefined;
 }): void {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const cache = holder.retrySignalOwners;
 	if (cache === undefined) return;
 	holder.retrySignalOwners = undefined;
@@ -326,7 +341,7 @@ export function clearSignalRetryOwners(holder: {
 export function supersedeSignalRetryOwners(holder: {
 	retrySignalOwners?: SignalRetryOwners | undefined;
 }): void {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const cache = holder.retrySignalOwners;
 	if (cache === undefined) return;
 	const retired: SignalRendererOwnerIdentity[] = [];
@@ -341,7 +356,7 @@ const signalRetryListPath = function signalRetryListPath(
 ): unknown[] | null {
 	// Lists can inherit a lite DOM proxy as parentBlock. Its owning Scope is
 	// already registered below the real ancestor and found by this same walk.
-	if (scope instanceof LiteBlockImpl) scope = scope.ownerBlock;
+	if (!scope.block) scope = (scope as unknown as LiteBlockImpl).ownerBlock;
 	for (let index = 0; index < scope.slots.length; index++) {
 		const slot = scope.slots[index];
 		if (slot === state || slot?.forSlot === state) {
@@ -432,7 +447,7 @@ export function takeSignalRetryVisit(scope: Scope): SignalRetryVisit | null {
 // completed render that created no slot at an index renders nothing there; a
 // suspended one may not have reached it yet.
 export function pruneSignalRetryVisit(visit: SignalRetryVisit, suspended: boolean): void {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const { scope, cache, path } = visit;
 	const retired: SignalRendererOwnerIdentity[] = [];
 	const tail = path.length - 4;
@@ -479,7 +494,7 @@ export function trackSignalRetryListKeys<T>(
 	length: number,
 	source: ListKeySource<T>,
 ): ((index: number, key: unknown) => void) | undefined {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const boundary = signalRetryBoundary(parent);
 	const owner = parent.idState.renderOwner;
 	const cache = boundary?.retrySignalOwners ?? owner?.retrySignalOwners;
@@ -583,9 +598,10 @@ export function rootSignalInstanceKey(ids: RootIdState): string {
 }
 
 function resolveSignalInstanceKey(scope: Scope): string | undefined {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	const resolved = scope.signalInstanceResolved;
 	if (resolved !== undefined) return resolved;
+	if (!STRUCTURAL_SIGNAL_INSTANCE_KEY_USED) return undefined;
 	const parent = scope.signalInstanceParent;
 	if (parent === null) return undefined;
 	const key = structuralSignalInstanceKey(
@@ -598,12 +614,20 @@ function resolveSignalInstanceKey(scope: Scope): string | undefined {
 	return key;
 }
 
+/** Stamp a pre-resolved root instance key without activating structural key walks. */
+export function stampRootSignalInstanceKey(scope: Scope): void {
+	if (!SIGNAL_BINDINGS_ENABLED && !signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
+	scope.signalInstanceResolved = rootSignalInstanceKey(scope.block.idState);
+}
+
 /** Last-writer-wins stamp matching the recipe/resolved union the key carries. */
 export function stampSignalInstanceKey(scope: Scope, key: SignalInstanceKey): void {
+	if (!SIGNAL_BINDINGS_ENABLED && !signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	if (typeof key === 'string') {
 		scope.signalInstanceResolved = key;
 		return;
 	}
+	if (!STRUCTURAL_SIGNAL_INSTANCE_KEY_USED) markStructuralSignalInstanceKeyUsed();
 	// A renderer adds no key segment: it carries its parent's identity, and
 	// stays unstamped below an unstamped parent so keys walk on through it.
 	const parent = key.parentScope;
@@ -622,46 +646,61 @@ function structuralSignalInstanceKey(
 	hasKey: boolean,
 ): string {
 	let base = resolveSignalInstanceKey(parentScope);
-	const itemTokens: SignalIdentityToken[] = [];
-	const visited = new Set<Block>();
-	let scope: Scope | null = parentScope;
-	while (base === undefined && scope !== null) {
-		const block = scope.block;
-		if (!visited.has(block)) {
-			visited.add(block);
-			if (block.forSlot) itemTokens.push(signalIdentityToken(block.key, block.itemIndex));
+	let itemTokens: SignalIdentityToken[] | null = null;
+	if (base === undefined) {
+		const visited = FOR_SLOTS_USED ? new Set<Block>() : null;
+		let scope: Scope | null = parentScope;
+		while (base === undefined && scope !== null) {
+			const block = scope.block;
+			if (visited === null) {
+				base = resolveSignalInstanceKey(block);
+			} else if (!visited.has(block)) {
+				visited.add(block);
+				if (block.forSlot)
+					(itemTokens ??= []).push(signalIdentityToken(block.key, block.itemIndex));
+				base = resolveSignalInstanceKey(block);
+			}
+			scope = scope.parent;
+			if (base === undefined && scope !== null) base = resolveSignalInstanceKey(scope);
+		}
+		let block: Block | null = parentScope.block;
+		while (base === undefined && block !== null) {
+			if (visited !== null && !visited.has(block)) {
+				visited.add(block);
+				if (block.forSlot)
+					(itemTokens ??= []).push(signalIdentityToken(block.key, block.itemIndex));
+			}
 			base = resolveSignalInstanceKey(block);
+			block = block.parentBlock;
 		}
-		scope = scope.parent;
-		if (base === undefined && scope !== null) base = resolveSignalInstanceKey(scope);
+		base ??= rootSignalInstanceKey(parentScope.block.idState);
 	}
-	let block: Block | null = parentScope.block;
-	while (base === undefined && block !== null) {
-		if (!visited.has(block)) {
-			visited.add(block);
-			if (block.forSlot) itemTokens.push(signalIdentityToken(block.key, block.itemIndex));
-		}
-		base = resolveSignalInstanceKey(block);
-		block = block.parentBlock;
+	const site = invocationSite ?? 'legacy';
+	if (itemTokens === null && !hasKey) {
+		return base + '[' + JSON.stringify(site) + ',[],""]';
 	}
-	base ??= rootSignalInstanceKey(parentScope.block.idState);
-	itemTokens.reverse();
 	const ids = parentScope.block.idState;
-	let itemKeys = itemTokens as string[];
-	for (const token of itemTokens) {
-		if (typeof token === 'string') continue;
+	let itemKeys: string[];
+	if (itemTokens === null) {
 		itemKeys = [];
-		for (const entry of itemTokens) {
-			itemKeys.push(signalIdentityKey(entry, base, invocationSite, itemKeys, false, ids));
+	} else {
+		itemTokens.reverse();
+		itemKeys = itemTokens as string[];
+		for (const token of itemTokens) {
+			if (typeof token === 'string') continue;
+			itemKeys = [];
+			for (const entry of itemTokens) {
+				itemKeys.push(signalIdentityKey(entry, base, invocationSite, itemKeys, false, ids));
+			}
+			break;
 		}
-		break;
 	}
 	// Encode only the new segment: re-encoding the ancestor JSON doubles its
 	// escaping at every level and exhausts string limits on deeply nested trees.
 	return (
 		base +
 		JSON.stringify([
-			invocationSite ?? 'legacy',
+			site,
 			itemKeys,
 			hasKey
 				? signalIdentityKey(signalIdentityToken(key), base, invocationSite, itemKeys, true, ids)
@@ -677,6 +716,7 @@ export function stampSignalInstance(
 	invocationSite: string | undefined,
 ): void {
 	if (SIGNAL_BINDINGS_ENABLED || signalDocumentEnabled) {
+		if (!STRUCTURAL_SIGNAL_INSTANCE_KEY_USED) markStructuralSignalInstanceKeyUsed();
 		// Blocks the body creates (arms, rows, value slots) hang off its DOM
 		// stand-in, not the scope. Their key walks resolve this level through
 		// the stand-in, so it carries the same recipe.
@@ -687,7 +727,7 @@ export function stampSignalInstance(
 }
 
 export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner | undefined {
-	if (!signalDocumentEnabled && !registerRootOptions) return;
+	if (!signalDocumentEnabled && !ROOT_SIGNAL_OPTIONS) return;
 	if (scope === null) return;
 	const root = scope.block.idState.renderOwner;
 	let documentOwner = root?.signalOwner;
@@ -698,6 +738,7 @@ export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner
 	if (documentOwner === undefined) return;
 	let owner = scope.signalOwner;
 	if (
+		FOR_SLOTS_USED &&
 		(owner === undefined || owner === false) &&
 		!scope.block.forSlot &&
 		scope.signalInstanceParent === null &&
@@ -708,7 +749,7 @@ export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner
 		// the row's cells, and a retired fragment must never reacquire them.
 		let parent = scope.parent ?? scope.block.parentBlock;
 		while (parent !== null) {
-			if (parent instanceof LiteBlockImpl) break;
+			if (!parent.block) break;
 			if (parent.signalInstanceParent !== null || parent.signalInstanceResolved !== undefined)
 				break;
 			if (parent.block.forSlot?.signalSite !== undefined) {
@@ -754,7 +795,7 @@ export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner
 		}
 		if (owner === undefined || owner.documentOwner !== documentOwner) {
 			const instanceKey = resolveSignalInstanceKey(scope);
-			const signalSite = scope.block.forSlot?.signalSite;
+			const signalSite = FOR_SLOTS_USED ? scope.block.forSlot?.signalSite : undefined;
 			const identity: {
 				scopeKey: string;
 				documentOwner: SignalOwner;
@@ -767,7 +808,7 @@ export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner
 				instanceOwner: scope as object,
 				instanceKey:
 					instanceKey ??
-					(signalSite !== undefined
+					(FOR_SLOTS_USED && signalSite !== undefined
 						? structuralSignalInstanceKey(scope, signalSite, undefined, false)
 						: rootSignalInstanceKey(ids)),
 			};
@@ -790,23 +831,28 @@ export function scopeSignalOwner(scope: Scope | null, retry = true): SignalOwner
 				parent =
 					scope.signalInstanceSite === TEMPLATE_INVOCATION_SITE ? scope.signalInstanceParent : null;
 			// A stand-in records the scope its component is registered on.
-			if (parent instanceof LiteBlockImpl)
+			if (parent !== null && !parent.block)
 				parent =
-					parent.signalInstanceParent?.children?.find((child) => child.scope.block === parent)
-						?.scope ?? null;
+					(parent as unknown as LiteBlockImpl).signalInstanceParent?.children?.find(
+						(child) => child.scope.block === parent,
+					)?.scope ?? null;
 			// Compiled children instead link to the owner of the template that authored
 			// them (see markChildrenBlock), whichever component renders them. A context
 			// provider renders them inline in its own block and declares nothing
 			// itself, so it links the same way. Only a block has a body; the recorded
 			// owner can be any owner, and only a renderer of this document links.
-			const body = (scope as Block).body as any;
-			let children = (body?.$$kind === CONTEXT_TAG ? (scope as Block).props?.children : body)?.[
-				CHILDREN_SIGNAL_OWNER
-			];
-			// Children marked in a deferred frame recorded its scope (deferredOwnerToken).
-			if (children instanceof ScopeImpl || children instanceof BlockImpl)
-				children = scopeSignalOwner(children);
-			if (children?.documentOwner === documentOwner) identity.enclosingOwner = children;
+			let children: any;
+			if (CHILDREN_SIGNAL_OWNERS_USED) {
+				const body = (scope as Block).body as any;
+				children = (body?.$$kind === CONTEXT_TAG ? (scope as Block).props?.children : body)?.[
+					CHILDREN_SIGNAL_OWNER
+				];
+				// Children marked in a deferred frame recorded its scope (deferredOwnerToken).
+				if (children instanceof ScopeImpl || children instanceof BlockImpl)
+					children = scopeSignalOwner(children);
+			}
+			if (CHILDREN_SIGNAL_OWNERS_USED && children?.documentOwner === documentOwner)
+				identity.enclosingOwner = children;
 			else if (parent !== null)
 				identity.enclosingOwner = scopeSignalOwner(parent) as SignalRendererOwnerIdentity;
 			// A retry owner must not keep an abandoned renderer tree alive. This
@@ -1205,7 +1251,11 @@ export function nativePresentationBinding(
 /** @internal Enable invocation collection before an opted-in module renders. */
 export function enableNativeReadCollection(abi = 1): void {
 	if (abi !== 1) throw new Error(formatClientError(58));
-	ensureNativeReadDriver();
+	if (NATIVE_READ_DRIVER) return;
+	const driver = ensureNativeReadDriver();
+	// A component can create the first store in a state initializer, after
+	// the renderer would normally have opened this invocation's read frame.
+	if (CURRENT_BLOCK !== null) driver.beginRender(CURRENT_BLOCK);
 }
 
 /** @internal Compiler/runtime native-read capability version 1. */
@@ -1250,14 +1300,14 @@ export function currentSignalDeclarationStage(
 	const declared =
 		declaring === undefined || !NATIVE_READ_DRIVER
 			? undefined
-			: NATIVE_READ_DRIVER.enclosingInvocation(declaring);
+			: nativeReadEnclosingInvocation(NATIVE_READ_DRIVER, declaring);
 	const capture =
 		declared === undefined ? WIP_CAPTURE : (declared.capture as OffscreenCapture | null);
 	// Outside a render, or in a render that publishes without a capture, a
 	// declaration applies immediately.
 	if (block === null || capture === null || ROOT_RENDER_ROLLBACK) return undefined;
 	const invocation =
-		declared ?? (NATIVE_READ_DRIVER ? NATIVE_READ_DRIVER.invocation(block) : undefined);
+		declared ?? (NATIVE_READ_DRIVER ? nativeReadInvocation(NATIVE_READ_DRIVER, block) : undefined);
 	const current = invocation?.invocationData as SignalDeclarationRenderStage | null | undefined;
 	if (current != null && !current.settled && current.capture === capture) return current;
 	const callbacks: Array<(discarded: boolean) => void> = [];
@@ -1309,12 +1359,16 @@ export function acceptNativeCapture(
 	replayRootRefs = false,
 ): boolean {
 	if (!NATIVE_READ_DRIVER) return false;
-	const driver = NATIVE_READ_DRIVER;
-	const native = driver.acceptCapture(capture);
+	const native = NATIVE_READ_DRIVER.acceptCapture(capture);
 	if (owner === undefined) return false;
-	const replays = replayRootRefs && driver.replayDeferredRefs(capture, owner);
-	if (native || replays || driver.hasPublication(owner)) {
-		driver.stampPublication(owner, [
+	if (native) owner.hasNativePublication = true;
+	if (!COMMIT_WORK) return false;
+	const replays =
+		replayRootRefs && REF_ATTACH_DRIVER && NATIVE_READ_PUBLICATIONS
+			? NATIVE_READ_PUBLICATIONS.replayDeferredRefs(capture, owner)
+			: false;
+	if (native || replays || owner.hasNativePublication) {
+		ensureNativeReadPublications().stampPublication(owner, [
 			capture.effects[INSERTION],
 			capture.effects[LAYOUT],
 			capture.effects[PASSIVE],
@@ -1330,8 +1384,8 @@ export function replayNativeUnpublishedRefs(
 	capture: OffscreenCapture,
 	owner: RootRenderOwner,
 ): boolean {
-	const driver = NATIVE_READ_DRIVER!;
-	const pending = driver.deferredRefEntries(owner);
+	const publications = NATIVE_READ_PUBLICATIONS!;
+	const pending = publications.deferredRefEntries(owner);
 	if (pending === undefined || owner.current === null || owner.disposed) return false;
 	const queued = new Set(capture.refs.map((entry) => entry.el));
 	const current: SuspenseRefEntry[] = [];
@@ -1352,7 +1406,8 @@ export function replayNativeUnpublishedRefs(
 		queued.add(entry.el);
 	}
 	for (const [target, receipt] of pending) {
-		if (blockSubtreeDisposed((receipt as RefAttach).block)) driver.forgetUnpublishedRef(target);
+		if (blockSubtreeDisposed((receipt as RefAttach).block))
+			publications.forgetUnpublishedRef(target);
 	}
 	return true;
 }
@@ -1365,9 +1420,9 @@ export function endNativeReadScope(token: number, _completed: boolean): void {
 /** @internal Automatic caches preserve read evidence without changing useMemo. */
 export function beginNativeReadWitness(detached = false): number {
 	return detached
-		? ensureNativeReadDriver().beginWitness(true)
+		? ensureNativeReadWitnesses().beginWitness(true)
 		: NATIVE_READ_DRIVER
-			? NATIVE_READ_DRIVER.beginWitness()
+			? ensureNativeReadWitnesses().beginWitness()
 			: -1;
 }
 
@@ -1376,12 +1431,12 @@ export function finishNativeReadWitness(
 	token: number,
 	completed: boolean,
 ): NativeReadWitness | null {
-	return token < 0 ? null : NATIVE_READ_DRIVER!.finishWitness(token, completed);
+	return token < 0 ? null : NATIVE_READ_WITNESSES!.finishWitness(token, completed);
 }
 
 /** @internal A cache hit reattaches its native dependencies to this attempt. */
 export function replayNativeReadWitness(witness: NativeReadWitness | null | undefined): void {
-	if (NATIVE_READ_DRIVER) NATIVE_READ_DRIVER.replay(witness);
+	if (NATIVE_READ_WITNESSES) NATIVE_READ_WITNESSES.replay(witness);
 }
 
 export function retainNativeRetryReads(block: Block, reads: NativeReadWitness): void {
@@ -1412,6 +1467,10 @@ export function retainNativeRetryReads(block: Block, reads: NativeReadWitness): 
 	let retry = owner.nativeRetry;
 	if (retry === undefined) {
 		const next = createNativeReadRetry(() => {
+			// The root's own rollback releases the adoption frames it read. Their seeds
+			// stay for the next attempt, which reads the same values: retrying on that
+			// release would only suspend and roll back again, every microtask.
+			if (ROOT_RENDER_ROLLBACK) return;
 			const generation = next.generation;
 			queueMicrotask(() => {
 				if (
@@ -1423,7 +1482,7 @@ export function retainNativeRetryReads(block: Block, reads: NativeReadWitness): 
 					return;
 				owner.wakeable = null;
 				owner.generation++;
-				if (!TRANSITION_ROOT_DRIVER || !TRANSITION_ROOT_DRIVER.retry(owner)) owner.retry();
+				if (!TRANSITION_ROOT_DRIVER || !TRANSITION_SUSPENSE_DRIVER?.retry(owner)) owner.retry();
 			});
 		});
 		owner.nativeRetry = retry = next;
@@ -1457,6 +1516,7 @@ export function takeNativeFreshArm(
 	};
 }
 let renderPhaseOwner: Block | null = null;
+let RENDER_PHASE_UPDATES_USED = false;
 let renderPhaseUpdates: Map<QueuedCell, RenderPhaseSnapshot> | null = null;
 // Advances when an outermost render starts. Only render code runs within one
 // pass, and render code cannot move a live import, so compilerMemoWitness reads
@@ -1464,6 +1524,7 @@ let renderPhaseUpdates: Map<QueuedCell, RenderPhaseSnapshot> | null = null;
 export let compilerMemoPass = 0;
 
 export function captureRenderPhaseUpdate(cell: QueuedCell): void {
+	RENDER_PHASE_UPDATES_USED = true;
 	const updates = (renderPhaseUpdates ??= new Map());
 	if (!updates.has(cell))
 		updates.set(cell, { value: cell.value, base: cell.base, last: cell.last });
@@ -1482,7 +1543,7 @@ export function renderBlock(block: Block): void {
 	// Only the signal document or an options root can give a root its owner.
 	if (
 		(signalDocumentEnabled ||
-			(registerRootOptions && block.idState.renderOwner?.signalOwner !== undefined)) &&
+			(ROOT_SIGNAL_OPTIONS && block.idState.renderOwner?.signalOwner !== undefined)) &&
 		// A rebuilt block's nested client build below enters the frame, and only
 		// the signal document has a frame to defer.
 		(rebuild ||
@@ -1516,10 +1577,10 @@ export function renderBlock(block: Block): void {
 		return;
 	}
 	const previousOwner = renderPhaseOwner;
-	let previousUpdates = renderPhaseUpdates;
+	let previousUpdates = RENDER_PHASE_UPDATES_USED ? renderPhaseUpdates : null;
 	if (previousOwner === null) compilerMemoPass++;
 	renderPhaseOwner = block;
-	renderPhaseUpdates = null;
+	if (RENDER_PHASE_UPDATES_USED) renderPhaseUpdates = null;
 	try {
 		let retries = 0;
 		while (renderBlockInner(block)) {
@@ -1541,7 +1602,9 @@ export function renderBlock(block: Block): void {
 			clearSignalRetryOwners(block.rare.trySlot);
 		// Completed descendants still belong to their enclosing render attempt.
 		// A nested independent root commits separately and does not transfer state.
-		const updates = renderPhaseUpdates as Map<QueuedCell, RenderPhaseSnapshot> | null;
+		const updates = RENDER_PHASE_UPDATES_USED
+			? (renderPhaseUpdates as Map<QueuedCell, RenderPhaseSnapshot> | null)
+			: null;
 		if (updates !== null && previousOwner !== null && blockIsAncestorOf(previousOwner, block)) {
 			previousUpdates ??= new Map();
 			for (const [cell, snapshot] of updates) {
@@ -1552,7 +1615,9 @@ export function renderBlock(block: Block): void {
 		// The innermost block an error unwinds through while hydrating records
 		// whether it was thrown while adopting server DOM (HYDRATION_THROWN).
 		if (hydrating && HYDRATION_THROWN !== error) noteHydrationThrow(error, hydration);
-		const updates = renderPhaseUpdates as Map<QueuedCell, RenderPhaseSnapshot> | null;
+		const updates = RENDER_PHASE_UPDATES_USED
+			? (renderPhaseUpdates as Map<QueuedCell, RenderPhaseSnapshot> | null)
+			: null;
 		if (updates !== null) {
 			for (const [cell, snapshot] of updates) restoreRenderPhaseUpdate(cell, snapshot);
 			discardHookFolds(updates);
@@ -1566,7 +1631,7 @@ export function renderBlock(block: Block): void {
 		// the creation journal alone cannot clean up this otherwise-orphaned item.
 		// Preserve only its signal authority for retry, never its failed DOM/scope.
 		if (
-			(signalDocumentEnabled || registerRootOptions) &&
+			(signalDocumentEnabled || ROOT_SIGNAL_OPTIONS) &&
 			block.idState.renderOwner?.signalOwner !== undefined &&
 			!block.mounted &&
 			block.forSlot !== null &&
@@ -1578,7 +1643,7 @@ export function renderBlock(block: Block): void {
 		throw error;
 	} finally {
 		renderPhaseOwner = previousOwner;
-		renderPhaseUpdates = previousUpdates;
+		if (RENDER_PHASE_UPDATES_USED) renderPhaseUpdates = previousUpdates;
 		if (previousSignalOwner !== undefined)
 			restoreScopeSignalOwner(previousSignalOwner, previousOwnerScope);
 	}

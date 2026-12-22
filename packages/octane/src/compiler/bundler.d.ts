@@ -97,10 +97,12 @@ export interface OctaneTransformOptions
 			| 'preserveCssModuleReferences'
 			| 'isVoidComponentImport'
 			| 'isCompilerMemoImport'
+			| 'compilerMemoImportRenderedProps'
 			| 'isLiteComponentImport'
 			| 'isStrongLiteComponentImport'
 			| 'isAnchorlessComponentImport'
 			| 'isDescriptorChildrenImport'
+			| 'propSlotsForImport'
 		> {
 	/** Rewrite server runtime requests (`octane` to `octane/server`) in the output. */
 	explicitRuntimeRequests?: boolean;
@@ -126,7 +128,12 @@ export interface OctaneTransformResult
 		OctaneWatchDependencies,
 		Pick<
 			CompileResult,
-			'lang' | 'streamedSignals' | 'universalRuntime' | 'compilerMemoExports' | 'bindingConstants'
+			| 'lang'
+			| 'streamedSignals'
+			| 'universalRuntime'
+			| 'compilerMemoExports'
+			| 'compilerMemoRenderedProps'
+			| 'bindingConstants'
 		> {
 	code: string;
 	map: CompileSourceMap | null;
@@ -134,10 +141,25 @@ export interface OctaneTransformResult
 	 * `compile`: full Octane compilation. `slots`: hook slotting of a plain
 	 * module. `client-only-stub`: an export-preserving server stub.
 	 * `runtime-requests`: only runtime requests were rewritten. `data-client`:
-	 * a `*.data.ts` module without the functions serving its contracts. `none`: the
-	 * source is unchanged and returned only to report watch dependencies.
+	 * a `*.data.ts` module without the functions serving its contracts.
+	 * `server-stubs` and `worker-stubs`: an `x.tsrx?server`,
+	 * `x.tsrx?octane-worker` or `x.tsrx?octane-shared-worker` module holding
+	 * only the exports of the file's `module server`, `module worker` or
+	 * `module sharedWorker` block. `worker-chunk`: an
+	 * `x.tsrx?octane-worker-chunk` or `x.tsrx?octane-shared-worker-chunk`
+	 * module, the worker block's own code. `none`:
+	 * the source is unchanged and returned only to report watch dependencies.
 	 */
-	kind: 'compile' | 'slots' | 'client-only-stub' | 'runtime-requests' | 'data-client' | 'none';
+	kind:
+		| 'compile'
+		| 'slots'
+		| 'client-only-stub'
+		| 'runtime-requests'
+		| 'data-client'
+		| 'server-stubs'
+		| 'worker-stubs'
+		| 'worker-chunk'
+		| 'none';
 	diagnostics?: readonly CompileDiagnostic[];
 	renderer?: OctaneResolvedRenderer;
 	clientReference?: OctaneClientReference;
@@ -282,6 +304,30 @@ export function resolveOctaneRuntimeRequest(
 /** Strip bundler query/hash suffixes without changing the underlying path. */
 export function cleanModuleId(id: string): string;
 
+/** Does `id` request only the `module server` exports of a `.tsrx`/`.tsx` file (`x.tsrx?server`)? */
+export function isServerExportsRequest(id: string): boolean;
+
+/**
+ * Which part of a `.tsrx`/`.tsx` file `id` requests: the exports of its
+ * `module server` or `module worker` block (`x.tsrx?server`,
+ * `x.tsrx?octane-worker`), the worker block's own code
+ * (`x.tsrx?octane-worker-chunk`), or that code's URL
+ * (`x.tsrx?octane-worker-url`, which the bundler plugin answers), and the
+ * same for its `module sharedWorker` block under `?octane-shared-worker`.
+ * `null` for the file itself.
+ */
+export function moduleBlockRequest(
+	id: string,
+):
+	| 'server'
+	| 'worker'
+	| 'worker-chunk'
+	| 'worker-url'
+	| 'sharedWorker'
+	| 'shared-worker-chunk'
+	| 'shared-worker-url'
+	| null;
+
 /** The stable module ID embedded in compiler output: root-relative POSIX inside the root. */
 export function canonicalModuleId(id: string, projectRoot?: string): string;
 
@@ -293,8 +339,19 @@ export function findLeadingJsxImportSourcePragma(code: string): string | null;
 
 export const HYDRATE_QUERY_PARAM: 'octane-hydrate';
 export const INDEPENDENT_HYDRATION_MANIFEST_FILENAME: 'octane-independent-hydration.json';
-/** Where the build plugins emit an app's data worker; see `sharedOwner` in `octane/data`. */
+/**
+ * Where the build plugins emit an app's data worker, under the app's base
+ * path. Off the site root, the generated `octane/data/manifest` passes the URL
+ * it is served from to `__setDataWorker` from `octane/internal/data-client`,
+ * for `sharedOwner` in `octane/data`.
+ */
 export { DATA_WORKER_PATH } from '../data/worker-path.js';
+/**
+ * Where the build plugins emit the worker that runs `module worker` blocks,
+ * under the app's base path. A `?octane-worker-url` module passes the URL it
+ * is served from to `__setWorkerHost` from `octane/internal/worker-rpc`.
+ */
+export { SHARED_WORKER_HOST_PATH, WORKER_HOST_PATH } from '../worker-path.js';
 
 /** A diagnostic from the octane/data contract check. */
 export interface DataContractDiagnostic {
@@ -317,6 +374,36 @@ export const DATA_MANIFEST_MODULE: 'octane/data/manifest';
 export const DATA_CLIENT_MODULE: 'octane/data/client';
 /** The data worker's source, for the data client module at `file`. */
 export function dataClientWorker(file: string): string;
+/** Where a project's route files live, and the module generated from them. */
+export declare const ROUTE_FILES_DEFAULTS: {
+	readonly dir: 'src/routes';
+	readonly out: 'src/routeTree.gen.ts';
+};
+
+/** Where `writeRouteTree` reads route files and writes the route tree, resolved from the root. */
+export interface RouteFilesOptions {
+	/** The routes directory. Default `src/routes`. */
+	dir?: string;
+	/** The generated module. Default `src/routeTree.gen.ts`. */
+	out?: string;
+}
+
+/**
+ * The octane/router route tree module for `files`, paths relative to the
+ * routes directory with `/` separators; `from` is that directory relative to
+ * the generated module, such as `./routes`.
+ */
+export function routeTreeSource(files: readonly string[], from: string): string;
+
+/**
+ * Generates the route tree from the route files under `root` and writes it
+ * only when it changed.
+ */
+export function writeRouteTree(
+	root: string,
+	options?: RouteFilesOptions,
+): { dir: string; file: string; changed: boolean };
+
 /** `octane/data/client`'s source, for the data client module at `file`. */
 export function dataClientModule(file: string): string;
 
@@ -335,6 +422,23 @@ export function createDataProgram(
 	manifest(): { code: string; files: string[] };
 	/** Returns whether `file` is a contract module, whose change the manifest sees. */
 	invalidate(file?: string): boolean;
+};
+
+/**
+ * Types the `x.tsrx?server` and `x.tsrx?octane-worker` imports under
+ * `<root>/src` through generated declarations, `src/serverImports.gen.d.ts`
+ * and `src/workerImports.gen.d.ts`, since TypeScript cannot resolve a query.
+ * The build plugins keep them current.
+ */
+export function createServerImportTypes(root: string): {
+	/** Note a changed, added, or deleted file. Returns whether `write()` has work to do. */
+	invalidate(file: string): boolean;
+	/**
+	 * Bring the declarations up to date, writing each only when its text
+	 * changed. Returns a message for each file name two imports with one query
+	 * share, which leaves both untyped.
+	 */
+	write(): string[];
 };
 
 /** Direct function exports whose authored body never returns a renderable value. */
@@ -368,6 +472,35 @@ export function findDescriptorChildrenImports(
 	source: string | CompilerProgram,
 	id: string,
 ): { request: string; imported: string; local?: string; exported?: string }[];
+
+/** How a component asks importers to compile the JSX inside it. */
+export interface OctaneComponentContract {
+	/** Its children stay element descriptors (`descriptorChildren`). */
+	descriptorChildren: boolean;
+	/** The prop each member supplies (`propSlot`), by member name. */
+	propSlots?: ReadonlyMap<string, string>;
+}
+
+/** The contracts of the components a module declares, by export name, and its re-exports. */
+export function findComponentContracts(
+	source: string,
+	id: string,
+): {
+	contracts: Map<string, OctaneComponentContract>;
+	reexports: {
+		request: string;
+		imported: string;
+		exported?: string;
+		/** Members the module adds to the import; null replaces a slot with an ordinary one. */
+		propSlots?: ReadonlyMap<string, string | null>;
+	}[];
+};
+
+/** The contract of a re-export from its target's, which is null when it has none. */
+export function reexportedContract(
+	target: OctaneComponentContract | null,
+	reexport: { propSlots?: ReadonlyMap<string, string | null> },
+): OctaneComponentContract | null;
 
 export function isPlainCssModuleId(id: string): boolean;
 

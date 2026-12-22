@@ -7,6 +7,7 @@ import {
 	createDeclarationView,
 	derivedValueState,
 	errorState,
+	getNodeState,
 	invalidateNode,
 	linkReads,
 	pendingState,
@@ -19,6 +20,8 @@ import {
 	refreshNode,
 	readyState,
 	releaseDeclarationView,
+	setNodeInvalidateAttempt,
+	setNodeState,
 	signalBatch,
 	subscribeNode,
 	untrack,
@@ -191,7 +194,7 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 		}
 		this.compute = compute;
 		this.sequence = sequence;
-		this.node.pending?.refreshDeclaration();
+		ScopedNode.pendingSlotOf(this.node)?.refreshDeclaration();
 		if (this.asynchronous) return;
 		// The render already evaluated this computation against the same inputs.
 		if (probed?.compute === compute && readsMatch(this.node, probed.reads)) return;
@@ -204,9 +207,9 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 		this.asynchronous = fork.asynchronous;
 		this.current = current;
 		if (current) current.binding = this;
-		this.node.invalidateAttempt = current ? () => this.invalidateGraph() : undefined;
+		setNodeInvalidateAttempt(this.node, current ? () => this.invalidateGraph() : undefined);
 		fork.current = undefined;
-		fork.node.invalidateAttempt = undefined;
+		setNodeInvalidateAttempt(fork.node, undefined);
 	}
 
 	protected override discardDefinition(): void {
@@ -324,13 +327,12 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 	private evaluate(): NodeState<T> {
 		if (this.owner.readBarrier !== undefined) {
 			this.frozen = true;
-			return this.node.state?.snapshot.status === 'ready'
-				? this.node.state
-				: pendingState(this.owner.readBarrier);
+			const state = getNodeState(this.node);
+			return state?.snapshot.status === 'ready' ? state : pendingState(this.owner.readBarrier);
 		}
 		this.stop(this.current);
 		this.current = undefined;
-		this.node.invalidateAttempt = undefined;
+		setNodeInvalidateAttempt(this.node, undefined);
 		const compute = this.compute!;
 		const seeded = this.seeded;
 		this.seeded = undefined;
@@ -375,7 +377,7 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 		this.owner.unkeyedState = true;
 		current ??= attempt(this);
 		this.current = current;
-		this.node.invalidateAttempt = () => this.invalidateGraph();
+		setNodeInvalidateAttempt(this.node, () => this.invalidateGraph());
 		if (iteratorFactory) this.observeIterator(current, iteratorFactory);
 		else DerivedBinding.observePromise(current, result as PromiseLike<T | AsyncIterable<T>>);
 		return pendingState(
@@ -483,7 +485,7 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 				binding.fail(current, new Error(formatClientError(115)));
 				return;
 			}
-			const snapshot = binding.node.state?.snapshot;
+			const snapshot = getNodeState(binding.node)?.snapshot;
 			if (snapshot?.status === 'ready') {
 				binding.accept(
 					current,
@@ -520,7 +522,7 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 				current.dependencies.size ? current.dependencies.keys() : undefined,
 			);
 		}
-		const previousOwners = this.node.state?.owners;
+		const previousOwners = getNodeState(this.node)?.owners;
 		if (previousOwners) for (const owner of previousOwners) current.owners!.add(owner);
 		const published = current.owners!.size ? { ...state, owners: current.owners! } : state;
 		publishNativeProducer(() => publishNode(this.node, published));
@@ -594,10 +596,10 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 		this.frozen = true;
 		const current = this.current;
 		this.current = undefined;
-		this.node.invalidateAttempt = undefined;
+		setNodeInvalidateAttempt(this.node, undefined);
 		// Retire the old waiting promise before cancellation can wake a reader.
-		if (this.node.state?.snapshot.status !== 'ready') {
-			this.node.state = pendingState(this.owner.readBarrier!);
+		if (getNodeState(this.node)?.snapshot.status !== 'ready') {
+			setNodeState(this.node, pendingState(this.owner.readBarrier!));
 		}
 		this.stop(current);
 		return true;
@@ -619,7 +621,7 @@ export class DerivedBinding<T> extends RedeclarableBinding<DerivedCompute<T>> {
 		this.current = undefined;
 		this.compute = undefined;
 		this.candidate = undefined;
-		this.node.invalidateAttempt = undefined;
+		setNodeInvalidateAttempt(this.node, undefined);
 	}
 }
 
@@ -702,7 +704,7 @@ function acceptDerivedView<T>(
 	this.sequence = sequence;
 	this.adoptAttempt(fork);
 	signalBatch(() => {
-		this.node.pending?.refreshDeclaration();
+		ScopedNode.pendingSlotOf(this.node)?.refreshDeclaration();
 		promoteDeclarationView(node, this.node);
 		fork.dispose();
 		if (previous !== current) this.stop(previous);

@@ -5,11 +5,21 @@
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './child-slots.js';
 import { hydrating } from '../hydration-flag.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
+import { BRANCH_SLOTS_USED, enableBranchSlots } from '../capability-flags.js';
 import { __profileCount, ProfileCounter, __profileArm } from '../profiling.js';
 import { BINDING_OPEN_PREFIX } from '../dom-binding-protocol.js';
 import { signalDocumentEnabled } from '../signals/document-owner.js';
 import type { ComponentBody, Scope, SignalRetryLocation, Block, SlotNext } from './types.js';
-import { NATIVE_READ_DRIVER, ROOT_RENDER_ROLLBACK } from './drivers.js';
+import {
+	NATIVE_READ_DRIVER,
+	ROOT_RENDER_ROLLBACK,
+	TRANSITION_JOURNAL,
+	TRANSITION_ROOT_DRIVER,
+	SLICE_ACTIVE,
+	SLICE_YIELDED,
+	ensureHydrationSlots,
+} from './drivers.js';
 import { SIGNAL_RETRY_LOCATIONS, renderBlock } from './signal-owners.js';
 import { journalRootProperty, journalRootSlot, isCreatedInRootRender } from './engine.js';
 import { isSuspenseException } from './use.js';
@@ -44,9 +54,11 @@ import {
 	usesFrontier,
 	queueSlotDeletion,
 	queueRootUnmount,
+	setSlotBound,
 	DETACHED_ROOT,
 	newDetachedRoot,
 	journalObjectOnce,
+	JOURNAL_FRESH_SLOT,
 } from './commit.js';
 import { getFirstChild, getNextSibling } from './templates.js';
 
@@ -127,15 +139,19 @@ export function ownSlotAnchor(scope: Scope, slotKey: number, block: Block): Node
 	return own;
 }
 
-/** Count direct root slots, and retarget their provisional anchors to `end` when given. */
-export function markerlessBranchRoots(
-	scope: Scope,
+// Named function expression keeps recursive references inside its own binding so
+// reference-counting minifiers still drop it when BRANCH_SLOTS_USED folds false,
+// while avoiding per-call closure allocations in finalizeMarkerlessBranch.
+const walkMarkerlessBranchRoots = function walkMarkerlessBranchRoots(
+	current: Scope,
 	domParent: Node,
 	after: Node | null,
-	end?: Node | null,
+	end: Node | null | undefined,
 ): number {
+	const slots = current._slots;
+	const children = current.children;
+	if (slots === null && children === null) return 0;
 	let roots = 0;
-	const slots = scope._slots;
 	if (slots !== null) {
 		// Nested template directives have distinct anchors. Appended component
 		// children can share null anchors, so also check their owning host.
@@ -158,6 +174,8 @@ export function markerlessBranchRoots(
 						journalRootProperty(block, 'endMarker', block.endMarker);
 						block.endMarker = end;
 					}
+				} else if (roots > 1) {
+					return roots;
 				}
 			}
 		}
@@ -165,21 +183,32 @@ export function markerlessBranchRoots(
 	// Lite components retain their insertion context and may themselves contain
 	// empty root slots. Nested host children have a different parent, even when
 	// both insertion anchors are null, and must keep that host's context.
-	const children = scope.children;
 	if (children !== null) {
 		for (let i = 0; i < children.length; i++) {
 			const child = children[i].scope;
 			const block = child.block;
-			if (block !== scope.block && block.parentNode === domParent && block.endMarker === after) {
-				roots += markerlessBranchRoots(child, domParent, after, end) || 1;
+			if (block !== current.block && block.parentNode === domParent && block.endMarker === after) {
+				roots += walkMarkerlessBranchRoots(child, domParent, after, end) || 1;
 				if (end !== undefined) {
 					journalRootProperty(block, 'endMarker', block.endMarker);
 					block.endMarker = end;
+				} else if (roots > 1) {
+					return roots;
 				}
 			}
 		}
 	}
 	return roots;
+};
+
+/** Count direct root slots, and retarget their provisional anchors to `end` when given. */
+export function markerlessBranchRoots(
+	scope: Scope,
+	domParent: Node,
+	after: Node | null,
+	end?: Node | null,
+): number {
+	return walkMarkerlessBranchRoots(scope, domParent, after, end);
 }
 
 /**
@@ -259,6 +288,8 @@ function renderMarkerlessArm(
 	}
 	const before = pendingArmBefore(block, parent);
 	state.unfinalized = true;
+	const sliceInhibited = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE && parent !== domParent;
+	if (TRANSITION_ROOT_DRIVER && sliceInhibited) TRANSITION_ROOT_DRIVER.inhibit(1);
 	try {
 		if (scope === block) renderBlock(block);
 		else renderLiteArm(scope, body!, env);
@@ -268,6 +299,8 @@ function renderMarkerlessArm(
 		if (parent !== domParent)
 			releaseFrontierSentinel(scope, parent as DocumentFragment, end as Comment, after);
 		throw error;
+	} finally {
+		if (TRANSITION_ROOT_DRIVER && sliceInhibited) TRANSITION_ROOT_DRIVER.inhibit(-1);
 	}
 	finalizeMarkerlessBranch(state, parent, scope, marker, before, end, true);
 	if (parent !== domParent)
@@ -385,7 +418,7 @@ function delimitMarkerlessBranch(
 
 /** The nearest real Block that owns a Scope's output; lite stand-ins are not Blocks. */
 export function owningBlock(block: Block): Block {
-	return block instanceof LiteBlockImpl ? block.ownerBlock : block;
+	return !block.block ? (block as unknown as LiteBlockImpl).ownerBlock : block;
 }
 
 /**
@@ -613,7 +646,7 @@ function swapBranchFrontier(
 			// A replacement that throws leaves the committed arm in place. A first
 			// arm that suspends stays the slot's pending arm, as an in-place mount
 			// does, so its retry resumes this Block and its state.
-			if (old !== null || !isSuspenseException(error)) {
+			if (old !== null || !(ROOT_SUSPENSE && isSuspenseException(error))) {
 				discardFrontierBlock(arm, parentBlock, error, retryLocation);
 				if (frag !== null) removeAfter(frag, mark, pairInFrag ? end : null);
 				throw error;
@@ -657,6 +690,7 @@ function swapBranchFrontier(
 			pending = true;
 		} else if (
 			suspended === null &&
+			!(TRANSITION_ROOT_DRIVER && SLICE_YIELDED) &&
 			content !== end &&
 			content === end.previousSibling &&
 			content!.nodeType === 1 &&
@@ -696,7 +730,7 @@ function swapBranchFrontier(
 		const pending = slotNext(state);
 		pending.follows = true;
 		if (sharesBlockBoundary(parentBlock, oldStart, oldEnd))
-			bound = pending.bound = [parentBlock, oldStart, oldEnd, null, null];
+			bound = setSlotBound(pending, parentBlock, oldStart, oldEnd, null, null);
 	}
 	if (pending) {
 		state.end = null;
@@ -732,8 +766,8 @@ let SPARE_SENTINEL: Comment | null = null;
 
 /** Append an end sentinel to `frag`, reusing the spare one; its data is `data`. */
 export function frontierSentinel(frag: DocumentFragment, data: string): Comment {
-	let end = SPARE_SENTINEL;
-	SPARE_SENTINEL = null;
+	let end = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? null : SPARE_SENTINEL;
+	if (!TRANSITION_ROOT_DRIVER || !SLICE_ACTIVE) SPARE_SENTINEL = null;
 	if (end === null) end = document.createComment(data);
 	else end.data = data;
 	frag.appendChild(end);
@@ -764,11 +798,23 @@ export function releaseFrontierSentinel(
  * then (settleFreshSlot). Null when the parent's DOM is fresh.
  */
 export function freshSlotEnd(
-	parentBlock: Block,
+	parentScope: Scope,
+	slotKey: number,
 	domParent: Node,
 	anchor: Node | null | undefined,
 ): Comment | null {
+	const parentBlock = parentScope.block;
 	if (hydrating || !usesFrontier(parentBlock, domParent)) return null;
+	if (TRANSITION_JOURNAL) {
+		const slotsLen = parentScope._slots !== null ? parentScope._slots.length : 0;
+		const childrenLen = parentScope.children !== null ? parentScope.children.length : 0;
+		TRANSITION_JOURNAL.push(
+			JOURNAL_FRESH_SLOT,
+			parentScope,
+			slotKey,
+			slotsLen * 0x100000 + childrenLen,
+		);
+	}
 	return frontierSentinel(queueFrontier(parentBlock, domParent, anchor ?? null), '');
 }
 
@@ -778,6 +824,17 @@ export function settleFreshSlot(
 	end: Comment,
 	anchor: Node | null | undefined,
 ): void {
+	if (TRANSITION_ROOT_DRIVER && SLICE_YIELDED) {
+		const before = anchor ?? null;
+		const release = (): void => {
+			if (parentScope.block.disposed) return;
+			const frag = end.parentNode;
+			if (frag !== null)
+				releaseFrontierSentinel(parentScope, frag as DocumentFragment, end, before);
+		};
+		TRANSITION_ROOT_DRIVER.defer(release, release);
+		return;
+	}
 	const frag = end.parentNode;
 	if (frag !== null)
 		releaseFrontierSentinel(parentScope, frag as DocumentFragment, end, anchor ?? null);
@@ -929,7 +986,7 @@ function renderBranchSlot(
 				if (
 					hydration !== null &&
 					start.data.startsWith(BINDING_OPEN_PREFIX) &&
-					hydration.isOpen(getNextSibling(start))
+					ensureHydrationSlots().isOpen(getNextSibling(start))
 				) {
 					inner = getNextSibling(state.start) as Comment;
 					innerEnd = hydration.close(inner);
@@ -939,7 +996,8 @@ function renderBranchSlot(
 						// differently, such as a value-hole list's outer pair with one pair
 						// per item.
 						if (process.env.NODE_ENV !== 'production') {
-							hydration.failAt(
+							ensureHydrationSlots().failAt(
+								hydration,
 								parentScope,
 								slotKey,
 								'a single branch range',
@@ -987,10 +1045,11 @@ function renderBranchSlot(
 					hydration!.suspend(() => renderBlock(b));
 					hydration!.node = getNextSibling(state.end as Node);
 				} else if (first !== null) {
-					hydration!.renderAdoptedArm(b);
+					const hSlots = ensureHydrationSlots();
+					hSlots.renderAdoptedArm(hydration!, b);
 					// The server may have rendered another arm here, longer than this one
 					// or one this arm renders nothing of.
-					hydration!.settle(bEnd, parentScope, slotKey);
+					hSlots.settle(hydration!, bEnd, parentScope, slotKey);
 				} else {
 					renderBlock(b);
 				}
@@ -999,7 +1058,13 @@ function renderBranchSlot(
 				// (e.g. an `@else` with content on the server, an empty `@if` on the
 				// client).
 				if (process.env.NODE_ENV !== 'production') {
-					hydration.failAt(parentScope, slotKey, END_OF_CONTENT, getNextSibling(state.start));
+					ensureHydrationSlots().failAt(
+						hydration,
+						parentScope,
+						slotKey,
+						END_OF_CONTENT,
+						getNextSibling(state.start),
+					);
 				} else {
 					hydration.fail();
 				}
@@ -1083,7 +1148,7 @@ function renderBranchSlot(
 	// following sibling @if/@switch adopts its own markers instead of seeing this
 	// slot's close marker and mounting fresh DOM at the enclosing anchor.
 	if (hydration !== null && !state.borrowed && state.end !== null) {
-		hydration.parkPast(state.end, parentScope);
+		ensureHydrationSlots().parkPast(hydration, state.end, parentScope);
 	}
 }
 
@@ -1151,13 +1216,21 @@ export function ifBlock(
 		// SOLE-hole case — a @if that is the only thing an enclosing arm/component
 		// renders (e.g. `@try { @if (…) {…} }`, the router Match shape) — where the
 		// anchor is the arm's END marker and the cursor is parked on the @if's open.
-		const open = passthrough
-			? null
-			: (hydration?.branchOpen(anchor ?? null, domParent, parentScope, slotKey) ?? null);
+		const open =
+			passthrough || hydration === null
+				? null
+				: ensureHydrationSlots().branchOpen(
+						hydration,
+						anchor ?? null,
+						domParent,
+						parentScope,
+						slotKey,
+					);
 		if (open !== null) {
 			start = open;
 			end = hydration!.close(open);
 		}
+		if (!BRANCH_SLOTS_USED) enableBranchSlots();
 		state = {
 			__kind: 'ifBlockSlot',
 			anchor: anchor ?? null,
@@ -1251,13 +1324,21 @@ export function switchBlock(
 		// Mirror ifBlock's sole-control-flow adoption: when @switch is the only
 		// output of an enclosing component/arm, its compiler anchor is that owner's
 		// END marker while the hydration cursor sits on the switch range's open.
-		const open = passthrough
-			? null
-			: (hydration?.branchOpen(anchor ?? null, domParent, parentScope, slotKey) ?? null);
+		const open =
+			passthrough || hydration === null
+				? null
+				: ensureHydrationSlots().branchOpen(
+						hydration,
+						anchor ?? null,
+						domParent,
+						parentScope,
+						slotKey,
+					);
 		if (open !== null) {
 			start = open;
 			end = hydration!.close(open);
 		}
+		if (!BRANCH_SLOTS_USED) enableBranchSlots();
 		state = {
 			__kind: 'switchBlockSlot',
 			anchor: anchor ?? null,

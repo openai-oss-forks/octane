@@ -1,6 +1,25 @@
-import { Combobox, Dialog, Menu, Select, Toast } from '@octanejs/base-ui';
+import {
+	Accordion,
+	Collapsible,
+	Combobox,
+	Dialog,
+	Drawer,
+	Menu,
+	NavigationMenu,
+	Select,
+	Toast,
+} from '@octanejs/base-ui';
 
-export type Lane = 'select' | 'menu' | 'combobox' | 'dialog' | 'toast';
+export type Lane =
+	| 'select'
+	| 'menu'
+	| 'combobox'
+	| 'dialog'
+	| 'drawer'
+	| 'navigation-menu'
+	| 'collapsible'
+	| 'accordion'
+	| 'toast';
 export type ToastManager = ReturnType<typeof Toast.createToastManager>;
 
 export interface AppProps {
@@ -89,6 +108,78 @@ function DialogRow({ index, generation, open }: RowProps) @{
 	</Dialog.Root>
 }
 
+function DrawerRow({ index, generation, open }: RowProps) @{
+	<Drawer.Root open={open} modal={false}>
+		<Drawer.Trigger data-row={index} data-generation={generation}>
+			{'Details ' + index}
+		</Drawer.Trigger>
+		<Drawer.Portal>
+			<Drawer.Viewport>
+				<Drawer.Popup data-popup={index}>
+					<Drawer.Title>{'Item ' + index}</Drawer.Title>
+					<Drawer.Description>{'Details for item ' + index}</Drawer.Description>
+					<Drawer.Close>{'Close'}</Drawer.Close>
+				</Drawer.Popup>
+			</Drawer.Viewport>
+		</Drawer.Portal>
+	</Drawer.Root>
+}
+
+function CollapsibleRow({ index, generation, open }: RowProps) @{
+	<Collapsible.Root open={open}>
+		<Collapsible.Trigger data-row={index} data-generation={generation}>
+			{'Section ' + index}
+		</Collapsible.Trigger>
+		<Collapsible.Panel data-popup={index}>{'Details for section ' + index}</Collapsible.Panel>
+	</Collapsible.Root>
+}
+
+const ACCORDION_OPEN = ['first'];
+const ACCORDION_CLOSED: string[] = [];
+
+function AccordionRow({ index, generation, open }: RowProps) @{
+	<Accordion.Root value={open ? ACCORDION_OPEN : ACCORDION_CLOSED}>
+		<Accordion.Item value="first">
+			<Accordion.Header>
+				<Accordion.Trigger data-row={index} data-generation={generation}>
+					{'Question ' + index}
+				</Accordion.Trigger>
+			</Accordion.Header>
+			<Accordion.Panel data-popup={index}>{'Answer ' + index}</Accordion.Panel>
+		</Accordion.Item>
+		<Accordion.Item value="second">
+			<Accordion.Header>
+				<Accordion.Trigger>{'Follow-up ' + index}</Accordion.Trigger>
+			</Accordion.Header>
+			<Accordion.Panel>{'More about ' + index}</Accordion.Panel>
+		</Accordion.Item>
+	</Accordion.Root>
+}
+
+function NavigationMenuRow({ index, generation, open }: RowProps) @{
+	<NavigationMenu.Root value={open ? 'links' : null}>
+		<NavigationMenu.List>
+			<NavigationMenu.Item value="links">
+				<NavigationMenu.Trigger data-row={index} data-generation={generation}>
+					{'Links ' + index}
+				</NavigationMenu.Trigger>
+				<NavigationMenu.Content data-popup={index}>
+					@for (const item of ITEMS; key item) {
+						<NavigationMenu.Link href={'#' + item}>{item as string}</NavigationMenu.Link>
+					}
+				</NavigationMenu.Content>
+			</NavigationMenu.Item>
+		</NavigationMenu.List>
+		<NavigationMenu.Portal>
+			<NavigationMenu.Positioner>
+				<NavigationMenu.Popup>
+					<NavigationMenu.Viewport />
+				</NavigationMenu.Popup>
+			</NavigationMenu.Positioner>
+		</NavigationMenu.Portal>
+	</NavigationMenu.Root>
+}
+
 function ToastList({ generation }: { generation: number }) @{
 	const toastManager = Toast.useToastManager();
 	<Toast.Viewport>
@@ -125,6 +216,26 @@ export function App({ lane, indices, generation, open, manager }: AppProps) @{
 			@case 'dialog': {
 				@for (const index of indices; key index) {
 					<DialogRow index={index} generation={generation} open={open} />
+				}
+			}
+			@case 'drawer': {
+				@for (const index of indices; key index) {
+					<DrawerRow index={index} generation={generation} open={open} />
+				}
+			}
+			@case 'collapsible': {
+				@for (const index of indices; key index) {
+					<CollapsibleRow index={index} generation={generation} open={open} />
+				}
+			}
+			@case 'accordion': {
+				@for (const index of indices; key index) {
+					<AccordionRow index={index} generation={generation} open={open} />
+				}
+			}
+			@case 'navigation-menu': {
+				@for (const index of indices; key index) {
+					<NavigationMenuRow index={index} generation={generation} open={open} />
 				}
 			}
 			@default: {

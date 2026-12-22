@@ -10,6 +10,7 @@ import {
 	assertWritable,
 	createDeclarationView,
 	errorState,
+	getNodeState,
 	idleState,
 	invalidateNode,
 	pendingState,
@@ -23,6 +24,7 @@ import {
 	refreshNode,
 	releaseDeclarationView,
 	releaseRetention,
+	setNodeRetryRequest,
 	signalBatch,
 	untrack,
 	untrackCommitted,
@@ -584,7 +586,7 @@ export class ResourceBinding<T = any> extends RedeclarableBinding<Describe<T>> {
 				? this.compute()
 				: pending(() => this.compute());
 		};
-		node.retryRequest = (options) => this.retry(options);
+		setNodeRetryRequest(node, (options) => this.retry(options));
 	}
 
 	request(describe = this.describe!): Request<T> | typeof skip {
@@ -791,7 +793,7 @@ export class ResourceBinding<T = any> extends RedeclarableBinding<Describe<T>> {
 	retry(options?: { pending?: boolean }): void {
 		assertAlive(this.owner);
 		assertWritable();
-		if (!this.selected && this.node.state?.snapshot.status === 'idle') return;
+		if (!this.selected && getNodeState(this.node)?.snapshot.status === 'idle') return;
 		signalBatch(() => {
 			const previous = this.selected;
 			if (!previous) invalidateNode(this.node);
@@ -799,8 +801,9 @@ export class ResourceBinding<T = any> extends RedeclarableBinding<Describe<T>> {
 			if (!this.selected) {
 				// Description failures are retried by reevaluating that description;
 				// they do not fabricate a request identity or mutate another resource.
-				throw this.node.state?.snapshot.status === 'error'
-					? this.node.state.snapshot.error
+				const state = getNodeState(this.node);
+				throw state?.snapshot.status === 'error'
+					? state.snapshot.error
 					: new Error(formatClientError(204));
 			}
 			this.owner.trace('retry', this.node);
@@ -876,7 +879,7 @@ function presentResourceView<T>(
 	if (
 		identity !== undefined &&
 		(identity === skip
-			? this.selected === undefined && this.node.state?.snapshot.status === 'idle'
+			? this.selected === undefined && getNodeState(this.node)?.snapshot.status === 'idle'
 			: this.selected?.request.identity === identity)
 	) {
 		// Keep any view: a held render may still need it when it retries.

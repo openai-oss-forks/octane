@@ -15,7 +15,7 @@
  *   and the attempt's reply, failure or end removes it. It is never saved,
  *   seeded, or shared with another read.
  * - A cancellable load stops when its last fetching subscriber leaves, unless
- *   a `prefetch` or `refresh` joined that load. What it confirmed stays.
+ *   a `prefetch` or `refresh` is waiting for it. What it confirmed stays.
  * - Writes to a record its own create has not confirmed wait for that create.
  *   They are refused unsent if it is refused, and they carry the server's ID
  *   if the server assigned one.
@@ -39,6 +39,9 @@
  *   its age: freshness and expiry count from when the server loaded it.
  */
 import * as devalue from 'devalue';
+import { closeInspection, inspection, registerInspection } from './inspection.js';
+import * as trace from './inspect-store.js';
+import { onDataEvent, reportData, reportRead } from './observers.js';
 import {
 	DataError,
 	parse,
@@ -47,6 +50,7 @@ import {
 	type EntitySelection,
 	type DataRequest,
 	type Feed,
+	type FeedFrame,
 	type Listener,
 	type Read,
 	type Tags,
@@ -74,6 +78,8 @@ import {
 	type Stored,
 } from './persist.js';
 import { setHostTimeout, clearHostTimeout, hostDateNow, hostNow } from '../host-task.js';
+
+declare const process: { env: { NODE_ENV?: string } };
 
 export interface ReadSnapshot<T> {
 	readonly status: 'pending' | 'ready' | 'error';
@@ -103,21 +109,21 @@ export interface ReadHandle<T> {
 	 * without requesting a live value. Other subscribers and explicit requests
 	 * can still fetch. Resubscribe to change the option.
 	 */
-	subscribe(notify: () => void, options?: { readonly fetch?: boolean }): () => void;
+	subscribe(notify: () => void, options?: ReadSubscriptionOptions): () => void;
 	refresh(): Promise<void>;
 }
 
-export interface ReadSnapshotOptions {
-	readonly suspend: false;
+export interface ReadSubscriptionOptions {
 	readonly fetch?: boolean;
 }
+
+export const READ_OPTIONS_ERROR =
+	'octane/data: useRead no longer accepts options. Call useReadSnapshot and keep any fetch option.';
 
 const pausedSubscriptions = new WeakMap<ReadHandle<unknown>, ReadHandle<unknown>['subscribe']>();
 
 /** Keep useSyncExternalStore subscribed across renders until the handle or fetch option changes. */
-export function pausedSubscription(handle: ReadHandle<unknown>, options: ReadSnapshotOptions) {
-	if (options.suspend !== false)
-		throw new TypeError('octane/data: useRead with fetch: false requires suspend: false');
+export function pausedSubscription(handle: ReadHandle<unknown>) {
 	let subscribe = pausedSubscriptions.get(handle);
 	if (!subscribe) {
 		subscribe = (notify) => handle.subscribe(notify, { fetch: false });
@@ -145,23 +151,42 @@ export class DataUncertainError extends Error {
 	}
 }
 
-/** The prerequisite create was refused, so this queued edit never reached the transport. */
-class DependencyError extends DataError {
-	constructor() {
-		super('dependency');
+/** @internal A request that never left this tab, so the server has seen nothing of a write. */
+export class UnsentError extends DataError {
+	constructor(cause?: unknown, code = 'unsent') {
+		super(code);
+		this.cause = cause;
 	}
 }
 
-/** The store belonged to a grant that has ended, such as a signed-out account. */
-export class DataRetiredError extends Error {
+/** The prerequisite create was refused or never sent, so this queued edit never reached the transport. */
+class DependencyError extends UnsentError {
 	constructor() {
+		super(undefined, 'dependency');
+	}
+}
+
+/** The store or its account grant has ended. */
+export class DataRetiredError extends Error {
+	/** A lost owner connection, or an owner aborting work for a revoked grant. */
+	declare cause?: 'owner-lost' | 'grant-retired';
+	/** The write's ID, when the server may have it: look up its receipt before sending it again. */
+	readonly operationId: string | undefined;
+	constructor(operationId?: string) {
 		super('octane/data: this store has been retired');
 		this.name = 'DataRetiredError';
+		this.operationId = operationId;
 	}
+}
+
+interface RetirementSignal extends AbortSignal {
+	readonly reason: DataRetiredError | undefined;
 }
 
 export interface DataStore {
 	readonly retired: boolean;
+	/** Aborts once on retirement. Only a failed owner heartbeat sets reason.cause to 'owner-lost'. */
+	readonly retirementSignal: RetirementSignal;
 	/** A read with no input; a view with no parameters shows its default window. */
 	read<O>(read: Read<void, O>): ReadHandle<O>;
 	read<R>(view: View<void, any, R>): ReadHandle<R[]>;
@@ -234,6 +259,8 @@ export interface DataStoreOptions {
 	readonly feeds?: ReadonlyArray<Feed<void, any>> | undefined;
 }
 
+type NewerCopy = (entry: Entry, key?: string) => boolean;
+
 /**
  * @internal What `listen` and `receive` in feeds.ts need of a store. Only they
  * read it, so an app that uses no feed ships none of their code.
@@ -242,22 +269,42 @@ export interface StoreInternals {
 	readonly listen: Listener | undefined;
 	/** Aborts when the store retires. */
 	readonly retired: AbortSignal;
+	dispose(cause?: 'owner-lost'): Promise<void>;
 	/** Where feeds save their cursors, when the store persists. */
 	readonly persisted: Persistence | null;
 	/** Each feed's position when the server render that seeded this store began. */
 	readonly seeded: ReadonlyMap<string, string>;
-	/** A feed changed an entity or replaced a particular read before its seed was adopted. */
+	invalidate(
+		tags: readonly string[],
+		after?: number,
+		through?: number,
+		deferred?: Set<Entry>,
+	): void;
+	/** Tags changed before the seeds and saved values that may hold them were adopted. */
 	invalidateSeeds(tags: Iterable<string>): void;
 	discardSeed(key: string): void;
+	dateInvalidations(seq: number, at: number | undefined, oldest: number): boolean;
+	beforeInvalidation(tag: string, at: number): boolean;
 	readonly entries: ReadonlyMap<string, Entry>;
 	/** The reads with a load, restore or publish in flight. */
 	readonly inflight: ReadonlySet<Entry>;
 	/** The reads, other than views, whose confirmed value selects the record `id`. */
 	holding(entity: Entity<any>, id: string): Entry[];
+	selectionKeys(selected: EntitySelection[]): string[];
 	/** Whether a view holds the record `id`, or would show `value` or move its rows for it. */
 	viewed(entity: Entity<any>, id: string, value?: unknown): boolean;
-	/** Take a record into the views, newer than every load already started; `null` removes it. */
-	record(entity: Entity<any>, id: string, value: unknown, reload: Set<Entry>): void;
+	/** Apply a record or removal to the views. False means a newer copy supersedes the edit. */
+	record(
+		entity: Entity<any>,
+		id: string,
+		value: unknown,
+		reload: Set<Entry>,
+		overtaken: NewerCopy,
+		receivedAt: number,
+		frame?: (entry: Entry) => boolean,
+	): boolean;
+	/** Keep a plain peer value without answering a later refresh or clearing its error. */
+	peerFallback(entry: Entry, value: unknown, at: number): void;
 	/**
 	 * Give a read a new confirmed value; `edited` keeps its load's age and sequence, for a value
 	 * changed in part, and otherwise it loaded `age` milliseconds ago, by the shared owner's
@@ -270,10 +317,14 @@ export interface StoreInternals {
 		reload: Set<Entry>,
 		age?: number,
 		requestedAt?: number,
+		newer?: NewerCopy,
+		frame?: (entry: Entry) => boolean,
+		selected?: EntitySelection[],
+		receivedAt?: number,
 	): void;
 	/**
-	 * A read's confirmed value as its load returned it, and when it loaded; `null` while it
-	 * has none, is stale or loading, or is a view, whose rows need their window's bounds.
+	 * A read's confirmed value as its load returned it, and when the request that read it started;
+	 * `null` while it has none, is stale or loading, or is a view, whose rows need their window's bounds.
 	 */
 	held(entry: Entry): { name: string; input: unknown; value: unknown; at: number } | null;
 	/** Called after a server render's seed gives a read its value, with the key a load of it is sent under. */
@@ -283,12 +334,15 @@ export interface StoreInternals {
 	/** Show a write another tab sent, without sending it. */
 	follow(operation: Operation): void;
 	operation(id: string): Operation | undefined;
+	/** Reserve a distinct sequence for each incoming feed frame or peer write before validation. */
+	sequence(): number;
 	operationFor(
 		id: string,
 		write: Write<any, any>,
 		input: unknown,
 		raw: unknown,
 		status: Operation['status'],
+		madeSeq?: number,
 	): Operation;
 	/** Confirm a write another tab sent, with its reply and parsed output. */
 	confirm(
@@ -301,6 +355,11 @@ export interface StoreInternals {
 	settleOperation(operation: Operation, confirmed: boolean, value: unknown): void;
 	/** Settle each uncertain durable write by its receipt, as a restart does. */
 	resettle(): void;
+	/**
+	 * Called as this store learns a write was applied, with the tags and entity names it affects
+	 * reads through, and the reply that said so, unless it was settled without one.
+	 */
+	onConfirm(notify: (tags: readonly string[], reply: DataReply | undefined) => void): void;
 	/** Called after `settle` settles a write here, so other tabs can settle it too. */
 	onSettle(notify: (id: string, confirmed: boolean, value: unknown) => void): void;
 	/** Show every read as pending, or show them again. */
@@ -311,7 +370,12 @@ export interface StoreInternals {
 	 * Reload `reload`, then notify the readers of `changed` and of every read a changed record
 	 * reached. A reply that predates this change to `names` is treated as overtaken.
 	 */
-	finish(reload: Set<Entry>, changed: readonly Entry[], names: ReadonlySet<string>): void;
+	finish(
+		reload: Set<Entry>,
+		changed: readonly Entry[],
+		names: ReadonlySet<string>,
+		after?: number,
+	): void;
 }
 
 /** @internal */
@@ -319,6 +383,7 @@ export const internals = new WeakMap<DataStore, StoreInternals>();
 
 interface SeedEntry {
 	readonly name: string;
+	readonly version?: string;
 	readonly input: unknown;
 	readonly value: unknown;
 	/** Milliseconds since the value loaded, measured when the seed was written. */
@@ -330,7 +395,8 @@ interface SeedEntry {
 /**
  * The part of a view's full order an entry holds: every record from `first` to
  * `last` in that order, where `first` sits at position `start`. A null `last`
- * means the window reaches the end of the list; `first` is null only at the top.
+ * means the window reaches the end of the list. A null `first` means the span
+ * starts at the top or, when `start` is positive, holds no records.
  */
 interface Span {
 	readonly start: number;
@@ -341,6 +407,12 @@ interface Span {
 	 * a list that shrank cannot loop.
 	 */
 	reloaded: boolean;
+	/**
+	 * Whether the load had records removed since it was read, which the view leaves out, or the
+	 * reply of a write that may have changed ones edited since. Only the server knows whether one
+	 * was added back, or which change came last, so the view reloads.
+	 */
+	omitted: boolean;
 	/** Whether the view's last evaluation found rows past its window, or the span goes on past its rows. */
 	more: boolean;
 	/**
@@ -351,15 +423,33 @@ interface Span {
 	readonly rows: Map<string, unknown>;
 	/**
 	 * For a view with relations, the related records its load's rows pointed at, by `name\nid`,
-	 * whether or not the server had them. A row that points at any other has changed since.
+	 * with false for a join missing from an explicit refresh. A row pointing elsewhere has changed since.
 	 */
-	readonly asked: ReadonlySet<string>;
+	readonly asked: ReadonlyMap<string, boolean>;
 }
 
 interface StoredRecord {
 	readonly value: unknown;
+	/** Owner request start, write dispatch, or feed arrival order. */
+	readonly origin: number | Change | ((entry: Entry) => boolean) | undefined;
 	/** Store sequence of the load or write that produced the value. */
 	readonly seq: number;
+	/** Receipt before validation for feed records, otherwise the store sequence. */
+	readonly receivedAt: number;
+	/** The last change a write or a feed made to the record, kept when a load brings a newer copy. */
+	readonly change: Change | undefined;
+}
+
+/**
+ * When this store confirmed a change to a record, or its removal: its sequence then, and the
+ * time, which orders other tabs' values.
+ */
+interface Change {
+	readonly seq: number;
+	readonly at: number;
+	/** A write dispatched after a refresh may safely supersede the record it read. */
+	readonly madeSeq?: number;
+	readonly after?: number | undefined;
 }
 
 interface Startup {
@@ -385,33 +475,62 @@ export interface Entry {
 	hasBase: boolean;
 	/** Entity names the confirmed value selects. */
 	names: Set<string>;
+	/** When `base` loaded, as far as its age goes: never before this tab asked for it. */
 	fetchedAt: number;
-	/** When the shared owner's request that read `base` started; undefined for a value from anywhere else. */
+	/**
+	 * When the shared owner started the read or confirmed the write supplying this prefetch.
+	 * Values from elsewhere use `fetchedAt` to order them among tabs' copies.
+	 */
 	requestedAt: number | undefined;
+	/**
+	 * The millisecond after this store last found the value outdated: a value another tab's request
+	 * started before then, even in the same millisecond, may be outdated too. A load sent since then
+	 * clears it once it lands. A dated peer value uses its own order but leaves
+	 * this limit in place for a later local replacement.
+	 */
+	invalidatedAt: number;
+	/** A peer read after this owner change can satisfy the reload even if it failed or paused. */
+	reloadAfter: number | undefined;
+	/** Owner confirmation time when a write supplies this prefetch's current attempt. */
+	writeAt: number | undefined;
+	/** First millisecond a peer request can include this reader's local change. */
+	peerSince: number;
 	/** Store sequence when the load that produced `base` started. */
 	baseSeq: number;
+	/** Store sequence of the last explicit forget. Expiry does not count. */
+	forgetSeq: number;
 	error: unknown;
 	stale: boolean;
 	/** Whether an observer has seen `base`. A value loaded for a reader that had not mounted yet is not reloaded when it mounts. */
 	served: boolean;
 	attempt: number;
+	/** The latest call sharing a refresh, its reply, and the request the replica sent. */
+	refresh: RefreshOrder | null;
+	/** A late event may supply a fallback but cannot erase this failure. */
+	failedRefresh: RefreshOrder | null;
 	inflight: Promise<void> | null;
 	abort: AbortController | null;
 	keepTimer: unknown | undefined;
 	expireTimer: unknown | undefined;
 	/** The newest provisional value of the load in flight. */
 	preview: { readonly value: unknown } | null;
-	/** The load a `prefetch` or a `refresh` waits on, which a read that cancels then leaves running. */
+	/** The load a `prefetch` waits on, which a read that cancels then leaves running. */
 	wanted: Promise<void> | null;
+	/** A suspended reader waiting for validation has not mounted or seen the value yet. */
+	first?: { promise: Promise<void>; wake(): void } | undefined;
+	/** The oldest outstanding offer from another tab while a prefetch changes hands. */
+	pendingOffer?: { at: number; answer(): void } | undefined;
 	snapshot: ReadSnapshot<any> | null;
 	/** A view entry's span; null for a read and for a view with no value. */
 	span: Span | null;
 	/** A promise identifies the current restore, including when a live reader joins it. */
 	storage: 'unchecked' | 'checked' | Promise<void>;
-	/** A concurrent first read waits for availability while refresh still joins its live request. */
+	/** A concurrent first read can use a restored value. A refresh waits for a live result. */
 	startup: Startup | null;
 	/** The last projection of a read's value, so an unchanged one keeps its identity. */
 	projected: { base: unknown; parts: Map<unknown, unknown>; value: unknown } | null;
+	/** Newer copies still projected by this read after their last view left. */
+	retained: Map<string, StoredRecord> | null;
 	/** For a view with relations, the keys of `joining` it is listed under. */
 	related: readonly string[];
 }
@@ -429,11 +548,18 @@ export interface Operation {
 	/** A create's hold on later writes to its record; settles when the create does. */
 	gate: { promise: Promise<void>; resolve(): void; reject(error: unknown): void } | null;
 	status: 'pending' | 'uncertain' | 'confirmed';
+	/** Store sequence when the write was made here, then when it was sent, or announced by another tab. */
+	madeSeq: number;
+	/** The last owner request start before a peer write was sent. Older owners supply no proof. */
+	after?: number;
+	/** At confirmation a refreshed read already held a newer copy. */
+	overtaken?: boolean;
 	/** Store sequence when the write was confirmed; values loaded later include it. */
 	settledSeq: number;
 }
 
-const PENDING: ReadSnapshot<any> = {
+/** @internal A masked read. An ordinary pending read has its own snapshot. */
+export const HIDDEN: ReadSnapshot<any> = {
 	status: 'pending',
 	value: undefined,
 	error: undefined,
@@ -446,7 +572,7 @@ const PENDING: ReadSnapshot<any> = {
 /** What a retired store's reads wait on: nothing will arrive. */
 const NEVER = new Promise<void>(() => {});
 const RETIRED_HANDLE: ReadHandle<any> = {
-	getSnapshot: () => PENDING,
+	getSnapshot: () => HIDDEN,
 	subscribe: () => () => {},
 	refresh: () => NEVER,
 };
@@ -458,6 +584,9 @@ const RETIRED_FORM: FormHandle<any, never> = {
 	submit: (source) => rejectSubmission(source, new DataRetiredError()),
 };
 
+/** How many removals a store remembers, for values read before them that are still to arrive. */
+const REMOVALS = 1024;
+
 /** A server-side cap also applies; this bounds what one write asks for. */
 const MAX_REFRESH = 8;
 
@@ -466,7 +595,7 @@ const MARGIN = 20;
 
 const EMPTY: readonly unknown[] = [];
 const NO_VIEWS: ReadonlySet<never> = new Set();
-const NO_KEYS: ReadonlySet<string> = new Set();
+const NO_KEYS: ReadonlyMap<string, boolean> = new Map();
 
 const isView = (read: Read<any, any>): read is View<any, any> => 'view' in read;
 
@@ -508,7 +637,7 @@ function sameRow(a: unknown, b: unknown): boolean {
 }
 
 /** Compare confirmed read outputs only when a bundled refresh and a newer full value raced. */
-function sameWireValue(a: unknown, b: unknown): boolean {
+export function sameWireValue(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
 	try {
 		return devalue.stringify(a) === devalue.stringify(b);
@@ -595,10 +724,149 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
 }
 
 /**
- * @internal When the shared owner's request behind a reply started. A replica
- * records it for each reply its owner gives it, and a load reads it from there.
+ * @internal When the shared owner's request behind a read's reply started, or
+ * when the owner heard that a write was applied. A feed frame records the
+ * last start before it. A reload carries that bound on its own signal, so
+ * only the request for that change may join a later read. A first load's
+ * promise records the local start until the owner supplies an exact date.
  */
-export const requestTimes = new WeakMap<DataReply, number>();
+export const requestTimes = new WeakMap<
+	DataReply | FeedFrame | AbortSignal | Promise<void>,
+	number
+>();
+
+/** A publication can replace an unsent request, leaving no owner ID to order feed frames. */
+export function frameTime(): number {
+	return typeof performance === 'object' && Number.isFinite(performance.timeOrigin)
+		? performance.timeOrigin + hostNow()
+		: hostDateNow();
+}
+
+interface FeedReceipt {
+	receivedAt: number;
+	through: number | null;
+	ordinal: number | undefined;
+	editOrdinal: number;
+}
+
+interface RefreshOrder {
+	recheck: boolean;
+	/** Receipt of the saved feed value, independent of the attempt that adopts it. */
+	fallbackFrame?: FeedReceipt | undefined;
+	/** Protect this reply from frames pulled during its recheck, even after another failure. */
+	failedRecheck?: RefreshOrder;
+	finishedAt?: number;
+	publishedAt?: number;
+	start: number;
+	finish: number;
+	id: number;
+	requestedAt?: number;
+}
+
+function predatesRefresh(
+	write: Change | Operation | undefined,
+	order: RefreshOrder | null,
+): boolean {
+	return (
+		!!order &&
+		((write?.madeSeq ?? 0) < order.start ||
+			(write?.after !== undefined && write.after < (order.requestedAt ?? 0)))
+	);
+}
+
+/** @internal */
+export function recordKey(entity: Entity<any>, id: string): string {
+	return `${entity.name}\n${id}`;
+}
+
+/** Prefetch callers can follow a replacement without asking the owner for a fresh request. */
+const prefetches = new WeakMap<
+	Promise<void>,
+	{
+		promise: Promise<void>;
+		replace(next?: Promise<void>): void;
+		fallbackSince: number | undefined;
+	}
+>();
+
+/** @internal A prefetch waiting for a live request or its replacement. */
+export function pendingPrefetch(entry: Entry, work = entry.inflight) {
+	return work ? prefetches.get(work) : undefined;
+}
+
+/** @internal Refreshes always ask the owner for a new request. A replacement takes over the wait. */
+export const refreshes = new WeakMap<
+	AbortSignal | Promise<void>,
+	{
+		sent: boolean;
+		order: RefreshOrder;
+		confirmed: RefreshOrder | null;
+		fallback?:
+			| {
+					value: unknown;
+					selected: EntitySelection[];
+					keys?: Set<string> | undefined;
+					edited?: Map<string, number>;
+					/** Only a whole replacement supplies an arrival for every row. */
+					receivedAt?: number | undefined;
+					seq: number;
+					newer: (entry: Entry) => boolean;
+			  }
+			| undefined;
+		replace(replacement?: Promise<void>): void;
+	}
+>();
+
+/** @internal Entity types changed by a feed while a publication was still validating. */
+export const publicationChanges = new WeakMap<Promise<void>, Set<string>>();
+
+/** @internal Loads have an abort signal. A publication that takes over a refresh is tracked by its promise. */
+export function pendingRefresh(entry: Entry) {
+	const key = entry.abort?.signal ?? entry.inflight;
+	return key && refreshes.get(key);
+}
+
+/** @internal A reply enters the shared table before the load finishes. Until then
+ * another pending refresh still protects the last confirmed value. */
+export function confirmedRefresh(entry: Entry) {
+	const order = entry.refresh;
+	if (!order || order.finish || entry.baseSeq === entry.attempt || entry.baseSeq >= order.start)
+		return order;
+	return pendingRefresh(entry)?.confirmed ?? null;
+}
+
+function waitForRefresh(
+	entry: Entry,
+	work: Promise<void>,
+	previous?: ReturnType<typeof pendingRefresh>,
+	signal?: AbortSignal,
+): Promise<void> {
+	let replace!: (next?: Promise<void>) => void;
+	const promise = new Promise<void>((resolve, reject) => {
+		replace = resolve;
+		work.then(resolve, reject);
+	});
+	// A replacement inherits the last successful boundary and any frame
+	// waiting behind it. Only success may discard that frame.
+	const confirmed = previous ? previous.confirmed : entry.refresh;
+	const saved = previous?.order ?? entry.failedRefresh ?? entry.refresh;
+	if (signal)
+		entry.refresh = {
+			start: entry.attempt,
+			finish: 0,
+			id: Infinity,
+			recheck: !!(previous?.order.finish || previous?.order.recheck),
+			fallbackFrame: saved?.fallbackFrame,
+		};
+	refreshes.set(signal ?? promise, {
+		order: entry.refresh!,
+		sent: !signal,
+		replace,
+		confirmed,
+		fallback: previous?.fallback,
+	});
+	return promise;
+}
 
 /**
  * @internal Replies, previews and feed frames whose values the shared owner
@@ -609,21 +877,14 @@ export const validatedReplies = new WeakSet<object>();
 export const ownerValidated = (value: unknown): boolean =>
 	typeof value === 'object' && value !== null && validatedReplies.has(value);
 
+/** @internal The owner start a request must follow, or the actual start of a joined reply. */
+export const invalidatedReads = new WeakMap<AbortSignal | DataReply, number>();
+
 /** How a store saves: its own persistence, or one a replica forwards to its owner. */
 export type PersistenceFactory = (
 	collect: (key: string) => Saving | null | undefined,
 	inUse: (key: string) => boolean,
 ) => Persistence;
-let injected: PersistenceFactory | null = null;
-/** Build a store, in `build`, whose `persist` goes through `factory`. */
-export function withPersistence<T>(factory: PersistenceFactory, build: () => T): T {
-	injected = factory;
-	try {
-		return build();
-	} finally {
-		injected = null;
-	}
-}
 
 /** Whether two values of one read select the same records in the same places. */
 function sameRecords(before: EntitySelection[], after: EntitySelection[]): boolean {
@@ -650,18 +911,38 @@ export function selections(read: Read<any, any>, value: unknown): EntitySelectio
 	return Array.isArray(selected) ? selected : [selected];
 }
 
-export function createDataStore(options: DataStoreOptions): DataStore {
+// Keep the constructor hook out of DataStoreOptions. Callers also use that
+// shared options type when building replicas, which observe a different event.
+type StoreOptions = DataStoreOptions & {
+	/** @internal */
+	readonly [onDataEvent]?: ((event: 'read_dispatched') => void) | undefined;
+};
+
+export function createDataStore(options: StoreOptions): DataStore {
+	return createStore(options);
+}
+
+/** @internal A replica forwards persistence and handles cancellation through its transport. */
+export function createStore(
+	options: StoreOptions,
+	forwarded?: PersistenceFactory,
+	pausedReply?: (entry: Entry, value: unknown, at: number, signal: AbortSignal) => void,
+	onInvalidate?: (seq: number) => void,
+): DataStore {
 	if (options.persist) checkCacheKey(options.persist.key);
-	const { transport } = options;
+	const { transport, [onDataEvent]: observe } = options;
 	const entries = new Map<string, Entry>();
 	const seeds = new Map<string, SeedEntry>();
 	let staleSeedTags: Set<string> | undefined;
 	let seedsStale = false;
+	/** For each saved value being restored, the tags invalidated since it was asked for. */
+	const restoring = new Set<Set<string>>();
 	/** Created records' operation IDs, by entity, mapped to the IDs their servers assigned. */
 	const assigned = new Map<string, string>();
 	const parsed = options.seed
 		? (devalue.parse(options.seed) as {
 				reads: SeedEntry[];
+				versioned?: SeedEntry[];
 				form: FormSeed;
 				cursors?: Array<[string, string]>;
 			})
@@ -670,6 +951,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	if (!Number.isFinite(seedAge) || seedAge < 0) throw new RangeError('Invalid seed age');
 	const seedTime = parsed ? hostNow() : 0;
 	for (const seed of parsed?.reads ?? []) seeds.set(entryKey(seed.name, seed.input), seed);
+	if (Array.isArray(parsed?.versioned)) {
+		for (const seed of parsed.versioned) {
+			if (seed?.version) seeds.set(entryKey(seed.name, seed.input), seed);
+		}
+	}
 	const formSeed = options.form ?? parsed?.form ?? NO_FORM_SEED;
 	/** A refused submission's outcome goes to the first form that matches it, once. */
 	let formOutcome = formSeed;
@@ -677,6 +963,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	const queues = new Map<string, Promise<unknown>>();
 	/** Confirmed records that views have loaded, by entity name and then ID. */
 	const records = new Map<string, Map<string, StoredRecord>>();
+	/**
+	 * Records removed lately, by `name\nid`. Their shared records are gone, so this is what
+	 * keeps a view from showing one again from a value read before its removal.
+	 */
+	const removed = new Map<string, Change>();
 	/** The entries holding a view's span, by entity name. */
 	const views = new Map<string, Set<Entry>>();
 	/**
@@ -700,12 +991,17 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	const touched = new Map<string, number>();
 	let operations: Operation[] = [];
 	let sequence = 0;
+	// A read can discover an entity name only after its reply validates.
+	type Invalidation = { seq: number; at: number | undefined; local: number; until: number };
+	let invalidations: Map<string, Invalidation> | undefined;
 	let retired = false;
 	/** Reads show nothing until the account is confirmed, as a retired store's do. */
 	let fenced: { readonly lifted: Promise<void>; lift(): void } | null = null;
 	const retiring = new AbortController();
 	/** A replica's way to tell other tabs a write was settled here. */
 	let settled: ((id: string, confirmed: boolean, value: unknown) => void) | null = null;
+	/** A replica's way to date a write against the requests of other tabs. */
+	let applied: ((tags: readonly string[], reply: DataReply | undefined) => void) | null = null;
 	/** The feeds' positions a server render took before its first read, for its seed. */
 	const cursors: Array<[string, string]> = [];
 	const positions =
@@ -716,6 +1012,19 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 							.then(() => {
 								// Position probes bypass request(), which waits on these probes itself.
 								assertLive();
+								if (process.env.NODE_ENV !== 'production') {
+									const s = inspection(store);
+									// Position probes share the retirement signal, not an individual request ID.
+									s?.link(retiring.signal, {});
+									s?.emit({
+										type: 'dispatch',
+										kind: 'position',
+										name: feed.name,
+										input: undefined,
+										forwarded: !!forwarded,
+									});
+									assertLive();
+								}
 								return transport(
 									{ kind: 'position', name: feed.name, input: undefined },
 									// A retired render, cancelled or failed, stops asking.
@@ -724,12 +1033,30 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 							})
 							.then(
 								(reply) => {
-									if (reply.ok && typeof reply.value === 'string') {
+									const { ok } = reply;
+									if (process.env.NODE_ENV !== 'production')
+										inspection(store)?.emit({
+											type: 'outcome',
+											kind: 'position',
+											name: feed.name,
+											status: ok ? 'success' : 'refused',
+											reply,
+										});
+									if (ok && typeof reply.value === 'string') {
 										cursors.push([seedCursorKey(feed.name), reply.value]);
 									}
 								},
 								// Without a position the browser's feed starts from its connection.
-								() => {},
+								(error) => {
+									if (process.env.NODE_ENV !== 'production')
+										inspection(store)?.emit({
+											type: 'outcome',
+											kind: 'position',
+											name: feed.name,
+											status: retired ? 'cancelled' : 'failed',
+											error,
+										});
+								},
 							),
 					),
 				)
@@ -737,7 +1064,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	let retirement: Promise<void> | null = null;
 	let disposal: Promise<void> | null = null;
 	const persisted = options.persist
-		? (injected ?? ((collect, inUse) => createPersistence(options.persist!, collect, inUse)))(
+		? (forwarded ?? ((collect, inUse) => createPersistence(options.persist!, collect, inUse)))(
 				saving,
 				(key) => !!entries.get(key)?.subscribers.size,
 			)
@@ -776,7 +1103,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const { compare, joins } = (entry.read as View<any, any>).view;
 		const rows = [...entry.span!.rows.values()].sort(compare);
 		if (joins.length === 0) return rows;
-		const confirmed = (entity: Entity<any>, id: string) => records.get(entity.name)?.get(id)?.value;
+		const confirmed = (entity: Entity<any>, id: string) => relatedRecord(entry, entity, id);
 		return rows.map((row) => joinRow(joins, row, confirmed));
 	}
 
@@ -799,9 +1126,25 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		return joined;
 	}
 
+	/** An empty join hides older copies only in this window. Later edits still reach it. */
+	function relatedRecord(entry: Entry, entity: Entity<any>, id: string): unknown {
+		const record = records.get(entity.name)?.get(id);
+		if (record && entry.span!.asked.get(recordKey(entity, id)) === false) {
+			const { origin } = record;
+			if (typeof origin === 'object' && predatesRefresh(origin, confirmedRefresh(entry)))
+				return undefined;
+			if (typeof origin === 'number' && entry.requestedAt !== undefined) {
+				if (origin <= entry.requestedAt) return undefined;
+			} else if (record.seq <= entry.baseSeq || (typeof origin === 'function' && origin(entry))) {
+				return undefined;
+			}
+		}
+		return record?.value;
+	}
+
 	/** A record as `entry` shows it: the shared copy with every outstanding edit applied. */
 	function latest(entry: Entry, entity: Entity<any>, id: string): unknown {
-		let value = records.get(entity.name)?.get(id)?.value;
+		let value = relatedRecord(entry, entity, id);
 		for (const operation of operations) {
 			const { effect } = operation.write;
 			if (effect?.entity.name !== entity.name || operation.entityId !== id) continue;
@@ -820,6 +1163,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	function shows(operation: Operation, entry: Entry): boolean {
 		if (operation.status !== 'confirmed') return true;
 		if (entry.baseSeq >= operation.settledSeq) return false;
+		if (operation.overtaken && predatesRefresh(operation, confirmedRefresh(entry))) return false;
 		if (!entry.span) return true;
 		// A view reads the shared record, which may postdate the view's own load.
 		const record = records.get(operation.write.effect!.entity.name)?.get(operation.entityId);
@@ -829,6 +1173,45 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 	function viewEntries(name: string): ReadonlySet<Entry> {
 		return views.get(name) ?? NO_VIEWS;
+	}
+
+	// Skip shared-record checks unless a refresh could have overtaken the value.
+	// The owner dates joined requests. Local loads use their sequence, restores zero.
+	let latestRefresh = 0;
+	let latestRefreshSeq = 0;
+	function newerRefresh(seq: number, at?: number) {
+		if (seq >= latestRefreshSeq && (at === undefined || at >= latestRefresh)) return;
+		return (other: Entry) => {
+			const order = confirmedRefresh(other);
+			if (!order) return false;
+			const time = order.requestedAt ?? order.publishedAt;
+			return at !== undefined && time !== undefined ? time > at : order.start > seq;
+		};
+	}
+
+	/** Both a feed's record edit and a whole read can replace the same shared record. */
+	function hasNewerCopy(
+		entity: Entity<any>,
+		id: string,
+		value: unknown,
+		newer: NewerCopy,
+		held = true,
+	) {
+		// A list can select rows without putting them in the shared table.
+		// Only a view covering the row can establish its absence.
+		if (held) {
+			const key = recordKey(entity, id);
+			for (const entry of selectors(key)) if (newer(entry, key)) return true;
+			for (const entry of selectors(key, joining)) if (newer(entry)) return true;
+		}
+		for (const entry of viewEntries(entity.name)) {
+			const span = entry.span!;
+			// An empty offset page has no lower bound and says nothing about earlier rows.
+			if (span.start > 0 && span.first === null) continue;
+			if ((span.rows.has(id) || (value !== null && inSpan(entry, value))) && newer(entry))
+				return true;
+		}
+		return false;
 	}
 
 	/** Give a view whose span was just set its index of the records the span holds. */
@@ -852,10 +1235,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 	function inSpan(entry: Entry, value: unknown): boolean {
 		const { where, compare } = (entry.read as View<any, any>).view;
-		const { first, last } = entry.span!;
+		const { start, first, last } = entry.span!;
 		return (
 			where(value, entry.input) &&
-			(first === null || compare(first, value) <= 0) &&
+			(start === 0 || (first !== null && compare(first, value) <= 0)) &&
 			(last === null || compare(value, last) <= 0)
 		);
 	}
@@ -875,13 +1258,25 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		source: Entry | null,
 		reload: Set<Entry>,
 		created = false,
+		write?: Operation,
+		origin?: StoredRecord['origin'],
+		receivedAt = seq,
 	): void {
 		let table = records.get(entity.name);
 		if (!table) records.set(entity.name, (table = new Map()));
 		const id = entity.id(value);
 		const old = table.get(id);
 		if (old && old.seq > seq) return;
-		table.set(id, { value, seq });
+		const change = source
+			? old?.change
+			: { seq, at: hostDateNow(), madeSeq: write?.madeSeq ?? 0, after: write?.after };
+		table.set(id, {
+			value,
+			seq,
+			receivedAt: Math.min(receivedAt, seq),
+			change,
+			origin: write ? change : origin,
+		});
 		reach(entity.name, id);
 		saveJoined(entity.name, id);
 		const moved = old !== undefined || created;
@@ -951,7 +1346,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		for (const { entity, source } of selected) {
 			if (Array.isArray(source)) keys.push(entity.name);
 			for (const item of Array.isArray(source) ? source : [source])
-				keys.push(`${entity.name}\n${entity.id(item)}`);
+				keys.push(recordKey(entity, entity.id(item)));
 		}
 		return keys;
 	}
@@ -997,11 +1392,30 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			// A load, restore or publish in flight is demand: retention restarts when it lands.
 			clearHostTimeout(entry.keepTimer);
 			entry.keepTimer = undefined;
-		} else inflight.delete(entry);
+		} else if (inflight.delete(entry) && invalidations) trimInvalidations();
+	}
+
+	function trimInvalidations() {
+		const history = invalidations!;
+		if (history.values().next().value?.until === Infinity) return;
+		// Keep exact names until every local read that could discover them has settled.
+		let oldest = Infinity;
+		for (const entry of inflight)
+			if (entry.abort && entry.read.entities) oldest = Math.min(oldest, entry.attempt);
+		for (const [tag, mark] of history) {
+			if (mark.until >= oldest) break;
+			history.delete(tag);
+		}
+		if (!history.size) invalidations = undefined;
 	}
 
 	/** Delete a record a confirmed write removed; views that counted it above their span reload. */
 	function deleteRecord(entity: Entity<any>, id: string, reload: Set<Entry>): void {
+		const key = recordKey(entity, id);
+		// Set anew, so one removed again is the last to be forgotten.
+		removed.delete(key);
+		removed.set(key, { seq: sequence, at: hostDateNow() });
+		if (removed.size > REMOVALS) removed.delete(removed.keys().next().value!);
 		const old = records.get(entity.name)?.get(id);
 		if (!old) return;
 		dropRecord(entity.name, id);
@@ -1024,11 +1438,19 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					if (entity.name === name)
 						for (const row of entry.span!.rows.values() as Iterable<any>)
 							if (row[key] != null) joined.add(String(row[key]));
-		for (const id of table.keys()) {
+		for (const [id, record] of table) {
 			// And while a row an edit has pointed at it is held, which only `joining` knows.
-			let kept = joined.has(id) || joining.has(`${name}\n${id}`);
+			const key = `${name}\n${id}`;
+			let kept = joined.has(id) || joining.has(key);
 			for (const entry of held) if (kept || (kept = entry.span!.rows.has(id))) break;
-			if (!kept) table.delete(id);
+			if (kept) continue;
+			// The record no longer belongs to the shared table. Preserve just the
+			// projections that would otherwise fall back to an older list or detail.
+			for (const entry of selectors(key)) {
+				if (record.seq > (entry.retained?.get(key)?.seq ?? entry.baseSeq))
+					(entry.retained ??= new Map()).set(key, record);
+			}
+			table.delete(id);
 		}
 	}
 
@@ -1093,7 +1515,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const related: string[] = [];
 			for (const row of rows as any[])
 				for (const [, entity, key] of joins)
-					if (row[key] != null) related.push(`${entity.name}\n${row[key]}`);
+					if (row[key] != null) related.push(recordKey(entity, row[key]));
 			const listed = entry.related;
 			if (related.length !== listed.length || related.some((key, at) => key !== listed[at]))
 				point(entry, related);
@@ -1131,11 +1553,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					unasked ||=
 						row[name] === undefined &&
 						row[key] != null &&
-						!span.asked.has(`${entity.name}\n${row[key]}`);
+						!span.asked.has(recordKey(entity, row[key]));
 		}
 		// A reload cannot fill the window, or bring a record an edit points at, until the server
 		// has the edits; each one that settles evaluates the view again.
-		if ((short || unasked) && !unsettled && !span.reloaded) {
+		if ((short || unasked || span.omitted) && !unsettled && !span.reloaded) {
 			span.reloaded = true;
 			// Not inside the render that asked for the snapshot.
 			queueMicrotask(() => {
@@ -1164,7 +1586,14 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const table = records.get(entity.name);
 			if (table) {
 				for (let index = 0; index < items.length; index++) {
-					const record = table.get(entity.id(items[index]));
+					const id = entity.id(items[index]);
+					let record = table.get(id);
+					if (entry.retained) {
+						const key = recordKey(entity, id);
+						const saved = entry.retained.get(key);
+						if (saved && (!record || saved.seq > record.seq)) record = saved;
+						else if (saved) entry.retained.delete(key);
+					}
 					if (record && record.seq > entry.baseSeq && !sameRow(record.value, items[index])) {
 						if (items === source) items = items.slice();
 						items[index] = record.value;
@@ -1251,11 +1680,16 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	 * snapshot is current before any reader runs, so a reader of one view never
 	 * sees another mid-change.
 	 */
-	function commit(changed: Iterable<Entry>): void {
+	function commit(changed: Iterable<Entry>, report?: (error: unknown) => void): void {
 		const notify: Entry[] = [];
 		for (const entry of changed) {
 			const previous = entry.snapshot;
 			const next = buildSnapshot(entry);
+			if (entry.pendingOffer && !entry.inflight) {
+				const pending = entry.pendingOffer;
+				entry.pendingOffer = undefined;
+				if (!entry.stale && entry.error === undefined) pending.answer();
+			}
 			if (
 				previous !== null &&
 				previous.status === next.status &&
@@ -1269,9 +1703,21 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				continue;
 			}
 			entry.snapshot = next;
+			if (entry.first && next.status === 'ready') entry.first.wake();
 			notify.push(entry);
 		}
-		for (const entry of notify) for (const reader of [...entry.subscribers]) reader();
+		if (process.env.NODE_ENV !== 'production' && notify.length && !retired && !fenced)
+			trace.committed(store, notify);
+		for (const entry of notify) {
+			for (const reader of [...entry.subscribers]) {
+				try {
+					reader();
+				} catch (error) {
+					if (!report) throw error;
+					report(error);
+				}
+			}
+		}
 	}
 
 	function touch(entry: Entry): void {
@@ -1283,11 +1729,14 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	 * while a component renders commits its own read alone: the reads a seed adopted in that
 	 * render reached wait for the next change that settles, as the render's own state does.
 	 */
-	function commitReached(changed: Iterable<Entry> = EMPTY as Entry[]): void {
+	function commitReached(
+		changed: Iterable<Entry> = EMPTY as Entry[],
+		report?: (error: unknown) => void,
+	): void {
 		const all = new Set(changed);
 		for (const entry of reached) all.add(entry);
 		reached.clear();
-		commit(all);
+		commit(all, report);
 	}
 
 	/** Commit the reads `operation`'s edit shows in, after it was added, removed or settled. */
@@ -1296,17 +1745,22 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		commitReached();
 	}
 
-	function reloadAll(reload: Set<Entry>): void {
-		for (const entry of reload) if (entries.get(entry.key) === entry) invalidateEntry(entry);
+	function reloadAll(reload: Set<Entry>, after?: number): void {
+		for (const entry of reload) {
+			if (entries.get(entry.key) !== entry) continue;
+			invalidateEntry(entry, after, reload);
+		}
 	}
 
 	/** Drop the confirmed value, so every later reader loads a new one. */
 	function forget(entry: Entry): void {
 		clearHostTimeout(entry.expireTimer);
+		if (!entry.inflight) entry.writeAt = undefined;
 		if (entry.hasBase && !isView(entry.read))
 			relist(entry, selectionKeys(selections(entry.read, entry.base)), EMPTY as string[]);
 		point(entry, EMPTY as string[]);
 		entry.base = undefined;
+		entry.retained = null;
 		entry.hasBase = false;
 		entry.names = new Set();
 		entry.snapshot = null;
@@ -1334,6 +1788,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			persisted?.release(entry.key);
 			forget(entry);
 			entries.delete(entry.key);
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'evict', entry);
 			const lookup = lookupKey(entry.input);
 			if (lookup !== null && lookups.get(entry.read)?.get(lookup) === entry)
 				lookups.get(entry.read)!.delete(lookup);
@@ -1357,7 +1812,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		});
 	}
 
-	/** `reload` collects views that a change to shared records left unable to place their rows. */
+	/**
+	 * `reload` collects views that a change to shared records left unable to place their rows.
+	 * `predates` says whether `value` was read before a change to the record `key` names, and so
+	 * may lack it. Returns whether such a record was kept where `value` has another or none.
+	 * A refresh needs a retry only if the record might predate its call.
+	 */
 	function adopt(
 		entry: Entry,
 		value: unknown,
@@ -1365,8 +1825,57 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		age = 0,
 		reload?: Set<Entry>,
 		bounds?: Pick<Span, 'start' | 'first' | 'last'>,
-	): void {
-		const selected = selections(entry.read, value);
+		selected = selections(entry.read, value),
+		predates: (change: Change, key: string) => boolean = ({ seq }) => startedSeq < seq,
+		order?: number | NewerCopy,
+		frame?: (entry: Entry) => boolean,
+		receivedAt?: number,
+	): boolean {
+		const newer = typeof order === 'function' ? order : newerRefresh(startedSeq, order);
+		const later = reload ?? new Set();
+		const refresh = entry.refresh;
+		const refreshing = refresh && !refresh.finish && startedSeq === entry.attempt;
+		// A peer's announcement can arrive after a refresh even if its write started first.
+		const uncertain = ({ change }: StoredRecord) => refreshing && predatesRefresh(change, refresh);
+		let retry = false;
+		let kept = false;
+		let omitted = false;
+		/** Share `record` unless a copy changed since is held; returns the copy that stands. */
+		const put = (entity: Entity<any>, record: unknown): unknown => {
+			const id = entity.id(record);
+			const key = recordKey(entity, id);
+			const held = records.get(entity.name)?.get(id);
+			const change = held?.change ?? removed.get(key);
+			const laterCopy =
+				(held && refreshing && held.seq > startedSeq) ||
+				(newer && hasNewerCopy(entity, id, record, newer, !!held));
+			if (!laterCopy && (!change || !predates(change, key))) {
+				let seq = startedSeq;
+				// A joined page can introduce a row after a newer list selected it.
+				// Keep the row without projecting it over the list's confirmed copy.
+				if (!held && newer) {
+					for (const selector of selectors(key))
+						if (newer(selector, key)) seq = Math.min(seq, selector.baseSeq);
+				}
+				putRecord(
+					entity,
+					record,
+					seq,
+					entry,
+					later,
+					false,
+					undefined,
+					typeof order === 'number' ? order : frame,
+					receivedAt,
+				);
+			} else if (!held) omitted = true;
+			else if (!sameWireValue(held.value, record)) {
+				kept = true;
+				if (uncertain(held)) retry = true;
+				return held.value;
+			}
+			return record;
+		};
 		if (!isView(entry.read)) {
 			// An edit or a reload usually selects the records the last value did.
 			const before = entry.hasBase ? selections(entry.read, entry.base) : [];
@@ -1375,16 +1884,19 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		}
 		if (isView(entry.read)) {
 			const { of, joins } = entry.read.view;
-			const later = reload ?? new Set();
 			let rows = value as any[];
 			let asked = NO_KEYS;
 			if (joins.length > 0) {
 				// Related records join their own entities' shared records; a row keeps its own.
-				const keys = new Set<string>();
+				const keys = new Map<string, boolean>();
 				for (const row of rows)
 					for (const [name, entity, key] of joins) {
-						if (row[key] != null) keys.add(`${entity.name}\n${row[key]}`);
-						if (row[name] !== undefined) putRecord(entity, row[name], startedSeq, entry, later);
+						if (row[key] != null) {
+							const related = recordKey(entity, row[key]);
+							if (row[name] !== undefined || !keys.has(related))
+								keys.set(related, !refreshing || row[name] !== undefined);
+						}
+						if (row[name] !== undefined) put(entity, row[name]);
 					}
 				asked = keys;
 				rows = rows.map((row) => recordOf(row, joins));
@@ -1397,6 +1909,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					last: rows.length < limit ? null : rows[rows.length - 1],
 				}),
 				reloaded: false,
+				omitted: false,
 				more: false,
 				rows: new Map(),
 				asked,
@@ -1404,11 +1917,21 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const loaded = new Set<string>();
 			for (const row of rows) {
 				loaded.add(of.id(row));
-				putRecord(of, row, startedSeq, entry, later);
+				put(of, row);
 			}
+			entry.span.omitted = omitted;
 			// An older copy inside this span that the server left out has changed since.
 			for (const [id, record] of records.get(of.name) ?? []) {
-				if (record.seq >= startedSeq || loaded.has(id) || !inSpan(entry, record.value)) continue;
+				if (loaded.has(id) || !inSpan(entry, record.value)) continue;
+				if (record.seq >= startedSeq || (newer && hasNewerCopy(of, id, record.value, newer))) {
+					if (uncertain(record) && (entry.span.start === 0 || entry.span.first !== null))
+						retry = true;
+					continue;
+				}
+				if (record.change && predates(record.change, recordKey(of, id))) {
+					kept = true;
+					continue;
+				}
 				for (const other of viewEntries(of.name)) {
 					if (other !== entry && other.span!.rows.has(id)) later.add(other);
 				}
@@ -1420,18 +1943,38 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			// Records the server ordered: views get a newer copy of a record they hold, and
 			// nothing else moves. A record no view holds stays out: the views' own loads say
 			// which records they show, and this one may be older than theirs.
-			const later = reload ?? new Set();
+			const standing = new Map<unknown, unknown>();
+			const retained = entry.retained;
+			entry.retained = null;
 			for (const { entity, source } of selected) {
 				const table = records.get(entity.name);
 				if (table === undefined) continue;
 				let shared = false;
-				for (const item of Array.isArray(source) ? source : [source]) {
-					if (!table.has(entity.id(item))) continue;
-					putRecord(entity, item, startedSeq, entry, later);
+				const items = (Array.isArray(source) ? source : [source]).map((item) => {
+					const id = entity.id(item);
+					// A delayed reply or partial feed may still select an older copy.
+					if (retained) {
+						const key = recordKey(entity, id);
+						const record = retained.get(key);
+						// Queued puts and replacements can apply after the next frame
+						// arrives. Partial edits keep the underlying read's order.
+						if (
+							record &&
+							(receivedAt === undefined ? record.seq : record.receivedAt) > startedSeq
+						) {
+							// A feed can finish validation during this refresh, as in put().
+							if (uncertain(record) && !sameWireValue(record.value, item)) retry = true;
+							(entry.retained ??= new Map()).set(key, record);
+						}
+					}
+					if (!table.has(id)) return item;
 					shared = true;
-				}
+					return put(entity, item);
+				});
+				standing.set(source, Array.isArray(source) ? items : items[0]);
 				if (shared) for (const view of viewEntries(entity.name)) persisted?.mark(view.key);
 			}
+			if (kept) value = rewrite(value, standing);
 			if (!reload) reloadAll(later);
 		}
 		entry.base = value;
@@ -1439,7 +1982,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		entry.names = new Set(selected.map(({ entity }) => entity.name));
 		entry.fetchedAt = hostDateNow() - age;
 		entry.requestedAt = undefined;
+		entry.peerSince = 0;
 		entry.baseSeq = startedSeq;
+		if (refresh && startedSeq >= entry.attempt) {
+			latestRefreshSeq = Math.max(latestRefreshSeq, refresh.start);
+			latestRefresh = Math.max(latestRefresh, refresh.requestedAt ?? refresh.publishedAt ?? 0);
+		}
 		entry.stale = false;
 		entry.served = entry.subscribers.size > 0;
 		entry.error = undefined;
@@ -1448,14 +1996,17 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		if (entry.read.expire < 2 ** 31) {
 			entry.expireTimer = setHostTimeout(() => {
 				forget(entry);
+				if (process.env.NODE_ENV !== 'production') trace.activity(store, 'expire', entry);
 				if (hasDemand(entry)) void load(entry);
 				touch(entry);
 			}, entry.read.expire - age);
 		}
 		collect();
+		return refreshing ? retry || omitted : kept;
 	}
 
 	function invalidateSeeds(tags: Iterable<string>): void {
+		for (const invalidated of restoring) for (const tag of tags) invalidated.add(tag);
 		if (seeds.size === 0) return;
 		staleSeedTags ??= new Set();
 		for (const tag of tags) staleSeedTags.add(tag);
@@ -1471,11 +2022,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	 * Start an entry from the server's value. Hydration is synchronous, so a
 	 * validator that answers asynchronously, or rejects, leaves an ordinary load.
 	 */
-	function adoptSeed(entry: Entry): void {
-		const seed = seeds.get(entry.key);
-		if (!seed) return;
+	function adoptSeed(entry: Entry, seed: SeedEntry): Set<Entry> | undefined {
 		const invalidated = staleSeedTags;
 		discardSeed(entry.key);
+		const { version = '' } = seed;
+		if (version !== entry.read.version) return;
 		const age = seed.age + seedAge + Math.max(0, hostNow() - seedTime);
 		if (!Number.isFinite(age) || age < 0 || age >= entry.read.expire) return;
 		let value: unknown;
@@ -1516,10 +2067,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			seed.stale === true ||
 			seedsStale ||
 			(invalidated !== undefined && affects(entry, invalidated));
-		save(entry);
-		seededHere?.(entry, entryKey(entry.read.name, wireInput(entry)));
-		// A seed is adopted while a render asks for its read.
-		if (reload.size > 0) queueMicrotask(() => !retired && reloadAll(reload));
+		return reload;
 	}
 
 	/**
@@ -1536,8 +2084,25 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		await undefined;
 		// Read after the feeds' positions, so no change falls between them and a value.
 		if (positions) await positions;
+		if (retired && payload.kind === 'write') throw new UnsentError();
 		assertLive();
-		return transport(payload, signal, preview);
+		// A replica records even a cancelled read so its replacement asks the owner for a fresh value.
+		if (!forwarded && payload.kind === 'read' && signal.aborted) throw signal.reason;
+		const refresh = refreshes.get(signal);
+		if (refresh) refresh.sent = true;
+		if (process.env.NODE_ENV !== 'production') {
+			trace.dispatch(store, payload, signal, !!forwarded);
+			// A synchronous observer can retire the store or cancel the last reader.
+			if (retired && payload.kind === 'write') throw new UnsentError();
+			assertLive();
+			if (!forwarded && payload.kind === 'read' && signal.aborted) throw signal.reason;
+		}
+		const read = (reportData || observe) && !forwarded && payload.kind === 'read';
+		try {
+			return transport(payload, signal, preview);
+		} finally {
+			if (read) reportRead(observe);
+		}
 	}
 
 	function hasDemand(entry: Entry): boolean {
@@ -1547,7 +2112,15 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	/** Whether a cancellable load has lost its last fetching subscriber and waiter. */
 	function unwanted(entry: Entry): boolean {
 		const waiting = entry.inflight ?? (entry.startup?.pending ? entry.startup.promise : null);
-		return entry.read.cancel && !hasDemand(entry) && waiting !== null && entry.wanted !== waiting;
+		// A subscriber can join and replace a load before its caller sets wanted.
+		return (
+			entry.read.cancel &&
+			!hasDemand(entry) &&
+			waiting !== null &&
+			entry.wanted !== waiting &&
+			!pendingPrefetch(entry) &&
+			!pendingRefresh(entry)
+		);
 	}
 
 	/**
@@ -1558,8 +2131,16 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		if (typeof entry.storage === 'object') return entry.storage;
 		const current = () =>
 			!retired && entries.get(entry.key) === entry && entry.storage === disk && !entry.hasBase;
-		const disk = persisted!.restore(entry.key, persistedRead(entry.read)).then(async (stored) => {
-			if (!stored || !current()) return;
+		const invalidated = new Set<string>();
+		restoring.add(invalidated);
+		const restored = persisted!.restore(entry.key, persistedRead(entry.read));
+		const disk = restored.then(async (stored) => {
+			if (!stored || !current()) {
+				if (reportData) reportData(stored ? 'restore_superseded' : 'restore_unavailable');
+				if (process.env.NODE_ENV !== 'production')
+					trace.restore(store, entry, stored ? 'superseded' : 'unavailable');
+				return;
+			}
 			const age = Math.max(0, hostDateNow() - stored.savedAt);
 			let value: unknown;
 			try {
@@ -1569,31 +2150,54 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					: await parse(entry.read.output, stored.value);
 			} catch {
 				if (current()) persisted!.discard(entry.key, stored.revision);
+				if (reportData) reportData('restore_unavailable');
+				if (process.env.NODE_ENV !== 'production') trace.restore(store, entry, 'unavailable');
 				return;
 			}
-			if (!current()) return;
+			if (!current()) {
+				if (reportData) reportData('restore_superseded');
+				if (process.env.NODE_ENV !== 'production') trace.restore(store, entry, 'superseded');
+				return;
+			}
 			const reload = new Set<Entry>();
-			const error = entry.error;
-			const stale = entry.stale;
-			adopt(entry, value, 0, age, reload);
+			const { error, peerSince } = entry;
+			let stale = entry.stale;
+			// A saved value not marked stale since was saved after any removal, and holds what came back.
+			adopt(entry, value, 0, age, reload, undefined, undefined, () => stored.stale);
 			entry.error = error;
+			// A stored copy cannot satisfy a later local invalidation.
+			entry.peerSince = peerSince;
 			if (entry.span) {
 				entry.span = {
 					...(stored.span as Span),
 					reloaded: false,
+					omitted: false,
 					more: false,
 					rows: new Map(),
 					asked: entry.span.asked,
 				};
 				index(entry);
 			}
+			// Only the adopted value names its entities, and storage answered before it validated.
+			stale ||= affects(entry, invalidated);
 			// A concurrent contract still owes its first live read when fetching resumes.
 			entry.stale =
 				stale || stored.stale || (entry.read.restore === 'concurrent' && restoringCache(entry));
 			// The saved contract may have used different tags, so its durable tag
 			// marks need not describe an invalidation of the current contract.
 			if (stale && !stored.stale) persisted!.mark(entry.key);
+			if (process.env.NODE_ENV !== 'production') {
+				trace.apply(store, entry, 'restore', stored);
+				trace.restore(store, entry, 'adopted');
+			}
 			reloadAll(reload);
+			if (reportData) reportData('restore_adopted');
+		});
+		const settled = () => void restoring.delete(invalidated);
+		disk.then(settled, (error) => {
+			settled();
+			if (reportData) reportData('restore_failed');
+			if (process.env.NODE_ENV !== 'production') trace.restore(store, entry, 'failed', error);
 		});
 		entry.storage = disk;
 		return disk;
@@ -1617,19 +2221,34 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		const reader = () => notify();
 		entry.subscribers.add(reader);
 		entry.paused++;
+		if (process.env.NODE_ENV !== 'production') trace.activity(store, 'subscribe', entry);
 		entry.served = true;
 		restoreCached(entry);
 		return () => {
 			if (!entry.subscribers.delete(reader)) return;
 			entry.paused--;
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'unsubscribe', entry);
 			if (!retired) idle(entry);
 		};
 	}
 
+	// A callback may replace a load or restore with a refresh and then a publication.
+	// Follow the refresh through validation and any necessary reload, even for a late join.
+	function activeLoad(entry: Entry, waiting: Promise<void>): Promise<void> {
+		return entry.inflight ?? waiting;
+	}
+
+	// Only announce an initial restore once callers can join its installed flight.
+	function restoreStarted(entry: Entry): void {
+		if (reportData) reportData('restore_started');
+		if (process.env.NODE_ENV !== 'production') trace.restore(store, entry, 'started');
+	}
+
 	function restore(entry: Entry, fetch = true): Promise<void> {
+		const starting = entry.storage === 'unchecked';
 		const attempt = entry.attempt;
 		const disk = restoreValue(entry);
-		const done = disk.then(() => {
+		const done: Promise<void> = disk.then(() => {
 			if (retired || entry.inflight !== flight) return;
 			entry.storage = 'checked';
 			const pinned = entry.wanted === done;
@@ -1639,8 +2258,9 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			if (retired || entry.attempt !== attempt) return;
 			if (fetch && !entry.hasBase && !dropped) {
 				const loading = load(entry);
-				// A caller that waited on the restore waits on the load it led to.
 				if (pinned) entry.wanted = loading;
+				// Only explicit prefetches follow replacements of this live load.
+				prefetches.get(disk)?.replace(pin(entry, loading));
 				return loading;
 			}
 			if (hasDemand(entry) && isStale(entry)) void load(entry);
@@ -1648,8 +2268,10 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		});
 		const flight = fetch ? done : disk;
 		fly(entry, flight);
+		if (starting) restoreStarted(entry);
+		const active = activeLoad(entry, flight);
 		touch(entry);
-		return flight;
+		return active;
 	}
 
 	/** Wake first readers as soon as a confirmed value is available, or both startup paths have settled. */
@@ -1676,12 +2298,52 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		}
 	}
 
-	function load(entry: Entry, refresh = false): Promise<void> {
-		if (entry.inflight && !refresh && !restoringCache(entry)) return entry.inflight;
-		if (entry.startup?.pending) return entry.startup.promise;
+	function pin(entry: Entry, work: Promise<void>): Promise<void> {
+		entry.wanted = work;
+		if (entry.read.entities || pendingRefresh(entry)) return work;
+		// Keep a restore wait separate until the lookup starts a live request.
+		if (!entry.abort && typeof entry.storage === 'object')
+			return (
+				prefetches.get(entry.storage)?.promise ?? waitForPrefetch(work, undefined, entry.storage)
+			);
+		const waiting = prefetches.get(work);
+		if (waiting) return waiting.promise;
+		return entry.abort ? waitForPrefetch(work) : work;
+	}
+
+	function waitForPrefetch(work: Promise<void>, fallbackSince?: number, key = work): Promise<void> {
+		let replace!: (next?: Promise<void>) => void;
+		const promise = new Promise<void>((resolve, reject) => {
+			replace = resolve;
+			work.then(resolve, reject);
+		});
+		prefetches.set(key, { promise, replace, fallbackSince });
+		return promise;
+	}
+
+	function load(
+		entry: Entry,
+		refresh = false,
+		after?: number,
+		previous?: ReturnType<typeof pendingRefresh>,
+		replace?: (next: Promise<void>) => void,
+		requestSince?: number,
+	): Promise<void> {
+		if (entry.inflight && !refresh && !restoringCache(entry)) {
+			const joined = entry.inflight;
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'join', entry);
+			return activeLoad(entry, joined);
+		}
+		if (entry.startup?.pending) {
+			const joined = entry.startup.promise;
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'join', entry);
+			return joined;
+		}
 		let disk: Promise<void> | undefined;
-		if (needsStorage(entry) || typeof entry.storage === 'object') {
-			if (!refresh && entry.read.restore !== 'concurrent') return restore(entry);
+		const starting = needsStorage(entry);
+		if (starting || typeof entry.storage === 'object') {
+			// A cached value can expire mid-load. Its replacement still owes a live reply.
+			if (!refresh && !replace && entry.read.restore !== 'concurrent') return restore(entry);
 			disk = restoreValue(entry);
 			let wake!: () => void;
 			const promise = new Promise<void>((resolve) => (wake = resolve));
@@ -1689,13 +2351,34 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		}
 		const startup = entry.startup;
 		const startedSeq = ++sequence;
-		// A value is as old as the request that read it, so tabs compare loads by when they started.
+		// A replica's value ages from when its owner sent the request, however long the tab waited
+		// for the owner first, but never from before the tab asked, as for a read it joined or a
+		// receipt the owner looked up for another tab. Tabs order copies by the request's own start.
 		const startedAt = hostDateNow();
+		entry.writeAt = undefined;
 		const attempt = (entry.attempt = startedSeq);
 		const abort = (entry.abort = new AbortController());
+		if (forwarded && invalidations && (after === undefined || replace)) {
+			let afterTag: number | undefined;
+			for (const tag of entry.tags) {
+				const mark = invalidations.get(tag);
+				if (mark) afterTag = Math.max(afterTag ?? 0, mark.at ?? Infinity);
+			}
+			// A shared replacement must also follow this tab's own invalidations.
+			if (after !== undefined) after = Math.max(after, afterTag ?? 0);
+			else if (afterTag !== undefined || entry.read.entities)
+				invalidatedReads.set(abort.signal, afterTag ?? 0);
+		}
+		entry.reloadAfter = Number.isFinite(after) ? after : undefined;
+		// A later peer reply can still satisfy the change if this replacement fails,
+		// even when the owner's shared request could predate a local change.
+		if (replace && after !== undefined && after < (requestSince ?? entry.peerSince))
+			after = Infinity;
+		if (after !== undefined) requestTimes.set(abort.signal, after);
 		const { read } = entry;
 		const current = () => !retired && entry.attempt === attempt;
 		let requestedAt: number | undefined;
+		let joinedAt: number | undefined;
 		/** How many previews the attempt has sent, and which of them is shown. */
 		let sent = 0;
 		let shown = 0;
@@ -1705,11 +2388,26 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			? undefined
 			: (raw: unknown) => {
 					const order = ++sent;
+					// The next preview can arrive while validation is pending.
+					const cause =
+						process.env.NODE_ENV !== 'production' ? trace.preview(store, abort.signal) : undefined;
 					// A validator that answers later must not put its value over one sent after it.
 					const show = (value: unknown) => {
 						if (settled || order < shown || !current()) return;
 						shown = order;
 						entry.preview = { value };
+						if (process.env.NODE_ENV !== 'production') {
+							const s = inspection(store);
+							if (s) {
+								// A new session may have attached during validation. Only
+								// the session that received the preview knows its delivery.
+								const attemptId = s.readAttempt(abort.signal);
+								const links =
+									cause?.sourceId === s.sourceId ? { ...cause.links, attemptId } : { attemptId };
+								s.link(entry.preview, links);
+								s.emit({ ...links, ...trace.target(entry), type: 'preview', value });
+							}
+						}
 						touch(entry);
 					};
 					try {
@@ -1720,45 +2418,197 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 						// An invalid preview shows nothing; the reply still decides the read.
 					}
 				};
-		const done = request(
+		// The rejection continuation can run under a different inspection session.
+		let accepted: boolean | undefined;
+		const work = request(
 			{ kind: 'read', name: read.name, input: wireInput(entry) },
 			abort.signal,
 			preview,
 		)
 			.then((reply) => {
-				if (!reply.ok) throw new DataError(reply.code, reply.data, reply.issues);
+				const { ok } = reply;
+				if (process.env.NODE_ENV !== 'production') {
+					accepted = ok;
+					trace.readOutcome(store, read.name, abort.signal, reply, undefined, ok);
+				}
 				requestedAt = requestTimes.get(reply);
+				if (!ok) throw new DataError(reply.code, reply.data, reply.issues);
+				if (invalidations) joinedAt = invalidatedReads.get(reply);
 				return ownerValidated(reply) ? reply.value : parse(read.output, reply.value);
 			})
 			.then(
 				(value) => {
 					settled = true;
-					if (!current()) return;
+					if (!current()) {
+						// A pause during validation stops this load, but the shared value
+						// can still reach the same read as a peer update.
+						if (
+							after !== undefined &&
+							requestedAt !== undefined &&
+							!entry.inflight &&
+							entries.get(entry.key) === entry
+						)
+							pausedReply?.(entry, value, requestedAt, abort.signal);
+						return;
+					}
 					entry.preview = null;
-					adopt(entry, value, startedSeq, hostDateNow() - startedAt);
+					const age = Math.max(0, hostDateNow() - Math.max(startedAt, requestedAt ?? 0));
+					let selected: EntitySelection[];
+					try {
+						selected = selections(read, value);
+						if (!current()) return;
+						if (
+							invalidations &&
+							selected.some(({ entity }) => {
+								const mark = invalidations!.get(entity.name);
+								return (
+									mark &&
+									(mark.seq > startedSeq ||
+										(joinedAt !== undefined && joinedAt <= (mark.at ?? Infinity)))
+								);
+							})
+						) {
+							const pinned = entry.wanted === done;
+							invalidateEntry(entry, Infinity);
+							if (pinned && !retired && entries.get(entry.key) === entry)
+								return (entry.wanted = load(entry, false, Infinity));
+							return;
+						}
+					} catch (error) {
+						// No records changed. Finish the failed read before rejecting its callers.
+						if (process.env.NODE_ENV !== 'production')
+							trace.readOutcome(store, read.name, abort.signal, undefined, error, accepted);
+						if (current()) {
+							entry.error = error === undefined ? new Error('Entity selection failed') : error;
+							finish();
+						}
+						throw error;
+					}
+					if (refresh && requestedAt !== undefined) entry.refresh!.requestedAt = requestedAt;
+					const kept = adopt(
+						entry,
+						value,
+						startedSeq,
+						age,
+						undefined,
+						undefined,
+						selected,
+						undefined,
+						requestedAt,
+					);
+					if (process.env.NODE_ENV !== 'production') {
+						trace.apply(store, entry, 'load', abort.signal);
+						if (!current()) return;
+					}
+					// A write or a feed may have installed an older record while this request
+					// ran. If the shared table disagrees, only a later load can settle the refresh.
+					if (refresh && kept) {
+						// This also checks any missing rows; the view need not schedule another load.
+						if (entry.span) entry.span.reloaded = true;
+						if (pendingRefresh(entry)!.fallback?.seq !== attempt)
+							return void invalidateEntry(entry);
+						// A shared row can make the adopted value match the disputed frame.
+						// Keep the conflict for the stream's bounded recheck.
+						entry.stale = true;
+					}
 					entry.requestedAt = requestedAt;
+					entry.invalidatedAt = 0;
+					entry.reloadAfter = undefined;
 					save(entry);
+					finish();
 				},
 				(error) => {
 					settled = true;
+					if (process.env.NODE_ENV !== 'production')
+						trace.readOutcome(store, read.name, abort.signal, undefined, error, accepted);
 					if (!current()) return;
 					entry.preview = null;
 					entry.error = error;
+					// A failed first read can only show a peer requested later. The
+					// owner dates error replies; a transport failure has no reply.
+					if (forwarded && !entry.hasBase && !replace && entry.reloadAfter === undefined) {
+						const waiting = pendingPrefetch(entry);
+						if (waiting) waiting.fallbackSince = requestedAt ?? startedAt + 1;
+					}
+					// A peer may already have answered while this replacement was pending.
+					// Keep the same inclusive cutoff as a peer reply arriving after the failure.
+					if (forwarded && replace && !refresh && entry.reloadAfter === undefined) {
+						entry.peerSince = Math.max(entry.peerSince, entry.invalidatedAt);
+						entry.reloadAfter = entry.invalidatedAt - 1;
+					}
+					finish();
 				},
-			)
-			.then(() => {
-				if (!current()) return;
-				if (startup?.pending && entry.wanted === done) entry.wanted = startup.promise;
-				fly(entry, null);
-				entry.abort = null;
-				if (startup) {
-					startup.live = true;
-					finishStartup(entry, startup);
-				} else commitReached([entry]);
-				idle(entry);
-			});
+			);
+		const done = refresh ? waitForRefresh(entry, work, previous, abort.signal) : work;
+		if (
+			forwarded &&
+			!entry.hasBase &&
+			!replace &&
+			!refresh &&
+			after === undefined &&
+			!read.entities
+		)
+			requestTimes.set(done, startedAt);
+		function finish(): void {
+			if (!current()) return;
+			if (refresh) {
+				// Only an adopted reply can supersede a feed that is still validating.
+				const pending = pendingRefresh(entry)!;
+				const { fallback } = pending;
+				const disputed = finishOrder(entry, pending);
+				if (entry.baseSeq === attempt) {
+					// A replacement of an already finished load is itself the recheck.
+					// Another conflict leaves that reply stale without extending the wait.
+					if (disputed && !pending.order.recheck) {
+						pending.confirmed = pending.order;
+						pending.fallback = undefined;
+						return void invalidateEntry(entry);
+					}
+				} else {
+					entry.failedRefresh = pending.order;
+					entry.refresh = pending.confirmed;
+					if (pending.order.recheck) pending.confirmed!.failedRecheck = pending.order;
+					// A recheck and its replacements already have a confirmed reply.
+					if (!pending.order.recheck && fallback && entry.baseSeq <= fallback.seq) {
+						const { error } = entry;
+						if (fallback.edited && entry.retained)
+							for (const [key, seq] of fallback.edited) {
+								const row = entry.retained.get(key);
+								if (row && row.seq <= seq) entry.retained.delete(key);
+							}
+						adopt(
+							entry,
+							fallback.value,
+							fallback.seq,
+							0,
+							undefined,
+							undefined,
+							fallback.selected,
+							undefined,
+							fallback.newer,
+							fallback.newer,
+							fallback.receivedAt,
+						);
+						entry.stale = true;
+						entry.error = error;
+						if (process.env.NODE_ENV !== 'production') {
+							trace.apply(store, entry, 'feed', fallback);
+							if (!current()) return;
+						}
+						save(entry);
+					}
+				}
+			}
+			if (startup?.pending && entry.wanted === done) entry.wanted = startup.promise;
+			fly(entry, null);
+			entry.abort = null;
+			if (startup) {
+				startup.live = true;
+				finishStartup(entry, startup);
+			} else commitReached([entry]);
+			idle(entry);
+		}
 		fly(entry, done);
-		touch(entry);
 		if (startup) {
 			const restored = () => {
 				if (!current() || entries.get(entry.key) !== entry) return;
@@ -1768,39 +2618,171 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			};
 			void disk!.then(restored, restored);
 		}
-		return done;
+		// Transfer the wait before a subscriber can leave, invalidate again or throw.
+		previous?.replace(done);
+		if (replace) replace(refresh ? done : pin(entry, done));
+		if (process.env.NODE_ENV !== 'production') trace.activity(store, 'load', entry);
+		if (starting) restoreStarted(entry);
+		if (reportData) reportData('load_started');
+		// A prefetch must pin the replacement a load observer just installed.
+		const active = activeLoad(entry, done);
+		touch(entry);
+		return active;
 	}
 
-	/** Discard any load or restore in flight; returns the attempt that supersedes it. */
-	function supersede(entry: Entry): number {
-		if (typeof entry.storage === 'object') {
+	/** Record when a request or publication settled, even if an owner is still validating frames. */
+	function finishOrder(entry: Entry, { order, fallback } = pendingRefresh(entry)!): boolean {
+		order.finish = ++sequence;
+		order.finishedAt = frameTime();
+		if (entry.baseSeq !== entry.attempt) return false;
+		// A matching reply confirms the frame, but an earlier event may
+		// still be validating on another stream.
+		if (fallback?.seq !== entry.attempt) order.fallbackFrame = undefined;
+		entry.failedRefresh = null;
+		if (
+			fallback?.seq !== entry.attempt ||
+			(!entry.stale && sameWireValue(entry.base, fallback.value))
+		)
+			return false;
+		entry.stale = true;
+		save(entry);
+		return true;
+	}
+
+	/** Install a replacement before calling abort: a transport can call refresh() from its listener. */
+	function detach(entry: Entry, keepRestore = false, pause = false) {
+		if (!keepRestore && typeof entry.storage === 'object') {
 			const retry =
 				!entry.hasBase &&
 				(entry.startup || restoringCache(entry) || (entry.paused && !hasDemand(entry)));
 			entry.storage = retry ? 'unchecked' : 'checked';
 		}
 		stopStartup(entry);
-		entry.abort?.abort();
+		const abort = entry.abort;
+		// A cancelled first load has no owner reply to order an older peer against.
+		if (abort && !entry.hasBase && entry.inflight) {
+			const waiting = pendingPrefetch(entry);
+			const start = waiting && requestTimes.get(entry.inflight);
+			if (waiting && start !== undefined) waiting.fallbackSince = start + 1;
+		}
 		entry.abort = null;
+		// A pause still accepts the shared result.
+		if (!pause) entry.reloadAfter = undefined;
 		entry.preview = null;
 		fly(entry, null);
-		return (entry.attempt = ++sequence);
+		entry.writeAt = undefined;
+		entry.attempt = ++sequence;
+		return abort;
 	}
 
-	/** Discard any load in flight, since it may predate the change, and reload if observed. */
-	function invalidateEntry(entry: Entry): void {
+	function supersede(entry: Entry, pause = false): number {
+		const abort = detach(entry, false, pause);
+		const { attempt } = entry;
+		if (process.env.NODE_ENV !== 'production' && abort) trace.cancel(store, entry, abort.signal);
+		abort?.abort();
+		return attempt;
+	}
+
+	/** Discard a load that may predate the change. Reload for observers and waiting callers. */
+	function invalidateEntry(
+		entry: Entry,
+		after?: number,
+		trigger?: object,
+		through = 0,
+		refresh = false,
+	): Promise<void> | undefined {
+		if (process.env.NODE_ENV !== 'production') trace.invalidated(store, entry, refresh, trigger);
+		const previous = pendingRefresh(entry);
+		const waiting = pendingPrefetch(entry);
+		// For a dated value, load() checks the owner's exact tag invalidation
+		// time. Only unsolicited peer replies need the local clock as well.
+		let requestSince = entry.requestedAt === undefined ? undefined : entry.peerSince;
+		if (previous) refresh = true;
+		if (refresh) {
+			// A feed's shared reload is a valid replacement only if the owner already
+			// had this refresh when the event arrived.
+			if (!previous || !entry.abort || entry.read.entities || previous.order.id > through)
+				after = undefined;
+		} else if (after !== undefined) {
+			const pending = entry.reloadAfter;
+			const fetching = hasDemand(entry);
+			// Entity edits can leave the original request date intact. A local change
+			// has no owner date, so a fetching reader needs its own request.
+			const join =
+				entry.hasBase &&
+				entry.requestedAt !== undefined &&
+				(pending !== undefined || (!entry.inflight && !entry.stale));
+			const ownRequest = fetching && !join;
+			if (entry.read.entities || (ownRequest && !waiting)) {
+				after = Infinity;
+			} else {
+				// A prefetch can still take a newer peer value if its own request fails.
+				if (ownRequest) requestSince = Infinity;
+				// Keep the local time limit across owner events instead of dating them by delivery.
+				if (pending === undefined && (!fetching || waiting)) {
+					const published = entry.requestedAt === undefined && entry.baseSeq > 0;
+					entry.peerSince = Math.max(
+						entry.peerSince,
+						entry.stale || entry.requestedAt === undefined ? entry.invalidatedAt : 0,
+						published ? entry.fetchedAt + 1 : 0,
+					);
+				}
+				after = Math.max(after, entry.requestedAt ?? 0, pending ?? 0);
+			}
+		}
 		entry.stale = true;
-		if (restoringCache(entry)) return;
-		supersede(entry);
+		entry.invalidatedAt = hostDateNow() + 1;
+		// A local receive has no owner timestamp to order a later shared replacement.
+		if (through === Infinity && after === undefined) entry.peerSince = entry.invalidatedAt;
+		if (!refresh && restoringCache(entry)) return;
+		const abort = detach(entry, refresh);
 		// Marking an unread entry would persist a deletion. Tag invalidation
 		// independently records staleness while its restore is outstanding.
-		if (!needsStorage(entry)) persisted?.mark(entry.key);
-		if (hasDemand(entry)) {
-			void load(entry);
-		} else {
-			restoreCached(entry);
-			touch(entry);
-			idle(entry);
+		if (!needsStorage(entry) && typeof entry.storage !== 'object') persisted?.mark(entry.key);
+		let next: Promise<void> | undefined;
+		try {
+			if (waiting || refresh) {
+				// Without an owner timestamp, a replacement could rejoin the invalidated request.
+				if (waiting && !refresh) after ??= Infinity;
+				next = load(entry, refresh, after, previous, waiting?.replace, requestSince);
+			} else if (hasDemand(entry)) {
+				void load(entry, false, after);
+			} else {
+				// A paused reader can take a peer's reload started before this tab heard the change.
+				entry.reloadAfter = Number.isFinite(after) ? after : undefined;
+				restoreCached(entry);
+				touch(entry);
+				idle(entry);
+			}
+		} finally {
+			if (process.env.NODE_ENV !== 'production' && abort) {
+				// Only follow work replaced by the cancellation callback.
+				const joined = entry.inflight;
+				trace.cancel(store, entry, abort.signal);
+				if (next && entry.inflight !== joined) next = activeLoad(entry, next);
+			}
+			abort?.abort();
+		}
+		return next;
+	}
+
+	function invalidate(
+		tags: readonly string[],
+		after?: number,
+		through?: number,
+		deferred?: Set<Entry>,
+	): void {
+		assertLive();
+		if (process.env.NODE_ENV !== 'production') {
+			const s = inspection(store);
+			s?.emit({ ...s.links(tags), type: 'invalidate', tags });
+		}
+		persisted?.invalidated(tags, after);
+		invalidateSeeds(tags);
+		for (const entry of entries.values()) {
+			if (!deferred?.has(entry) && affects(entry, tags)) {
+				invalidateEntry(entry, after, tags, through);
+			}
 		}
 	}
 
@@ -1859,7 +2841,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			paused: 0,
 			handle: {
 				getSnapshot() {
-					if (retired || fenced) return PENDING;
+					if (retired || fenced) return HIDDEN;
 					const current = entries.get(key) ?? created;
 					return (current.snapshot ??= buildSnapshot(current));
 				},
@@ -1878,13 +2860,16 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 					// Age reloads a value only for the first fetching observer of a value already served.
 					const aged = !hasDemand(created) && created.served && isStale(created);
 					created.subscribers.add(notify);
+					if (process.env.NODE_ENV !== 'production') trace.activity(store, 'subscribe', created);
 					created.served = true;
 					if (!created.hasBase || created.stale || aged) void load(created);
 					return () => {
 						if (!created.subscribers.delete(notify)) return;
+						if (process.env.NODE_ENV !== 'production')
+							trace.activity(store, 'unsubscribe', created);
 						if (retired) return;
 						if ((created.abort || created.startup?.pending) && unwanted(created)) {
-							supersede(created);
+							supersede(created, true);
 							restoreCached(created);
 							touch(created);
 						}
@@ -1894,13 +2879,19 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				refresh() {
 					if (retired) return NEVER;
 					const current = entryFor(read, input);
-					if (current.startup && current.inflight) return (current.wanted = current.inflight);
-					if (!current.startup && typeof current.storage === 'object') {
-						current.stale = true;
-						return (current.wanted = load(current, true));
+					if (process.env.NODE_ENV !== 'production') trace.activity(store, 'refresh', current);
+					// Two refreshes before dispatch can use the same new request.
+					const pending = pendingRefresh(current);
+					if (pending && !pending.sent) {
+						const joined = current.inflight!;
+						// A peer may already have started the reload shared by this feed change.
+						requestTimes.delete(current.abort!.signal);
+						current.reloadAfter = undefined;
+						pending.order.start = ++sequence;
+						if (process.env.NODE_ENV !== 'production') trace.activity(store, 'join', current);
+						return activeLoad(current, joined);
 					}
-					invalidateEntry(current);
-					return (current.wanted = load(current));
+					return invalidateEntry(current, undefined, undefined, 0, true)!;
 				},
 			},
 			tags: tagsFor(read.tags, input),
@@ -1909,11 +2900,18 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			names: new Set(),
 			fetchedAt: 0,
 			requestedAt: undefined,
+			invalidatedAt: 0,
+			reloadAfter: undefined,
+			writeAt: undefined,
+			peerSince: 0,
 			baseSeq: 0,
+			forgetSeq: 0,
 			error: undefined,
 			stale: false,
 			served: false,
 			attempt: 0,
+			refresh: null,
+			failedRefresh: null,
 			inflight: null,
 			abort: null,
 			keepTimer: undefined,
@@ -1925,11 +2923,28 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			storage: 'unchecked',
 			startup: null,
 			projected: null,
+			retained: null,
 			related: EMPTY as string[],
 		};
 		entries.set(key, created);
 		handles.set(created.handle, created);
-		adoptSeed(created);
+		const seed = seeds.get(key);
+		if (seed) {
+			let reload: Set<Entry> | undefined;
+			try {
+				reload = adoptSeed(created, seed);
+			} finally {
+				// Selecting entities can throw. Sharing an accepted seed can synchronously forget it.
+				if (reportData) reportData(created.hasBase ? 'seed_accepted' : 'seed_rejected');
+			}
+			if (reload) {
+				if (process.env.NODE_ENV !== 'production') trace.apply(store, created, 'seed');
+				save(created);
+				seededHere?.(created, entryKey(created.read.name, wireInput(created)));
+				// A seed is adopted while a render asks for its read.
+				if (reload.size > 0) queueMicrotask(() => !retired && reloadAll(reload));
+			}
+		} else if (reportData) reportData('seed_absent');
 		idle(created);
 		return created;
 	}
@@ -1943,8 +2958,8 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	function assignId(operation: Operation, serverId: string): void {
 		const { entity } = operation.write.effect!;
 		const local = operation.entityId;
-		const localKey = `${entity.name}\n${local}`;
-		const serverKey = `${entity.name}\n${serverId}`;
+		const localKey = recordKey(entity, local);
+		const serverKey = recordKey(entity, serverId);
 		assigned.set(localKey, serverId);
 		for (const item of operations) {
 			if (item.write.effect?.entity.name !== entity.name || item.entityId !== local) continue;
@@ -1961,6 +2976,22 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			};
 			tail.then(release, release);
 		}
+	}
+
+	// The write already returned. A subscriber error must not reject a read's wait.
+	function reportWriteError(error: unknown): void {
+		if (typeof reportError === 'function') reportError(error);
+		else console.error(error);
+	}
+
+	// A failed replacement rejects this wait. A later prefetch must be able to retry.
+	function failReplacement(entry: Entry, error: unknown) {
+		entry.error = error === undefined ? new Error('Entity selection failed') : error;
+		entry.stale = true;
+		entry.writeAt = undefined;
+		fly(entry, null);
+		idle(entry);
+		return entry.error;
 	}
 
 	/** A confirmed write refreshes the reads it returned and marks the rest it affects stale. */
@@ -1980,80 +3011,174 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		}
 		operation.status = 'confirmed';
 		operation.settledSeq = ++sequence;
+		if (process.env.NODE_ENV !== 'production') trace.settle(store, operation, true, output);
 		operation.gate?.resolve();
 		// Views take a removal or a returned record into the shared table, so they need no reload.
 		// A reply that could not be read carries no record, and its views reload.
 		const reload = new Set<Entry>();
+		if (process.env.NODE_ENV !== 'production') {
+			const s = inspection(store);
+			s?.link(reload, { ...s.links(operation), writeId: operation.id });
+		}
 		const { effect } = write;
 		let local = false;
-		if (effect?.kind === 'remove') {
+		const record = effect && write.record && output !== undefined ? write.record(output) : null;
+		// A refresh may already have committed its rows when an older edit settles.
+		// Keep those rows and reload the affected reads to learn which change won.
+		const newer = (entry: Entry) => predatesRefresh(operation, confirmedRefresh(entry));
+		const conflict = effect && hasNewerCopy(effect.entity, operation.entityId, record, newer);
+		if (conflict) {
+			operation.overtaken = true;
+		} else if (effect?.kind === 'remove') {
 			deleteRecord(effect.entity, operation.entityId, reload);
 			local = true;
-		} else if (effect && write.record && output !== undefined) {
+		} else if (effect && record !== null) {
 			const created = effect.kind === 'create';
-			putRecord(effect.entity, write.record(output), operation.settledSeq, null, reload, created);
+			putRecord(effect.entity, record, operation.settledSeq, null, reload, created, operation);
 			local = true;
 		}
+		const writeAt = reply && requestTimes.get(reply);
 		const refreshed = new Set<Entry>();
 		const pending: Promise<() => Entry | undefined>[] = [];
+		let committed: Promise<void>;
 		for (const item of reply?.refreshed ?? []) {
 			const entry = wireEntry(entryKey(item.name, item.input));
 			if (!entry) continue;
+			const waiting = pendingPrefetch(entry);
 			// Another request, invalidation or write reply overtook this write. The server
 			// gives no ordering between them, so reload rather than publishing an older value.
-			const overtaken = attemptOf(entry) > dispatchedAt;
+			// Another tab may have sent its write before this refresh but announced it during the load.
+			const overtaken =
+				attemptOf(entry) > dispatchedAt ||
+				(entry.refresh && Math.max(entry.refresh.finish, entry.refresh.start) > operation.madeSeq);
 			if (
-				overtaken &&
-				(entry.baseSeq <= dispatchedAt || entry.stale || entry.inflight || entry.span)
+				// A write may have read this value before refresh() was called in another tab.
+				// Let the refresh follow a new load instead of aborting it to validate the reply.
+				conflict ||
+				pendingRefresh(entry) ||
+				// A later peer read may already be the stale fallback for this prefetch.
+				// Recheck it instead of replacing it with the write's older copy.
+				(waiting && entry.hasBase && writeAt !== undefined && (entry.requestedAt ?? 0) > writeAt) ||
+				(overtaken &&
+					(entry.baseSeq <= operation.madeSeq || entry.stale || entry.inflight || entry.span))
 			) {
 				reload.add(entry);
 				continue;
 			}
 			refreshed.add(entry);
 			// The refreshed value supersedes any load that preceded this write.
-			const attempt = overtaken ? attemptOf(entry) : supersede(entry);
+			const abort = overtaken ? null : detach(entry);
+			const attempt = overtaken ? attemptOf(entry) : entry.attempt;
 			const startedSeq = ++sequence;
+			// Reads in one reply commit together, but each can be replaced independently.
+			let validating: Promise<void> | undefined;
+			let failure: unknown;
+			if (waiting) {
+				validating = Promise.resolve().then(async () => {
+					await committed;
+					if (failure !== undefined) throw failure;
+				});
+				fly(entry, validating);
+				entry.writeAt = writeAt;
+				waiting.replace(waitForPrefetch(validating, waiting.fallbackSince));
+			}
+			if (process.env.NODE_ENV !== 'production' && abort) trace.cancel(store, entry, abort.signal);
+			abort?.abort();
 			const current = () => {
 				if (retired || entries.get(entry.key) !== entry) return false;
 				if (attemptOf(entry) === attempt) return true;
 				// A partial feed edit can supersede the refresh while its schema validates.
 				// The edit cannot account for the rest of the reply; a later full load can.
-				if (!entry.inflight && !entry.stale && entry.baseSeq < startedSeq) invalidateEntry(entry);
+				if (
+					validating
+						? entry.inflight === validating
+						: !entry.inflight && !entry.stale && entry.baseSeq < startedSeq
+				)
+					invalidateEntry(entry, undefined, reload);
 				return false;
+			};
+			// One failed read must not prevent another from finishing its wait.
+			const guard = (commit: () => Entry | undefined) => () => {
+				try {
+					return commit();
+				} catch (error) {
+					if (!retired && entries.get(entry.key) === entry && entry.attempt === attempt) {
+						failure = failReplacement(entry, error);
+						return entry;
+					}
+					// An invalidation already transferred the wait before a subscriber threw.
+					reportWriteError(error);
+					return undefined;
+				}
 			};
 			pending.push(
 				Promise.resolve()
 					.then(() => (ownerValidated(reply) ? item.value : parse(entry.read.output, item.value)))
 					.then(
-						(value) => () => {
-							if (!current()) return undefined;
-							if (overtaken) {
-								// The feed can echo this write before its reply arrives.
-								if (!sameWireValue(entry.base, value)) invalidateEntry(entry);
+						(value) =>
+							guard(() => {
+								if (!current()) return undefined;
+								if (overtaken) {
+									// The feed can echo this write before its reply arrives.
+									if (!sameWireValue(entry.base, value)) invalidateEntry(entry, undefined, reload);
+									return undefined;
+								}
+								// As old as the write that carried it, whose own edit the server had applied.
+								const edited = effect && recordKey(effect.entity, operation.entityId);
+								const older = (change: Change, key: string) =>
+									operation.madeSeq < change.seq &&
+									change.seq !== operation.settledSeq &&
+									(key !== edited || change === removed.get(key));
+								const kept = adopt(
+									entry,
+									value,
+									startedSeq,
+									0,
+									undefined,
+									undefined,
+									undefined,
+									older,
+									newer,
+								);
+								// Order this copy by confirmation, not the end of validation.
+								if (validating) entry.requestedAt = writeAt;
+								if (process.env.NODE_ENV !== 'production')
+									trace.apply(store, entry, 'write', reload);
+								save(entry);
+								// A write whose own tags reach the read may have changed those records too.
+								if (kept && affects(entry, own)) {
+									if (entry.span) entry.span.omitted = true;
+									else invalidateEntry(entry, undefined, reload);
+								}
+								if (validating && entry.inflight === validating) {
+									fly(entry, null);
+									idle(entry);
+								}
+								return entry;
+							}),
+						() =>
+							guard(() => {
+								if (current()) invalidateEntry(entry, undefined, reload);
 								return undefined;
-							}
-							adopt(entry, value, startedSeq);
-							save(entry);
-							return entry;
-						},
-						() => () => {
-							if (current()) invalidateEntry(entry);
-							return undefined;
-						},
+							}),
 					),
 			);
 		}
 		// One reply is one server transaction: adopt every value, then notify.
 		if (pending.length > 0) {
-			void Promise.all(pending).then((commits) => {
+			committed = Promise.all(pending).then((commits) => {
 				const adopted = commits.map((adopt) => adopt());
-				commitReached(adopted.filter((entry): entry is Entry => entry !== undefined));
+				commitReached(
+					adopted.filter((entry): entry is Entry => entry !== undefined),
+					reportWriteError,
+				);
 			});
 		}
 		const own = tagsFor(write.invalidates, operation.input);
 		const tags = writeTags(write, own);
 		// Saved values no entry holds now are marked too, for the session that restores them.
-		persisted?.invalidated(tags);
+		persisted?.invalidated(tags, writeAt);
+		applied?.(tags, reply);
 		for (const entry of entries.values()) {
 			// A first load of a read that selects entities has no value yet to say which ones,
 			// and may predate the write. Reads that select none are untouched unless a tag names them.
@@ -2061,7 +3186,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			if (refreshed.has(entry)) continue;
 			if (unknown || affects(entry, viewTags(entry, own, tags, local))) reload.add(entry);
 		}
-		reloadAll(reload);
+		reloadAll(reload, writeAt);
 		if (!operation.write.effect) operations = operations.filter((item) => item !== operation);
 		collect();
 		if (durable.has(operation.write)) persisted!.unjournal(operation.id);
@@ -2081,6 +3206,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 	function remove(operation: Operation): void {
 		operations = operations.filter((item) => item !== operation);
+		if (process.env.NODE_ENV !== 'production') trace.settle(store, operation, false);
 		touchEdit(operation);
 		if (durable.has(operation.write)) persisted!.unjournal(operation.id);
 	}
@@ -2099,11 +3225,39 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	/** Ask the server whether it applied the journaled write `id`. */
 	async function receipt(id: string) {
 		const { receipt } = options.persist!.journal!;
-		const reply = await request(
-			{ kind: 'read', name: receipt.name, input: { operationId: id } },
-			retiring.signal,
-		);
-		if (!reply.ok) throw new DataError(reply.code);
+		let reply: DataReply;
+		const lookup: DataRequest = { kind: 'read', name: receipt.name, input: { operationId: id } };
+		try {
+			reply = await request(lookup, retiring.signal);
+		} catch (error) {
+			if (process.env.NODE_ENV !== 'production') {
+				const s = inspection(store);
+				s?.emit({
+					...s.links(lookup),
+					type: 'outcome',
+					kind: 'read',
+					name: receipt.name,
+					writeId: id,
+					status: retired ? 'cancelled' : 'failed',
+					error,
+				});
+			}
+			throw error;
+		}
+		const { ok } = reply;
+		if (process.env.NODE_ENV !== 'production') {
+			const s = inspection(store);
+			s?.emit({
+				...s.links(lookup),
+				type: 'outcome',
+				kind: 'read',
+				name: receipt.name,
+				writeId: id,
+				status: ok ? 'success' : 'refused',
+				reply,
+			});
+		}
+		if (!ok) throw new DataError(reply.code);
 		return ownerValidated(reply)
 			? (reply.value as { applied: boolean; value?: unknown })
 			: parse(receipt.output, reply.value);
@@ -2180,12 +3334,13 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		input: unknown,
 		raw: unknown,
 		status: Operation['status'],
+		madeSeq = sequence,
 	): Operation {
 		const { effect } = write;
 		const creates = effect?.kind === 'create';
 		let entityId = effect ? (creates ? id : effect.entity.id(input)) : '';
 		const serverId =
-			effect && !creates ? assigned.get(`${effect.entity.name}\n${entityId}`) : undefined;
+			effect && !creates ? assigned.get(recordKey(effect.entity, entityId)) : undefined;
 		if (serverId !== undefined) {
 			// The caller still holds the operation ID of a record the server has since named.
 			input = renameId(effect!.entity, input, entityId, serverId);
@@ -2205,6 +3360,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				: undefined,
 			gate: null,
 			status,
+			madeSeq,
 			settledSeq: 0,
 		};
 	}
@@ -2233,6 +3389,14 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 	function send(write: Write<any, any>, input: unknown, raw: unknown): Promise<any> {
 		const id = crypto.randomUUID();
 		const operation = operationFor(id, write, input, raw, 'pending');
+		if (process.env.NODE_ENV !== 'production')
+			inspection(store)?.emit({
+				type: 'write',
+				name: write.name,
+				input: raw,
+				writeId: id,
+				attemptId: id,
+			});
 		const { effect } = write;
 		operations.push(operation);
 		touchEdit(operation);
@@ -2242,8 +3406,9 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			: null;
 
 		let dispatchedAt = 0;
+		let attempt: AbortSignal | undefined;
 		const deliver = () => {
-			dispatchedAt = sequence;
+			dispatchedAt = operation.madeSeq = sequence;
 			const own = tagsFor(write.invalidates, operation.input);
 			const tags = writeTags(write, own);
 			const refresh: { name: string; input: unknown }[] = [];
@@ -2255,21 +3420,29 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				}
 			}
 			// Read at send time: a server-assigned ID may have replaced the operation ID.
+			const signal = new AbortController().signal;
+			// A tool may attach after dispatch but before the replica receives this delivery.
+			if (process.env.NODE_ENV !== 'production') attempt = signal;
 			return request(
 				{ kind: 'write', name: write.name, input: operation.raw, operationId: id, refresh },
-				new AbortController().signal,
+				signal,
 			);
 		};
-		const dispatch = journaled ? () => journaled.then(deliver) : deliver;
+		const dispatch = journaled
+			? () =>
+					journaled.then(deliver, (error) => {
+						throw new UnsentError(error);
+					})
+			: deliver;
 
 		// Writes to one entity are sent in submission order, so the last edit wins on the
 		// server too. After a write that failed to arrive, the next is still sent; after a
 		// refused create, writes to its record are refused unsent.
-		const queueKey = effect ? `${effect.entity.name}\n${operation.entityId}` : undefined;
+		const queueKey = effect ? recordKey(effect.entity, operation.entityId) : undefined;
 		const previous = queueKey === undefined ? undefined : queues.get(queueKey);
 		const sent = previous
 			? previous.then(dispatch, (error) => {
-					if (retired || error instanceof DependencyError) throw error;
+					if (retired || error instanceof DependencyError) throw new DependencyError();
 					return dispatch();
 				})
 			: dispatch();
@@ -2277,8 +3450,18 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 
 		return sent.then(
 			async (reply) => {
-				if (retired) throw new DataRetiredError();
-				if (!reply.ok) {
+				const { ok } = reply;
+				if (process.env.NODE_ENV !== 'production')
+					trace.writeOutcome(
+						store,
+						operation,
+						ok ? 'success' : 'refused',
+						reply,
+						undefined,
+						attempt,
+					);
+				if (retired) throw new DataRetiredError(ok ? id : undefined);
+				if (!ok) {
 					remove(operation);
 					operation.gate?.reject(new DependencyError());
 					throw new DataError(reply.code, reply.data, reply.issues);
@@ -2291,20 +3474,40 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 							: reply.value;
 				} catch (error) {
 					// The server applied the write; only its reply is unreadable.
+					if (process.env.NODE_ENV !== 'production') {
+						const s = inspection(store);
+						s?.emit({
+							...s.links(operation),
+							type: 'validation',
+							kind: 'write',
+							name: write.name,
+							writeId: id,
+							error,
+						});
+					}
 					if (!retired) confirm(operation, reply, undefined, dispatchedAt);
 					throw error;
 				}
-				if (retired) throw new DataRetiredError();
+				if (retired) throw new DataRetiredError(id);
 				confirm(operation, reply, output, dispatchedAt);
 				if (write.serverId || settlesLocally(write)) touchEdit(operation);
 				return output;
 			},
 			(error) => {
-				if (retired) throw new DataRetiredError();
-				if (error instanceof DependencyError) {
-					// A create this write depended on was refused; it was never sent.
+				const unsent = error instanceof UnsentError;
+				if (process.env.NODE_ENV !== 'production')
+					trace.writeOutcome(
+						store,
+						operation,
+						unsent ? 'unsent' : 'uncertain',
+						undefined,
+						error,
+						attempt,
+					);
+				if (retired) throw new DataRetiredError(unsent ? undefined : id);
+				if (unsent) {
 					remove(operation);
-					operation.gate?.reject(error);
+					operation.gate?.reject(new DependencyError());
 					throw error;
 				}
 				operation.status = 'uncertain';
@@ -2319,34 +3522,78 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		if (retired) return NEVER;
 		// A suspended reader waits for the account to be confirmed, then shows what is held.
 		if (fenced) return fenced.lifted;
-		const entry = entryFor(read, input);
+		return prefetchLoad(entryFor(read, input));
+	}
+
+	function prefetchLoad(entry: Entry, firstValue = false): Promise<void> {
+		if (process.env.NODE_ENV !== 'production') trace.activity(store, 'prefetch', entry);
 		// Load when a first reader would: a value no one has been shown yet, such
 		// as a seed a hydrating route prefetches, is not reloaded for its age.
 		const current = entry.hasBase && !entry.stale && !(entry.served && isStale(entry));
-		return current ? Promise.resolve() : (entry.wanted = load(entry));
+		if (current) return Promise.resolve();
+		const work = load(entry);
+		if (!firstValue) return pin(entry, work);
+		entry.wanted = work;
+		if (entry.abort) return work;
+		// An abandoned validator may never finish. Follow the prefetch or refresh,
+		// but wake suspended readers as soon as a replacement has a value to show.
+		const prefetched = pendingPrefetch(entry, work);
+		if (!prefetched && !refreshes.has(work)) return work;
+		if (!entry.first) {
+			let wake!: () => void;
+			const promise = new Promise<void>((resolve, reject) => {
+				wake = resolve;
+				(prefetched?.promise ?? work).then(resolve, reject);
+			}).finally(() => {
+				entry.first = undefined;
+			});
+			entry.first = { promise, wake };
+		}
+		return entry.first.promise;
 	}
 
-	function end(): void {
+	function dispose(cause?: 'owner-lost'): Promise<void> {
+		if (retirement) return retirement;
+		if (!disposal) {
+			disposal = persisted ? persisted.dispose() : Promise.resolve();
+			end(cause);
+		}
+		return disposal;
+	}
+
+	function end(cause?: 'owner-lost'): void {
 		if (retired) return;
 		retired = true;
-		retiring.abort(new DataRetiredError());
+		const closing = process.env.NODE_ENV !== 'production' ? closeInspection(store) : undefined;
+		const reason = new DataRetiredError();
+		if (cause) reason.cause = cause;
+		retiring.abort(reason);
+		if (process.env.NODE_ENV !== 'production')
+			closing?.emit({ type: retirement ? 'retire' : 'dispose', cause });
 		// Writes waiting on a create must settle too, or they would never end.
 		for (const operation of operations) operation.gate?.reject(new DataRetiredError());
 		operations = [];
 		queues.clear();
 		assigned.clear();
 		records.clear();
+		removed.clear();
 		views.clear();
 		selecting.clear();
 		joining.clear();
 		inflight.clear();
+		invalidations = undefined;
 		reached.clear();
 		seeds.clear();
 		staleSeedTags = undefined;
 		forms.clear();
 		for (const entry of entries.values()) {
+			pendingRefresh(entry)?.replace();
+			pendingPrefetch(entry)?.replace();
 			stopStartup(entry);
+			if (process.env.NODE_ENV !== 'production' && entry.abort)
+				trace.cancel(store, entry, entry.abort.signal);
 			entry.abort?.abort();
+			entry.pendingOffer = undefined;
 			clearHostTimeout(entry.keepTimer);
 			clearHostTimeout(entry.expireTimer);
 			entry.snapshot = null;
@@ -2360,8 +3607,14 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		get retired() {
 			return retired;
 		},
+		get retirementSignal() {
+			return retiring.signal;
+		},
 		read(read: Read<any, any>, input?: unknown) {
-			return retired ? RETIRED_HANDLE : entryFor(read, input).handle;
+			if (retired) return RETIRED_HANDLE;
+			const entry = entryFor(read, input);
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'read', entry);
+			return entry.handle;
 		},
 		prefetch,
 		write(write, input) {
@@ -2370,14 +3623,31 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			try {
 				parsed = parse(write.input, input);
 			} catch (error) {
+				if (process.env.NODE_ENV !== 'production')
+					inspection(store)?.emit({ type: 'validation', kind: 'write', name: write.name, error });
 				return Promise.reject(error);
 			}
 			// A synchronous validator keeps the optimistic edit in the caller's task.
 			return parsed instanceof Promise
-				? parsed.then((value) => {
-						assertLive();
-						return send(write, value, input);
-					})
+				? parsed.then(
+						(value) => {
+							assertLive();
+							return send(write, value, input);
+						},
+						// Tools can attach or detach while validation is pending.
+						process.env.NODE_ENV !== 'production'
+							? (error) => {
+									if (!retired)
+										inspection(store)?.emit({
+											type: 'validation',
+											kind: 'write',
+											name: write.name,
+											error,
+										});
+									throw error;
+								}
+							: undefined,
+					)
 				: send(write, parsed, input);
 		},
 		form(write, key = '') {
@@ -2405,9 +3675,23 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		},
 		invalidate(tags) {
 			assertLive();
-			persisted?.invalidated(tags);
-			invalidateSeeds(tags);
-			for (const entry of entries.values()) if (affects(entry, tags)) invalidateEntry(entry);
+			if (tags.length && (forwarded || inflight.size)) {
+				const seq = ++sequence;
+				const mark = {
+					seq,
+					at: undefined,
+					local: hostDateNow(),
+					until: forwarded ? Infinity : seq,
+				};
+				invalidations ??= new Map();
+				for (const tag of tags) {
+					invalidations.delete(tag);
+					invalidations.set(tag, mark);
+				}
+				trimInvalidations();
+				onInvalidate?.(mark.seq);
+			}
+			invalidate(tags);
 		},
 		settle(operationId, confirmed, value) {
 			assertLive();
@@ -2425,9 +3709,17 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				);
 			}
 			const entry = entryFor(read, input);
-			const attempt = supersede(entry);
-			// Taken now, as a load does: a write confirmed while this validates is newer.
-			const startedSeq = ++sequence;
+			if (process.env.NODE_ENV !== 'production') trace.activity(store, 'publish', entry);
+			const previous = pendingRefresh(entry);
+			const waiting = pendingPrefetch(entry);
+			const abort = detach(entry);
+			const { attempt } = entry;
+			// A peer may still supply stale data until the publication commits.
+			const fallbackSince = waiting?.fallbackSince ?? entry.peerSince;
+			// An invalidation can interrupt validation before the new value gets its date.
+			entry.peerSince = hostDateNow() + 1;
+			// A replacement takes the same shared-record checks as a refresh reply.
+			const startedSeq = previous ? attempt : ++sequence;
 			const current = () => !retired && entry.attempt === attempt;
 			let refused = false;
 			let reason: unknown;
@@ -2437,28 +3729,59 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				.then(
 					(parsed) => {
 						if (!current()) return;
-						adopt(entry, parsed, startedSeq);
+						const selected = selections(entry.read, parsed);
+						if (!current()) return;
+						const changed = entry.read.entities && publicationChanges.get(flight);
+						if (changed && selected.some(({ entity }) => changed.has(entity.name)))
+							return void invalidateEntry(entry, Infinity);
+						const kept = adopt(entry, parsed, startedSeq, 0, undefined, undefined, selected);
+						if (process.env.NODE_ENV !== 'production') trace.apply(store, entry, 'publish');
+						if (previous && kept) return void invalidateEntry(entry);
+						entry.peerSince = entry.fetchedAt + 1;
 						save(entry);
+						finish();
 					},
 					(error) => {
 						refused = true;
+						if (process.env.NODE_ENV !== 'production')
+							inspection(store)?.emit({
+								type: 'validation',
+								kind: 'publish',
+								key: entry.key,
+								name: read.name,
+								error,
+							});
 						reason = error;
 						// A newer value exists, so what memory holds is stale; storage keeps its copy.
 						if (current() && entry.hasBase) entry.stale = true;
+						finish();
 					},
-				)
-				.then(() => {
-					if (!current()) return;
-					fly(entry, null);
-					commitReached([entry]);
-					// A refused value leaves an observer the load it superseded.
-					if (hasDemand(entry) && (!entry.hasBase || entry.stale)) void load(entry);
-					else {
-						restoreCached(entry);
-						idle(entry);
-					}
-				});
-			fly(entry, done);
+				);
+			function finish(): void {
+				if (!current()) return;
+				// A refused publication cannot satisfy a waiting caller.
+				if (refused && (previous || pendingPrefetch(entry))) return void invalidateEntry(entry);
+				if (previous) finishOrder(entry);
+				fly(entry, null);
+				commitReached([entry]);
+				// A refused value leaves an observer the load it superseded.
+				if (hasDemand(entry) && (!entry.hasBase || entry.stale)) void load(entry);
+				else {
+					restoreCached(entry);
+					idle(entry);
+				}
+			}
+			// Readers joining validation must follow the same replacements as the refresh.
+			let flight: Promise<void> = done;
+			if (previous) {
+				previous.order.publishedAt = frameTime();
+				flight = waitForRefresh(entry, done, previous);
+				previous.replace(flight);
+			}
+			fly(entry, flight);
+			waiting?.replace(waitForPrefetch(flight, fallbackSince));
+			if (process.env.NODE_ENV !== 'production' && abort) trace.cancel(store, entry, abort.signal);
+			abort?.abort();
 			touch(entry);
 			return done.then(() => {
 				if (refused) throw reason;
@@ -2469,8 +3792,20 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const key = entryKey(read.name, input);
 			discardSeed(key);
 			const entry = entries.get(key);
+			if (process.env.NODE_ENV !== 'production')
+				inspection(store)?.emit({
+					type: 'forget',
+					key,
+					name: read.name,
+					input,
+					references: entry?.subscribers.size ?? 0,
+				});
 			if (entry) {
-				supersede(entry);
+				pendingRefresh(entry)?.replace();
+				pendingPrefetch(entry)?.replace();
+				entry.forgetSeq = supersede(entry);
+				entry.pendingOffer = undefined;
+				entry.peerSince = hostDateNow() + 1;
 				entry.storage = 'checked';
 				forget(entry);
 				entry.error = undefined;
@@ -2481,22 +3816,28 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 		},
 		dehydrate() {
 			const now = hostDateNow();
-			const seed: SeedEntry[] = [];
+			const reads: SeedEntry[] = [];
+			// Older clients adopt everything in `reads` without checking its version.
+			let versioned: SeedEntry[] | undefined;
 			for (const entry of entries.values()) {
 				const age = now - entry.fetchedAt;
 				if (!entry.hasBase || age >= entry.read.expire) continue;
-				const { span } = entry;
-				seed.push({
-					name: entry.read.name,
-					input: entry.input,
-					age,
-					value: span ? confirmedRows(entry) : project(entry, true),
-					span: span ? { start: span.start, first: span.first, last: span.last } : undefined,
-					stale: entry.stale,
-				});
+				const { name, version } = entry.read;
+				const { input, span: bounds } = entry;
+				const value = bounds ? confirmedRows(entry) : project(entry, true);
+				const span = bounds
+					? { start: bounds.start, first: bounds.first, last: bounds.last }
+					: undefined;
+				const { stale } = entry;
+				if (version) (versioned ??= []).push({ name, input, age, value, span, stale, version });
+				else reads.push({ name, input, age, value, span, stale });
 			}
 			// devalue escapes `<`, so the text cannot close the script element holding it.
-			return devalue.stringify({ reads: seed, form: formSeed, cursors });
+			return devalue.stringify(
+				versioned
+					? { reads, form: formSeed, cursors, versioned }
+					: { reads, form: formSeed, cursors },
+			);
 		},
 		retire() {
 			if (retirement) return retirement;
@@ -2506,49 +3847,106 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			return retirement;
 		},
 		dispose() {
-			if (retirement) return retirement;
-			if (!disposal) {
-				disposal = persisted ? persisted.dispose() : Promise.resolve();
-				end();
-			}
-			return disposal;
+			return dispose();
 		},
 	};
 	internals.set(store, {
 		listen: options.listen,
 		retired: retiring.signal,
+		dispose,
 		persisted,
 		seeded: new Map(parsed?.cursors),
+		invalidate,
 		invalidateSeeds,
 		discardSeed,
+		dateInvalidations(seq, at, oldest) {
+			if (!invalidations) return false;
+			let waiting = false;
+			let retain = invalidations.size;
+			for (const mark of invalidations.values()) {
+				if (mark.seq > seq) return true;
+				// An older owner cannot signal completion. Keep its latest batch and recent tags.
+				if (at === undefined && (retain-- <= 512 || mark.seq === seq)) continue;
+				mark.at ??= at;
+				// A joined reply may still be validating even after the owner sent it.
+				if ((mark.at ?? 0) < oldest) mark.until = Math.min(mark.until, sequence);
+				else waiting = true;
+			}
+			trimInvalidations();
+			return waiting;
+		},
+		beforeInvalidation(tag, at) {
+			const mark = invalidations?.get(tag);
+			return !!mark && (mark.at === undefined ? at < mark.local + 1 : at <= mark.at);
+		},
 		entries,
 		inflight,
-		holding: (entity, id) => [...selectors(`${entity.name}\n${id}`)],
+		holding: (entity, id) => [...selectors(recordKey(entity, id))],
+		selectionKeys,
 		viewed: (entity, id, value) =>
 			!!records.get(entity.name)?.has(id) ||
-			joining.has(`${entity.name}\n${id}`) ||
+			joining.has(recordKey(entity, id)) ||
 			(value !== undefined &&
 				[...viewEntries(entity.name)].some(
 					// A record above a lower window moves every row in it.
 					(entry) => inSpan(entry, value) || (entry.span!.start > 0 && above(entry, value)),
 				)),
-		record(entity, id, value, reload) {
+		record(entity, id, value, reload, newer, receivedAt, frame) {
+			if (hasNewerCopy(entity, id, value, newer)) return false;
+			const seq = ++sequence;
 			if (value === null) deleteRecord(entity, id, reload);
-			else putRecord(entity, value, ++sequence, null, reload, true);
+			else putRecord(entity, value, seq, null, reload, true, undefined, frame, receivedAt);
+			return true;
 		},
-		rebase(entry, value, edited, reload, age = 0, requestedAt) {
+		peerFallback(entry, value, at) {
+			const { error, peerSince } = entry;
+			adopt(entry, value, entry.attempt - 1, Math.max(0, hostDateNow() - at));
+			entry.requestedAt = at;
+			entry.peerSince = peerSince;
+			entry.stale = true;
+			entry.error = error;
+			save(entry);
+			touch(entry);
+		},
+		rebase(entry, value, edited, reload, age = 0, requestedAt, newer, frame, selected, receivedAt) {
 			if (edited) {
 				// The rest of the value is as old, and as stale, as before, and of the same request.
-				const { stale } = entry;
+				const { stale, error } = entry;
 				({ requestedAt } = entry);
 				adopt(entry, value, entry.baseSeq, hostDateNow() - entry.fetchedAt, reload);
 				entry.stale = stale;
+				entry.error = error;
 			} else {
-				supersede(entry);
-				adopt(entry, value, ++sequence, age, reload);
+				const previous = pendingRefresh(entry);
+				const waiting = pendingPrefetch(entry);
+				const abort = detach(entry);
+				// As old as another tab's request, which only the clock orders here.
+				const predates = ({ at }: Change) => requestedAt !== undefined && requestedAt <= at;
+				adopt(
+					entry,
+					value,
+					++sequence,
+					age,
+					reload,
+					undefined,
+					selected,
+					predates,
+					newer ?? requestedAt,
+					frame,
+					receivedAt,
+				);
+				if (requestedAt === undefined) entry.peerSince = entry.fetchedAt + 1;
+				if (previous) finishOrder(entry, previous);
+				previous?.replace();
+				waiting?.replace();
+				if (process.env.NODE_ENV !== 'production' && abort)
+					trace.cancel(store, entry, abort.signal);
+				abort?.abort();
 				idle(entry);
 			}
 			entry.requestedAt = requestedAt;
+			if (process.env.NODE_ENV !== 'production')
+				trace.apply(store, entry, receivedAt !== undefined || edited ? 'feed' : 'peer', reload);
 			save(entry);
 		},
 		held(entry) {
@@ -2557,7 +3955,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				name: entry.read.name,
 				input: entry.input,
 				value: project(entry, true),
-				at: entry.fetchedAt,
+				at: entry.requestedAt ?? entry.fetchedAt,
 			};
 		},
 		onSeed(notify) {
@@ -2569,10 +3967,11 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			const { effect } = operation.write;
 			// Edits here to another tab's new record wait for its outcome, as they would there.
 			if (effect?.kind === 'create')
-				hold(operation, `${effect.entity.name}\n${operation.entityId}`, NEVER);
+				hold(operation, recordKey(effect.entity, operation.entityId), NEVER);
 			touchEdit(operation);
 		},
 		operation: (id) => operations.find((item) => item.id === id),
+		sequence: () => ++sequence,
 		operationFor,
 		confirm(operation, reply, output) {
 			confirm(operation, reply, output);
@@ -2588,6 +3987,9 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				if (operation.status === 'uncertain' && durable.has(operation.write))
 					settleByReceipt(operation);
 		},
+		onConfirm(notify) {
+			applied = notify;
+		},
 		onSettle(notify) {
 			settled = notify;
 		},
@@ -2597,10 +3999,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			if (retired || fenced) return prefetch(entry.read, entry.input);
 			const current = entries.get(entry.key);
 			if (current?.startup?.pending) {
-				current.wanted = current.inflight ?? current.startup.promise;
-				return current.startup.promise;
+				const joined = current.startup.promise;
+				current.wanted = current.inflight ?? joined;
+				if (process.env.NODE_ENV !== 'production') trace.activity(store, 'join', current);
+				return joined;
 			}
-			const live = prefetch(entry.read, entry.input);
+			const live = prefetchLoad(entryFor(entry.read, entry.input), true);
 			const startup = entries.get(entry.key)?.startup;
 			return startup?.pending ? startup.promise : live;
 		},
@@ -2613,10 +4017,12 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 				fenced!.lift();
 				fenced = null;
 			}
+			if (process.env.NODE_ENV !== 'production')
+				inspection(store)?.emit({ type: 'fence', fenced: on });
 			for (const entry of entries.values()) for (const notify of [...entry.subscribers]) notify();
 		},
-		finish(reload, changed, names) {
-			reloadAll(reload);
+		finish(reload, changed, names, after) {
+			reloadAll(reload, after);
 			// A pending reply can introduce a row this event already removed from the server,
 			// even if the current read or view has never held that row, so a reply that
 			// predates the change is overtaken. In-flight reads have already restarted.
@@ -2624,5 +4030,36 @@ export function createDataStore(options: DataStoreOptions): DataStore {
 			commitReached(changed);
 		},
 	});
+	if (process.env.NODE_ENV !== 'production') {
+		registerInspection(store, (s) => ({
+			kind: 'store',
+			persist: persisted !== null,
+			fenced: !!fenced,
+			entries:
+				retired || fenced
+					? []
+					: Array.from(entries.values(), (entry) => ({
+							...trace.snapshotTarget(s, entry),
+							inflight: !!entry.inflight,
+							requestedAt: entry.requestedAt,
+							revision: entry.hasBase ? (s.revision(entry) ?? s.revise(entry)) : undefined,
+							version: entry.read.version,
+							// A seed may not have been read yet. Evaluating a view here would mutate
+							// its indices and could even schedule a reload. Show its unprojected base.
+							projected: !!entry.snapshot || !entry.hasBase,
+							snapshotId: entry.snapshot ? s.id(entry.snapshot) : undefined,
+							snapshot:
+								entry.snapshot ??
+								(entry.hasBase
+									? {
+											...HIDDEN,
+											status: 'ready',
+											value: entry.base,
+											stale: isStale(entry),
+										}
+									: HIDDEN),
+						})),
+		}));
+	}
 	return store;
 }

@@ -174,12 +174,12 @@ The redesign patterns, and the Strong form of each:
 
 | Pattern | Bindings | Strong form |
 | --- | --- | --- |
-| Merge props into the caller's element (`asChild`, `render={<a />}`) | radix `Slot`, base-ui `render`, aria `FocusRing`/`Pressable`, draggable, waypoint, wouter `<Link asChild>`, calendar `Flex` | A function form, `render={(props) => @{ <a {...props} /> }}`, which base-ui's `useRenderElement` already accepts, or a hook that returns props to spread |
+| Merge props into the caller's element (`asChild`, `render={<a />}`) | radix `Slot`, base-ui `render`, aria `FocusRing`/`Pressable`, draggable, waypoint, wouter `<Link asChild>`, calendar `Flex` | A function form, `render={(props) => @{ <a {...props} /> }}`, which is the only form base-ui's `render` accepts, or a hook that returns props to spread |
 | Clone children to inject transition state | transition-group (`Transition`, `SwitchTransition`, `ChildMapping`), select `animated` | A function child that receives the state, or a context the child reads |
 | JSX as configuration, read by walking `children` | remix-router `<Routes>`, wouter `<Switch>`, aria collection builders, visx xychart, recharts children walk, i18next `<Trans>` | Data APIs (route objects, an `items` prop with a row render function), or children that register through context when they mount |
 | Element-valued options (`tick={<Tick />}`) | recharts tick/label/dot/shape, streamdown overrides, html-react-parser `replace`, testing-library `render(ui)` | The function form only. recharts already accepts a function for each option, and testing-library can take a component and props, as `root.render(App, props)` does |
 | Per-child portals | zag `Portal` | One portal around all children |
-| Renderability guards only | sonner, drei, puck, base-ui-utils, content-loader, react-map-gl | A type-level split or `children != null`. These are small |
+| Renderability guards only | sonner, drei, puck, base-ui-utils, content-loader, react-map-gl | A type-level split or `children != null`. These are small. base-ui-utils removed its one guard, `getReactElementRef`, whose only caller was the element form of base-ui's `render` |
 
 Radix's `asChild` is the case most applications meet. `Slot` clones its single
 child with merged props and a composed ref (`packages/radix/src/Slot.ts`).
@@ -236,12 +236,18 @@ Where the work is, by files that must change:
 | i18next | redesign | 5 | 0 | 13 | 9 |
 
 The redesign packages are aria, radix, recharts, transition-group, i18next,
-remix-router, select, streamdown, visx, draggable, html-react-parser, base-ui,
+remix-router, select, streamdown, visx, draggable, html-react-parser,
 apollo-client (only its `MockedProvider` test helper), calendar,
 testing-library, waypoint, wouter, and zag, plus the six guard-only packages
 named above. The rest of the element-API work is in plain `.ts` files that
 build descriptors by hand: 489 `createElement` sites in radix's 46 modules,
 for example. Converting them is mechanical but large.
+
+base-ui was in the redesign group when the scan ran and has since left it
+(octanejs/octane#3259). Its `render` takes only a function, its Toast parts
+decide from their content instead of inspecting elements, and it declares
+every module Strong. A Strong application can set `require: true` without
+allowing it.
 
 The 58 packages in the none group are the first candidates for the
 declaration. Most are hook and store bindings (zustand, jotai, tanstack-query,

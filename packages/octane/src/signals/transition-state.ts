@@ -11,6 +11,7 @@ import type {
 } from './graph.js';
 import type { NativeReadSource, NativeReadSubscription } from './read-protocol.js';
 import { READ_PENDING, setSignalMode } from './read-protocol.js';
+import { markSignalPendingUsed } from './signal-flags.js';
 import type { ResourceBinding } from './requests.js';
 
 /**
@@ -25,6 +26,10 @@ import type { ResourceBinding } from './requests.js';
  */
 export interface GraphBridge {
 	ScopedNode: typeof import('./graph.js').ScopedNode;
+	getNodeState<T>(node: ScopedNode<T>): NodeState<T> | undefined;
+	setNodeState<T>(node: ScopedNode<T>, state: NodeState<T> | undefined): void;
+	getNodeLastState<T>(node: ScopedNode<T>): NodeState<T> | undefined;
+	setNodeLastState<T>(node: ScopedNode<T>, state: NodeState<T> | undefined): void;
 	unlink: SignalGraph['unlink'];
 	propagateWritable(subs: NonNullable<ScopedNode['subs']>): void;
 	propagate: SignalGraph['propagate'] | undefined;
@@ -57,9 +62,13 @@ export interface GraphBridge {
 	isDeclarationView: ((node: unknown) => boolean) | undefined;
 }
 
+/** Set by registerPendingHost so bundles without transitions fold pending.ts and graphBridge away. */
+export let pendingHostRegistered = false;
 export let graphBridge: GraphBridge;
-export function registerGraphBridge(graph: GraphBridge): void {
-	graphBridge = graph;
+let graphBridgeFactory: (() => GraphBridge) | null = null;
+export function registerGraphBridge(create: () => GraphBridge): void {
+	graphBridgeFactory ??= create;
+	if (pendingHostRegistered && graphBridge === undefined) graphBridge = create();
 }
 
 /**
@@ -95,6 +104,17 @@ export interface PendingSlotLike {
 	refreshDeclaration(): void;
 }
 
+export type PendingHold =
+	| PendingSlotLike
+	| {
+			readonly ref: { deref(): PendingSlotLike | undefined };
+			readonly observers: GraphOwner['observers'];
+	  };
+
+export function heldSlot(hold: PendingHold): PendingSlotLike | undefined {
+	return 'node' in hold ? hold : hold.ref.deref();
+}
+
 /** A forked binding runs and resolves its reads in its slot's batch. */
 export interface CandidateContext {
 	run<T>(callback: () => T): T;
@@ -117,7 +137,7 @@ export interface PendingSignals {
 	/** A committed node whose pending state the current read sees instead. */
 	hides(node: ScopedNode): boolean;
 	source(shadow: ScopedNode, read: SignalReadMode): NativeReadSource;
-	drop(slot: PendingSlotLike): void;
+	drop(slot: PendingSlotLike | undefined): void;
 	promote(slots: readonly PendingSlotLike[]): void;
 }
 
@@ -125,18 +145,18 @@ export interface PendingSignals {
 export let pendingSignals: PendingSignals | null = null;
 /** pendingSignals while any node is pending: reads consult it only then. */
 export let pendingWorld: PendingSignals | null = null;
-/** Set by registerPendingHost so bundles without transitions fold createPendingSignals away. */
-export let pendingHostRegistered = false;
 let implementationFactory: (() => PendingSignals) | null = null;
 let implementation: PendingSignals | null = null;
 let host: PendingHost | null = null;
 
 // Signals can load before or after the renderer's first transition. Deferring
-// `createPendingSignals()` behind a factory guarded by `pendingHostRegistered`
-// lets single-bundle builds without transitions drop pending.ts completely,
-// while multi-chunk and esbuild builds still activate whichever side loads second.
+// `createPendingSignals()` and `graphBridge` behind factories guarded by
+// `pendingHostRegistered` lets single-bundle builds without transitions drop
+// pending.ts and transition-only graph bridge operations completely, while
+// multi-chunk and esbuild builds still activate whichever side loads second.
 function activate(): void {
 	if (!implementationFactory || !host) return;
+	if (graphBridge === undefined && graphBridgeFactory !== null) graphBridge = graphBridgeFactory();
 	const impl = (implementation ??= implementationFactory());
 	impl.host = host;
 	pendingSignals = impl;
@@ -148,6 +168,7 @@ export function registerPendingSignals(create: () => PendingSignals): void {
 }
 
 export function registerPendingHost(value: PendingHost): void {
+	markSignalPendingUsed();
 	pendingHostRegistered = true;
 	host = value;
 	if (implementationFactory) activate();

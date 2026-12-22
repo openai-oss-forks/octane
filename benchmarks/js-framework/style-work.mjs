@@ -224,7 +224,13 @@ try {
 			applyStyleProperty: operation.writes,
 			setStyleProperty: TSRX ? operation.writes : 0,
 			Row: ROWS,
-			renderBlockInner: TSRX ? 2001 : 3002,
+			// Block renders per row, plus the app's own. TSRX: one per row since #2008
+			// runs the proven hookless imported Row through a lite edge (a Scope, no
+			// Block); it was two. JSX: three per row on mount and on update, because a
+			// keyed `items.map` of the imported Row lowers to the keyed for-block. #2459
+			// briefly kept it as a descriptor array (two per update), which the
+			// imported-tag lowering restores.
+			renderBlockInner: TSRX ? 1001 : 3002,
 			styleSets: operation.writes,
 			styleRemoves: 0,
 			fontWeightWrites: operation.writes,

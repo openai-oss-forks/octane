@@ -3,8 +3,16 @@
 // DOM operation bootstrap, template parsing and cloning, binding bag factories,
 // and the text helpers compiled templates call.
 
-import { queueFrontier, usesFrontier, DETACHED_ROOT, BINDING_BAG_ARITY } from './commit.js';
+import {
+	queueFrontier,
+	usesFrontier,
+	DETACHED_ROOT,
+	BINDING_BAG_ARITY,
+	JOURNAL_FRONTIER_MOUNT,
+} from './commit.js';
 import { hydrating } from '../hydration-flag.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
+import { OPAQUE_TEMPLATES, markOpaqueTemplates } from '../capability-flags.js';
 import { HYDRATION_END } from '../constants.js';
 import { describeTextareaChild, textareaChildText } from '../shared-value-helpers.js';
 import { formatClientError } from '../error-codes.client.generated.js';
@@ -25,6 +33,7 @@ import type { Block, Scope } from './types.js';
 import {
 	type PresentationHydrationDriver,
 	PRESENTATION_HYDRATION_DRIVER,
+	TRANSITION_JOURNAL,
 	ensureHydrationOptionalDom,
 } from './drivers.js';
 import type { TrackedThenable } from './use.js';
@@ -201,9 +210,14 @@ function fragmentTemplate(wrapper: Element): Node {
 	return fragment;
 }
 
+let SHARED_TEMPLATE: HTMLTemplateElement | null = null;
+
 function parseTemplate(html: string, ns: 0 | 1 | 2, frag: number): Node {
 	initDomOperations();
-	const t = document.createElement('template');
+	let t = SHARED_TEMPLATE;
+	if (t === null || t.ownerDocument !== document) {
+		t = SHARED_TEMPLATE = document.createElement('template');
+	}
 	if (ns === 0) {
 		// Parse roots in template context first: a synthetic HTML parent would
 		// discard table sections, rows, and cells before they reach their host.
@@ -217,6 +231,7 @@ function parseTemplate(html: string, ns: 0 | 1 | 2, frag: number): Node {
 			return fragmentTemplate(wrapper);
 		}
 		const root = getFirstChild(t.content) as Element;
+		t.content.removeChild(root);
 		// Keep accepting older compiled markup with an explicit fragment wrapper.
 		if (root.nodeType === 1 && root.localName === 'octane-frag') {
 			return fragmentTemplate(root);
@@ -233,6 +248,7 @@ function parseTemplate(html: string, ns: 0 | 1 | 2, frag: number): Node {
 	const wrapped = `<${wrap}>${html}</${wrap}>`;
 	t.innerHTML = FRAMEWORK_POLICY ? FRAMEWORK_POLICY.createHTML(wrapped) : wrapped;
 	const wrapEl = getFirstChild(t.content) as Element;
+	t.content.removeChild(wrapEl);
 	if (frag) {
 		return fragmentTemplate(wrapEl);
 	}
@@ -242,10 +258,9 @@ function parseTemplate(html: string, ns: 0 | 1 | 2, frag: number): Node {
 // Only a compiled module with an opaque template installs the destination
 // lookup below (enableOpaqueTemplates), so a bundle whose templates all name
 // their namespace keeps none of it.
-let OPAQUE_TEMPLATES = false;
 /** @internal */
 export function enableOpaqueTemplates(): void {
-	OPAQUE_TEMPLATES = true;
+	if (!OPAQUE_TEMPLATES) markOpaqueTemplates();
 }
 
 /* @__NO_SIDE_EFFECTS__ */
@@ -531,13 +546,14 @@ export function clone<T extends Node>(node: T, loc?: string, partialStyles?: str
 		const parsed = resolveLazyTemplate(lazy);
 		if (hydration !== null) return hydration.clone(parsed, loc, partialStyles) as T;
 		// A template the client render after a deferred mismatch clones (adoptOrDefer).
-		if (hydrating && HYDRATION_PASS!.deferred != null) HYDRATION_PASS!.claimBefore(parsed);
+		if (hydrating && ROOT_SUSPENSE && HYDRATION_PASS!.deferred != null)
+			HYDRATION_PASS!.claimBefore(parsed);
 		return parsed.cloneNode(true) as T;
 	}
 	const hydration = hydrating ? HYDRATION_PASS : null;
 	if (hydration !== null) {
 		if (hydration.depth === 0) return hydration.clone(node, loc, partialStyles);
-		if (hydration.deferred !== null) hydration.claimBefore(node);
+		if (ROOT_SUSPENSE && hydration.deferred !== null) hydration.claimBefore(node);
 	}
 	return node.cloneNode(true) as T;
 }
@@ -591,6 +607,22 @@ export function startsWithHost(template: Node): boolean {
  * "wrapper" is clone()'s virtual stand-in for server content that is ALREADY
  * in place — nothing to move.
  */
+/**
+ * A resumed uncommitted Scope mounting its first template into a frontier writes
+ * fresh DOM and slots belonging to this transaction. If the transaction rolls back,
+ * clear those uncommitted slots while preserving hook state so the next retry mounts fresh.
+ */
+function journalFrontierFirstMount(scope: Scope, block: Block): void {
+	if (!TRANSITION_JOURNAL) return;
+	const isBlock = scope === block;
+	TRANSITION_JOURNAL.push(
+		JOURNAL_FRONTIER_MOUNT,
+		scope,
+		isBlock ? block.startMarker : null,
+		isBlock ? block.endMarker : null,
+	);
+}
+
 export function drainFrag(root: Node, parent: Node, anchor: Node | null): void {
 	if (hydrating && CURSOR !== null && (root as any).__oct_vfrag === true) return;
 	if (PRESENTATION_HYDRATION_DRIVER && PRESENTATION_HYDRATION?.revision !== undefined)
@@ -598,7 +630,8 @@ export function drainFrag(root: Node, parent: Node, anchor: Node | null): void {
 	// A committed Block's first mount (a resumed body's) lands at commit, as
 	// commitBag's single root does.
 	const transaction = ROOT_RENDER_TRANSACTION;
-	const block = CURRENT_SCOPE?.block;
+	const scope = CURRENT_SCOPE;
+	const block = scope?.block;
 	if (
 		transaction !== null &&
 		block !== undefined &&
@@ -609,6 +642,7 @@ export function drainFrag(root: Node, parent: Node, anchor: Node | null): void {
 	) {
 		parent = queueFrontier(block, parent, anchor);
 		anchor = null;
+		if (TRANSITION_JOURNAL && scope!.slots.length === 0) journalFrontierFirstMount(scope!, block);
 	}
 	if (root.nodeType === 11) {
 		parent.insertBefore(root, anchor);
@@ -639,7 +673,8 @@ export function drainFrag(root: Node, parent: Node, anchor: Node | null): void {
 function commitBag<T>(scope: Scope, root: Node | null, bag: T): T {
 	const hydration = hydrating ? HYDRATION_PASS : null;
 	// The body's holes ran after a deferred hydration mismatch (adoptOrDefer).
-	if (hydration !== null && hydration.deferred !== null) hydration.claimAfterHoles();
+	if (ROOT_SUSPENSE && hydration !== null && hydration.deferred !== null)
+		hydration.claimAfterHoles();
 	if (root !== null) {
 		const block = scope.block;
 		const end = block.endMarker;
@@ -663,9 +698,10 @@ function commitBag<T>(scope: Scope, root: Node | null, bag: T): T {
 				block instanceof BlockImpl &&
 				(block.startMarker === null || block.startMarker !== end) &&
 				usesFrontier(block, parent)
-			)
+			) {
 				queueFrontier(block, parent, end).appendChild(root);
-			else parent.insertBefore(root, end);
+				if (TRANSITION_JOURNAL) journalFrontierFirstMount(scope, block);
+			} else parent.insertBefore(root, end);
 		}
 	}
 	scope.slots[0] = bag;

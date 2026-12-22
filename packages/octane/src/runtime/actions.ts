@@ -6,9 +6,10 @@
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './templates.js';
 import { hydrating } from '../hydration-flag.js';
+import { EVENT_DISCRETE } from '../event-names.js';
 import { __profileSchedule } from '../profiling.js';
 import { formatClientError } from '../error-codes.client.generated.js';
-import type { HookSlot, Block, TransitionActionBatch } from './types.js';
+import type { QueuedCell, HookSlot, Block, TransitionActionBatch } from './types.js';
 import {
 	resolveSlot,
 	noop,
@@ -26,7 +27,13 @@ import {
 	scheduleRender,
 	scheduleHookPublication,
 } from './engine.js';
-import { ensureHooks, registerHookCleanup, missingSlot } from './hooks.js';
+import {
+	foldHookQueue,
+	queueHookUpdate,
+	ensureHooks,
+	registerHookCleanup,
+	missingSlot,
+} from './hooks.js';
 import {
 	transitionActionBatchForUpdate,
 	onTransitionBatchFinished,
@@ -39,7 +46,7 @@ import { findTryHandler } from './suspense.js';
 import { CURRENT_SCOPE, CURRENT_BLOCK, ROOT_RENDER_TRANSACTION } from './render.js';
 import { atCommit } from './commit.js';
 import { setAttribute } from './host-props.js';
-import { delegateEvents, ACTIVE_SUBMIT_DISPATCH } from './events.js';
+import { __delegateEvents, ACTIVE_SUBMIT_DISPATCH } from './events.js';
 import { queueFormActionAuthoringDiagnostic, atCommitIf } from './forms.js';
 
 // The consumer's bundler substitutes the whole Node environment expression below,
@@ -49,6 +56,7 @@ import { queueFormActionAuthoringDiagnostic, atCommitIf } from './forms.js';
 declare const process: { env: { NODE_ENV?: string } };
 
 declare const __OCTANE_PROFILE_ENABLED__: boolean;
+declare const __OCTANE_FUNCTION_FORM_ACTIONS__: boolean;
 
 // Function form actions are the only submits the runtime intercepts, and
 // setFormAction is the only writer of `$$formAction`. Installing the handler
@@ -109,6 +117,8 @@ export interface SubmitDispatchRec {
 	submitter: HTMLElement | null;
 	/** Transitions started synchronously during this dispatch, not yet settled. */
 	transitions: number;
+	/** A write counts even when it joins a block already queued by another transition. */
+	updates: number;
 	/** Pending status was published for this dispatch (manual-action path). */
 	published: boolean;
 	/** handleFormSubmit ran for this dispatch — status is its responsibility. */
@@ -136,6 +146,7 @@ export function snapshotSubmitDispatch(
 		action,
 		submitter: submitter ?? null,
 		transitions: 0,
+		updates: 0,
 		published: false,
 		intercepted: false,
 	};
@@ -240,21 +251,26 @@ export function setFormAction(
 	value: unknown,
 	_prev: unknown,
 ): void {
-	if (typeof value === 'function') {
+	if (typeof value !== 'function') {
+		setFormActionAttribute(el, name, value);
+	} else if (
+		typeof __OCTANE_FUNCTION_FORM_ACTIONS__ !== 'undefined' &&
+		__OCTANE_FUNCTION_FORM_ACTIONS__ === false
+	) {
+		throw new Error(formatClientError(376));
+	} else {
 		(el as any).$$formAction = value;
 		if (process.env.NODE_ENV !== 'production') queueFormActionAuthoringDiagnostic(el);
 		if (!(el as any).$$formSubmitWired) {
 			(el as any).$$formSubmitWired = true;
 			FORM_SUBMIT_DRIVER = handleFormSubmit;
 			installSubmitDispatchDriver();
-			delegateEvents(['submit']);
+			__delegateEvents(['submit'], [EVENT_DISCRETE]);
 		}
 		// A function action implies a non-native submit; drop any stale attribute,
 		// an adopted server element's at commit.
 		if (el.hasAttribute(name)) atCommitIf(hydrating && CURSOR !== null, dropAttribute, [el, name]);
-		return;
 	}
-	setFormActionAttribute(el, name, value);
 }
 
 function dropAttribute([el, name]: [Element, string]): void {
@@ -370,8 +386,8 @@ function handleFormSubmit(
 // skipped for useActionState forms (typed-in values are kept), matching React.
 // ---------------------------------------------------------------------------
 
-interface ActionStateSlot<S> {
-	state: S;
+interface ActionStateSlot<S> extends QueuedCell {
+	value: { result: S };
 	isPending: boolean;
 	pendingCount: number;
 	chain: Promise<S>;
@@ -400,8 +416,14 @@ export function useActionState<S>(
 	const block = CURRENT_BLOCK!;
 	let s = scope.hooks?.get(slot) as ActionStateSlot<S> | undefined;
 	if (s === undefined) {
+		const initial = { result: initialState };
 		const slotRef: ActionStateSlot<S> = {
-			state: initialState,
+			value: initial,
+			base: initial,
+			queue: null,
+			last: null,
+			stamp: 0,
+			at: 0,
 			isPending: false,
 			pendingCount: 0,
 			chain: Promise.resolve(initialState),
@@ -444,6 +466,7 @@ export function useActionState<S>(
 							if (slotRef.pendingCount === 0) setPending(false);
 						};
 						startTransition(() => {
+							const batch = transitionActionBatchForUpdate();
 							let p: Promise<S>;
 							try {
 								const result = run(prevState, payload);
@@ -473,16 +496,12 @@ export function useActionState<S>(
 							}
 							p.then(
 								(result) => {
-									slotRef.state = result;
+									// Thread completed results through the promise chain, but
+									// publish them with their writes, even if rendering the
+									// result suspends before the first store read.
+									if (!block.disposed)
+										queueHookUpdate(slotRef, block, batch, { result }, 'action-state', slot);
 									finish();
-									if (!block.disposed) {
-										if (
-											typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' &&
-											__OCTANE_PROFILE_ENABLED__
-										)
-											__profileSchedule(block, 'action-state', slot);
-										scheduleRender(block);
-									}
 									resolveResult(result);
 								},
 								(err) => {
@@ -507,7 +526,10 @@ export function useActionState<S>(
 	}
 	// Keep the action reference fresh across renders (closures over latest props).
 	s.action = action;
-	return [s.state, s.dispatch, s.isPending];
+	// A cue that skipped the last result still presents the pending state.
+	// The envelope distinguishes equal results and keeps functions as values.
+	const value = s.queue === null ? s.value : foldHookQueue(s, null);
+	return [value.result, s.dispatch, s.isPending || (s.last !== null && s.last.action !== value)];
 }
 
 // ---------------------------------------------------------------------------

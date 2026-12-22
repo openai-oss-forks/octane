@@ -3,16 +3,19 @@ import * as devalue from 'devalue';
 import {
 	createDataStore,
 	DataError,
+	DataUncertainError,
 	entity,
+	memoryStorage,
 	pages,
 	read,
 	view,
 	write,
+	type DataStore,
 	type ReadHandle,
 	type Transport,
 } from '../src/data/index.js';
 import { createDataHandler } from '../src/data/server.js';
-import { schema } from './_data-todos.js';
+import { holdOneReply, schema } from './_data-todos.js';
 
 interface BookRow {
 	id: string;
@@ -50,6 +53,12 @@ const star = write({ name: 'books.star', input: patchInput, output: Book.one, pa
 const rename = write({ name: 'books.rename', input: patchInput, output: Book.one, patches: Book });
 /** The same patch without `record`: views learn the result only by reloading. */
 const renameBlind = write({ name: 'books.renameBlind', input: patchInput, patches: Book });
+/** A write that names no record: it stars every book, and says which reads that changes. */
+const starAll = write({
+	name: 'books.starAll',
+	input: schema<{ starred: boolean }>((value) => typeof value?.starred === 'boolean'),
+	invalidates: ['book'],
+});
 const add = write({
 	name: 'books.add',
 	input: schema<{ title: string }>((value) => typeof value?.title === 'string'),
@@ -138,6 +147,10 @@ function libraryServer(count = 10) {
 		handle(star, patch),
 		handle(rename, patch),
 		handle(renameBlind, (input) => void patch(input)),
+		handle(starAll, ({ starred }) => {
+			log.push('starAll');
+			for (const book of books.values()) book.starred = starred;
+		}),
 		handle(add, (input) => {
 			log.push(`add ${input.title}`);
 			const book: BookRow = { id: `srv-${++next}`, title: input.title, starred: false, shelf: 'A' };
@@ -161,6 +174,13 @@ function libraryServer(count = 10) {
 		log,
 		refuse,
 		transport,
+		/** The titles a view's first window should show. */
+		titles: (contract: typeof library) =>
+			[...books.values()]
+				.filter((book) => contract.view.where(book, undefined))
+				.sort(contract.view.compare)
+				.slice(0, 3)
+				.map((book) => book.title),
 		hold: () => void (holding = true),
 		release: () => {
 			holding = false;
@@ -374,6 +394,314 @@ describe('octane/data views', () => {
 		expect(server.log).toEqual(['remove b0']);
 	});
 
+	it.each(['confirmed by their replies', 'settled after their replies are lost'])(
+		'keeps removed records out of a refresh that started before their removals were %s, and takes the rest of it',
+		async (how) => {
+			const server = libraryServer();
+			const older = holdOneReply(server.transport);
+			const lost = how !== 'confirmed by their replies';
+			const store = createDataStore({
+				transport: async (request, signal) => {
+					const reply = await older.transport(request, signal);
+					if (lost && request.kind === 'write') throw new Error('lost');
+					return reply;
+				},
+			});
+			const all = store.read(library, undefined);
+			const notify = await ready(all);
+			server.books.get('b4')!.title = 'Book 02b';
+			older.hold();
+			const refresh = all.refresh();
+			await older.answered;
+			const shown: (string[] | undefined)[] = [];
+			notify.mockImplementation(() => shown.push(titles(all)));
+			server.log.length = 0;
+
+			for (const id of ['b0', 'b1']) {
+				const removal = store.write(remove, { id });
+				if (!lost) await removal;
+				else {
+					const error = await removal.catch((reason: DataUncertainError) => reason);
+					expect(error).toBeInstanceOf(DataUncertainError);
+					store.settle((error as DataUncertainError).operationId, true);
+				}
+			}
+			older.release();
+			await refresh;
+			expect(titles(all)).toEqual(['Book 02', 'Book 02b', 'Book 03']);
+			expect(shown.flat()).not.toContain('Book 00');
+			await quiet();
+			// The list is checked once, however many records go while one refresh runs.
+			expect(server.log).toEqual(['remove b0', 'remove b1', 'books.library 0+24']);
+		},
+	);
+
+	it('shows a record added back before its removal was confirmed here', async () => {
+		const server = libraryServer();
+		const removing = holdOneReply(server.transport);
+		const refreshing = holdOneReply(removing.transport);
+		const store = createDataStore({ transport: refreshing.transport });
+		const all = store.read(library, undefined);
+		await ready(all);
+		const book = server.books.get('b0')!;
+		removing.hold();
+		const removal = store.write(remove, { id: 'b0' });
+		await removing.answered;
+		// Another user adds it back, and a refresh reads it, before the removal's reply arrives.
+		server.books.set('b0', book);
+		refreshing.hold();
+		const refresh = all.refresh();
+		await refreshing.answered;
+		removing.release();
+		await removal;
+		expect(titles(all)).toEqual(['Book 01', 'Book 02', 'Book 03']);
+
+		refreshing.release();
+		await refresh;
+		await vi.waitFor(() => expect(titles(all)).toEqual(['Book 00', 'Book 01', 'Book 02']));
+	});
+
+	it('restores a saved view with a record that was removed and then added back', async () => {
+		const server = libraryServer();
+		let offline = false;
+		const store = createDataStore({
+			transport: (request, signal) =>
+				offline ? new Promise(() => {}) : server.transport(request, signal),
+			persist: {
+				storage: memoryStorage(),
+				partition: 'ada',
+				key: 'a session secret of at least sixteen bytes',
+				delay: 0,
+			},
+		});
+		const brief = view({
+			name: library.name,
+			of: Book,
+			order: [['title', 'asc']],
+			limit: 3,
+			keep: 1,
+			persist: true,
+		});
+		const all = store.read(brief, undefined);
+		const stop = all.subscribe(() => {});
+		await vi.waitFor(() => expect(all.getSnapshot().status).toBe('ready'));
+		const book = server.books.get('b0')!;
+		await store.write(remove, { id: 'b0' });
+		server.books.set('b0', book);
+		await all.refresh();
+		expect(titles(all)).toEqual(['Book 00', 'Book 01', 'Book 02']);
+		await quiet();
+		stop();
+		// Past `keep`, only the saved copy is left.
+		await quiet();
+		offline = true;
+		const again = store.read(brief, undefined);
+		again.subscribe(() => {});
+		await vi.waitFor(() => expect(titles(again)).toEqual(['Book 00', 'Book 01', 'Book 02']));
+	});
+
+	it('remembers the last removal of a record removed twice', async () => {
+		const server = libraryServer(1100);
+		const older = holdOneReply(server.transport);
+		const store = createDataStore({ transport: older.transport });
+		const all = store.read(library, undefined);
+		await ready(all);
+		const book = server.books.get('b0')!;
+		await store.write(remove, { id: 'b0' });
+		server.books.set('b0', book);
+		// As many as the store remembers, the first removal included.
+		const others = Array.from({ length: 1023 }, (_, at) => `b${at + 50}`);
+		await Promise.all(others.map((id) => store.write(remove, { id })));
+		older.hold();
+		const refresh = all.refresh();
+		await older.answered;
+		await store.write(remove, { id: 'b0' });
+		// One more, outside what the refresh loaded, so the store forgets its oldest.
+		await store.write(remove, { id: 'b49' });
+		older.release();
+		await refresh;
+		await quiet();
+		expect(titles(all)).not.toContain('Book 00');
+	});
+
+	it("keeps a removed record out of a view that another write's earlier reply refreshes", async () => {
+		const server = libraryServer();
+		const older = holdOneReply(server.transport);
+		const store = createDataStore({ transport: older.transport });
+		const all = store.read(library, undefined);
+		const notify = await ready(all);
+		// Its reply brings the views it affects, read before the removal.
+		older.hold();
+		const renamed = store.write(renameBlind, { id: 'b1', title: 'Book 01b' });
+		await older.answered;
+		await store.write(remove, { id: 'b0' });
+		const shown: (string[] | undefined)[] = [];
+		notify.mockImplementation(() => shown.push(titles(all)));
+
+		older.release();
+		await renamed;
+		await quiet();
+		expect(titles(all)).toEqual(['Book 01b', 'Book 02', 'Book 03']);
+		expect(shown.flat()).not.toContain('Book 00');
+	});
+
+	it.each<[string, (store: DataStore) => Promise<unknown>]>([
+		['renames a record', (store) => store.write(rename, { id: 'b0', title: 'Book 00b' })],
+		['moves one past the window', (store) => store.write(rename, { id: 'b0', title: 'Book 99' })],
+		['moves one into a view', (store) => store.write(star, { id: 'b1', starred: true })],
+		['moves one out of a view', (store) => store.write(star, { id: 'b0', starred: false })],
+		['adds one', (store) => store.write(add, { title: 'Book 00a' })],
+		[
+			'another view has loaded since',
+			async (store) => {
+				await store.write(rename, { id: 'b0', title: 'Book 00b' });
+				await store.prefetch(shelf, { shelf: 'B' });
+			},
+		],
+	])("keeps a confirmed edit that %s when another write's earlier reply lands", async (_, edit) => {
+		const server = libraryServer(40);
+		const older = holdOneReply(server.transport);
+		const store = createDataStore({ transport: older.transport });
+		const views = [library, bookmarks].map((contract) => ({
+			contract,
+			handle: store.read(contract, undefined),
+		}));
+		for (const { handle } of views) await ready(handle);
+		// Its reply brings both views, read before the edit.
+		older.hold();
+		const renamed = store.write(renameBlind, { id: 'b2', title: 'Book 02b' });
+		await older.answered;
+		await edit(store);
+		server.log.length = 0;
+		const shown = views.map(({ contract, handle }) => {
+			const seen = [titles(handle)];
+			handle.subscribe(() => seen.push(titles(handle)));
+			return { seen, expected: server.titles(contract) };
+		});
+
+		older.release();
+		await renamed;
+		await quiet();
+		for (const { seen, expected } of shown) expect(seen).toEqual(seen.map(() => expected));
+		expect(server.log).toEqual([]);
+	});
+
+	it("shows a write's own result over an edit to the same record it waited for", async () => {
+		const server = libraryServer();
+		const store = createDataStore({ transport: server.transport });
+		const all = store.read(library, undefined);
+		await ready(all);
+		const first = store.write(rename, { id: 'b0', title: 'Book 00 (2nd)' });
+		const second = store.write(renameBlind, { id: 'b0', title: 'Book 00 (3rd)' });
+		await Promise.all([first, second]);
+		await quiet();
+		expect(titles(all)).toEqual(['Book 00 (3rd)', 'Book 01', 'Book 02']);
+	});
+
+	it('shows a removed record again once a write sent after the removal restores it', async () => {
+		const server = libraryServer();
+		const book = server.books.get('b0')!;
+		const store = createDataStore({
+			transport: (request, signal) => {
+				if (request.kind === 'write' && request.name === renameBlind.name)
+					server.books.set('b0', book);
+				return server.transport(request, signal);
+			},
+		});
+		const all = store.read(library, undefined);
+		await ready(all);
+		server.log.length = 0;
+		const removed = store.write(remove, { id: 'b0' });
+		const restored = store.write(renameBlind, { id: 'b0', title: 'Book 00 (restored)' });
+		await Promise.all([removed, restored]);
+		await quiet();
+		expect(titles(all)).toEqual(['Book 00 (restored)', 'Book 01', 'Book 02']);
+		// Its reply was read after the removal, so nothing is asked for again.
+		expect(server.log).toEqual(['remove b0', 'patch b0', 'books.library 0+24']);
+	});
+
+	it.each([
+		['before', 'b1', 'so each view asks once', ['books.library 0+24', 'books.bookmarks 0+24']],
+		['after', 'b1', 'so each view asks once', ['books.library 0+24', 'books.bookmarks 0+24']],
+		// Already starred, so both replies have the same record.
+		['before', 'b0', 'and asks nothing where the replies agree', []],
+	])(
+		'shows what the server has after an edit made just %s a write to every record (%s), %s',
+		async (when, id, _, asked) => {
+			const server = libraryServer();
+			const edit = holdOneReply(server.transport);
+			const bulk = holdOneReply(edit.transport);
+			const store = createDataStore({ transport: bulk.transport });
+			const all = store.read(library, undefined);
+			const marks = store.read(bookmarks, undefined);
+			await ready(all);
+			await ready(marks);
+			const title = `${server.books.get(id)!.title}b`;
+			const writes: Promise<unknown>[] = [];
+			const sendEdit = async () => {
+				edit.hold();
+				writes.push(store.write(rename, { id, title }));
+				await edit.answered;
+			};
+			const sendBulk = async () => {
+				bulk.hold();
+				writes.push(store.write(starAll, { starred: true }));
+				await bulk.answered;
+			};
+			for (const send of when === 'before' ? [sendEdit, sendBulk] : [sendBulk, sendEdit])
+				await send();
+			server.log.length = 0;
+
+			// Whichever the server applied last, the edit's reply arrives first.
+			edit.release();
+			await quiet();
+			bulk.release();
+			await Promise.all(writes);
+			await quiet();
+			expect(titles(all)).toEqual(server.titles(library));
+			expect(titles(marks)).toEqual(server.titles(bookmarks));
+			expect(server.log).toEqual(asked);
+		},
+	);
+
+	it('keeps a removed record out of a view first read from its server render after the removal', async () => {
+		const server = libraryServer();
+		const rendered = createDataStore({ transport: server.transport });
+		await rendered.prefetch(library, undefined);
+		await rendered.prefetch(bookmarks, undefined);
+		const store = createDataStore({ transport: server.transport, seed: rendered.dehydrate() });
+		expect(titles(store.read(library, undefined))).toEqual(['Book 00', 'Book 01', 'Book 02']);
+		await store.write(remove, { id: 'b0' });
+		expect(titles(store.read(bookmarks, undefined))).toEqual(['Book 02', 'Book 04', 'Book 06']);
+	});
+
+	it("shows a record its own removal's reply still lists, and one added back later", async () => {
+		const server = libraryServer(2);
+		const archive = { ...remove, invalidates: ['archive'] };
+		const list = { ...library, tags: ['archive'] };
+		const store = createDataStore({
+			transport: async (request, signal) => {
+				const book = server.books.get('b0')!;
+				const reply = await server.transport(request, signal);
+				// This server keeps what it archives in the list.
+				if (request.kind !== 'write' || request.name !== archive.name) return reply;
+				const kept = { ...book, title: 'Archived' };
+				server.books.set('b0', kept);
+				return {
+					...reply,
+					refreshed: request.refresh!.map((item) => ({ ...item, value: [kept] })),
+				} as typeof reply;
+			},
+		});
+		const all = store.read(list, undefined);
+		await ready(all);
+		await store.write(archive, { id: 'b0' });
+		await vi.waitFor(() => expect(titles(all)).toEqual(['Archived']));
+
+		store.invalidate(['archive']);
+		await vi.waitFor(() => expect(titles(all)).toEqual(['Archived', 'Book 01']));
+	});
+
 	it('reloads a window once when edits leave it too few rows, then fills it', async () => {
 		const server = libraryServer(40);
 		const store = createDataStore({ transport: server.transport });
@@ -436,6 +764,19 @@ describe('octane/data views', () => {
 		server.release();
 		await starring;
 		expect(titles(marks)).toEqual(['Book 00', 'Book 01', 'Book 02']);
+	});
+
+	it('keeps earlier rows when a later page is empty, and clears them when the first page is empty', async () => {
+		const server = libraryServer(1);
+		const store = createDataStore({ transport: server.transport });
+		const first = store.read(library, undefined);
+		await store.prefetch(library, undefined);
+		await store.prefetch(library, { offset: 40 });
+		expect(titles(first)).toEqual(['Book 00']);
+
+		server.books.clear();
+		await first.refresh();
+		expect(titles(first)).toEqual([]);
 	});
 
 	it('shows an empty window past the end of the list, through edits', async () => {

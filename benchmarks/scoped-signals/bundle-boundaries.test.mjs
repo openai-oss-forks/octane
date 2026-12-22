@@ -838,7 +838,12 @@ test('scalar declarations select the bounded implementation only with a static p
 		['() => `value:${value()}`', '', true],
 		['() => value() ? 1 : 2', '', true],
 		['() => value() ? 1 : other()', '', false],
-		['() => value() + other()', '', false],
+		['() => value() + other()', '', true],
+		['() => { const n = value(); return n + 1; }', '', true],
+		['() => { const n = value(); if (n > 0) return n + 1; return 0; }', '', true],
+		['() => { if (value()) throw other(); return 1; }', '', false],
+		['() => ({ value: value() })', '', false],
+		['() => [value()]', '', false],
 		['() => String(value())', '', false],
 		['() => (value() as string)', '', false],
 		['async () => 1', '', false],
@@ -3628,8 +3633,12 @@ test('same-file root optimization proves complete lifetimes across bindings and 
 		);
 		const specialized =
 			imports.has(helper) ||
-			(helper === '__createVoidRoot' && imports.has('__createVoidRootDefaultOptions')) ||
-			(helper === '__hydrateVoidRoot' && imports.has('__hydrateVoidRootDefaultOptions'));
+			(helper === '__createVoidRoot' &&
+				(imports.has('__createVoidRootDefaultOptions') ||
+					imports.has('__createVoidRootPlainOptions'))) ||
+			(helper === '__hydrateVoidRoot' &&
+				(imports.has('__hydrateVoidRootDefaultOptions') ||
+					imports.has('__hydrateVoidRootPlainOptions')));
 		assert.equal(specialized, selected, source + JSON.stringify(options));
 		checked++;
 	};

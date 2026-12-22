@@ -38,17 +38,27 @@ function instantiate(source) {
 		class MaximumUpdateDepthError extends Error {}
 		let refAttachQueue = new CountedQueue();
 		let REF_CALLBACK_DEPTH = 0;
+		// Optional drivers stay uninstalled: no native reads, no React-hosted
+		// islands. NATIVE_READ_DRIVER is the name before the publications split.
 		let NATIVE_READ_DRIVER = null;
+		let NATIVE_READ_PUBLICATIONS = null;
+		let HOSTED_REF_DRIVER = null;
 		let activityRefState = null;
 		const log = [];
 		// Stand-in hosts carry compareDocumentPosition themselves.
 		function nodeProto(node) { return node; }
 		function blockSubtreeDisposed(block) { return block?.disposed === true; }
 		function findHiddenActivity() { return null; }
+		// The drain commits through commitRef, or attachRef before commitRef existed.
+		function commitRef(ref, el) { log.push(ref); }
 		function attachRef(ref, el) { log.push(ref); }
 		function findTryHandler() { return null; }
-		function reportCaughtError() { throw new Error('unexpected caught ref error'); }
-		function reportUncaughtError() { throw new Error('unexpected uncaught ref error'); }
+		function reportCaughtError(block, cause) {
+			throw new Error('unexpected caught ref error', { cause });
+		}
+		function reportUncaughtError(block, cause) {
+			throw new Error('unexpected uncaught ref error', { cause });
+		}
 		${code}
 		return { counts, log, enqueue(entries) { refAttachQueue.push(...entries); }, drain: ${refName} };
 	`)();

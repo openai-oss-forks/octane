@@ -82,6 +82,10 @@ const IMPURE_MESSAGES = new Map([
 		`Strong mode does not allow reading a reassigned module variable in a state updater or reducer. ${REPLAY} Read it in the event handler and pass the value in, or keep it in state.`,
 	],
 	[
+		'OCTANE_STRONG_RENDER_MODULE_STATE_WRITE',
+		`Strong mode does not allow writing a module-level variable in a state updater or reducer. ${REPLAY} Update module state in the event handler or an effect instead.`,
+	],
+	[
 		'OCTANE_STRONG_RENDER_REF_READ',
 		`Strong mode does not allow reading useRef.current in a state updater or reducer. ${REPLAY} Read the ref in the event handler and pass the value in.`,
 	],
@@ -116,7 +120,8 @@ const STALE_REDUCER_MESSAGE =
  *   callableValue: (node: any, scope: any) => any,
  *   staticPrimitiveValue: (node: any, scope: any) => any,
  *   ambientPropertyKey: (node: any, scope: any) => any,
- *   isGlobalObject: (node: any, scope: any) => boolean,
+ *   scheduler: (node: any, scope: any, memberKey?: any) => any,
+ *   argumentAt: (args: any[], position: number) => any,
  *   fetchFunction: (node: any, scope: any) => boolean,
  *   hookOf: (call: any) => string | null,
  * }} api
@@ -131,7 +136,8 @@ export function createStrongStatePolicy(api) {
 		callableValue,
 		staticPrimitiveValue,
 		ambientPropertyKey,
-		isGlobalObject,
+		scheduler,
+		argumentAt,
 		fetchFunction,
 		hookOf,
 	} = api;
@@ -149,15 +155,11 @@ export function createStrongStatePolicy(api) {
 
 	// Timers and promise continuations run after the current task. Other
 	// callbacks have an unknown invocation time and stay synchronous callbacks.
-	function isAsynchronousCall(callee, scope) {
+	function asynchronousCallbackCount(callee, scope) {
 		const node = unwrap(callee);
-		if (unshadowed(node, scope, TIMER_GLOBALS) !== null) return true;
-		if (node?.type !== 'MemberExpression') return false;
-		const key = ambientPropertyKey(node, scope);
-		return (
-			PROMISE_CONTINUATIONS.has(key) ||
-			(TIMER_GLOBALS.has(key) && isGlobalObject(node.object, scope))
-		);
+		const key = node?.type === 'MemberExpression' ? ambientPropertyKey(node, scope) : null;
+		if (PROMISE_CONTINUATIONS.has(key)) return key === 'then' ? 2 : 1;
+		return scheduler(node, scope, key) !== null ? 1 : 0;
 	}
 
 	// A signal setter belongs to no state, so only callers that accept it opt in.
@@ -207,12 +209,17 @@ export function createStrongStatePolicy(api) {
 	return {
 		/** Mark inline callbacks of a timer or promise continuation before they are visited. */
 		enterCall(node, callee, scope) {
-			if (!isAsynchronousCall(callee, scope)) return false;
-			for (const argument of node.arguments ?? []) {
+			const count = asynchronousCallbackCount(callee, scope);
+			if (count === 0) return null;
+			const callbacks = [];
+			for (let i = 0; i < count; i++) {
+				const argument = argumentAt(node.arguments, i);
+				if (argument === null) continue;
+				callbacks.push(argument);
 				const value = unwrap(argument);
 				if (FUNCTIONS.has(value?.type)) asynchronousCallbacks.add(value);
 			}
-			return true;
+			return callbacks;
 		},
 
 		isAsynchronousCallback(node) {
@@ -239,10 +246,10 @@ export function createStrongStatePolicy(api) {
 		},
 
 		/** Report provable side effects that the render checks do not cover. */
-		checkPureCall(callee, scope) {
+		checkPureCall(callee, scope, asynchronousCall) {
 			if (fetchFunction(callee, scope))
 				report(STRONG_IMPURE_UPDATER, unwrap(callee), FETCH_MESSAGE);
-			else if (isAsynchronousCall(callee, scope)) {
+			else if (asynchronousCall) {
 				report(STRONG_IMPURE_UPDATER, unwrap(callee), SCHEDULE_MESSAGE);
 			}
 		},

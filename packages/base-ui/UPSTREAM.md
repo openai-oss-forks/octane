@@ -60,8 +60,8 @@ they are distinct from executed test counts. Regenerate it with
 `node packages/base-ui/scripts/build-registration-crosswalk.mjs --source-checkout <Base-UI-git-checkout>`.
 
 The complete pristine and adapted runtime, Chromium, and type lanes pass.
-Chromium executes 8,726 pristine and 8,709 native tests; unit execution passes
-7,775 pristine and 7,758 native tests. All 98 same-fixture differential cases pass.
+Chromium executes 8,726 pristine and 8,708 native tests; unit execution passes
+7,775 pristine and 7,757 native tests. All 101 same-fixture differential cases pass.
 The reports account separately for every declared skip and todo. Native SSR,
 hydration, focus, keyboard, portal, and identity regressions also pass.
 
@@ -69,6 +69,18 @@ hydration, focus, keyboard, portal, and identity regressions also pass.
 
 - Host callbacks receive native DOM events; text edits use `onInput`.
 - Refs are ordinary props, including callback cleanup and composed refs.
+- `render` takes only a function. An element throws an error that names the function form,
+  because cloning it needs `isValidElement` and `cloneElement`, which Strong mode rejects.
+  `mergeProps(props, { ... })` gives a render function the element form's merge.
+- Toast's Title, Description, and Action render when their resolved content is renderable: their
+  `children`, or else the toast's `title`, `description`, or `actionProps.children`. Upstream
+  inspected the evaluated element's children with `isValidElement`, which Strong mode rejects, so
+  a `render` function that supplied its own children made an otherwise empty part render. It no
+  longer does.
+- Strong mode rejects state updates in effect setup and ref reads during render, so state that
+  upstream copied from a prop or a measurement in an effect is linked state, an Effect Event, a
+  store subscription, or a layout snapshot. The Collapsible panel keeps upstream's measuring layout
+  effect and publishes its results with `useTrackedLayoutSnapshot`.
 - Octane does not replay mount effects or render functions in Strict Mode.
 - React Server Components and the private Flight format are unsupported.
 - Object styles are preserved through Base UI composition; CSS text is rejected.
@@ -98,23 +110,22 @@ abandoned derived state live in `packages/base-ui/tests/react-controls/`.
 
 ## Strong declaration
 
-The package is becoming Strong in phases (octanejs/octane#3259). `package.json` lists the
-modules declared so far under `"octane": { "strong": [...] }`. Every declared module compiles
-under Strong in consumer builds. The list is import-closed: no declared module imports a
-non-Strong module of this package.
+The package is Strong (octanejs/octane#3259). `package.json` declares every module under
+`"octane": { "strong": [...] }`, so every module compiles under Strong in consumer builds. The
+list is import-closed: no declared module imports a non-Strong module of this package.
+`pnpm strong:closure:check` enforces this in CI.
 
-These modules, and every module that imports one of them, stay out of the declaration for now:
+The Collapsible panel, which the Accordion panel shares, measures between temporary style writes:
+its layout effect resets layout styles, reads the panel's size and animation type, and restores
+them. Render cannot read those results from refs under Strong, so a `useTrackedLayoutSnapshot`
+publishes them after every commit that can run the effect. The two motion-suppression flags,
+for a panel's first open and for a reveal by `Activity`, are linked state on `open`.
 
-| Module | Why it is not Strong yet |
-| --- | --- |
-| `src/internals/useRenderElement.tsrx` | It supports element-form `render`, which needs `isValidElement` and `cloneElement`. Function-form `render` replaces it in a later phase. |
-| `src/internals/useAnimationsFinished.ts` | Each finished callback commits on its own through `flushSync`, so a later callback observes the earlier one's update. The upstream test "commits each callback separately by default so later callbacks observe earlier updates" pins it. Strong has no synchronous commit: octanejs/octane#3268. |
-| `src/utils/popups/popupStoreUtils.ts` | Hover open changes commit through `flushSync`, and a nested preview card's synchronized close relies on that commit. The upstream test "parent popup closes as soon as the child popup closes" pins it. Strong has no synchronous commit: octanejs/octane#3268. |
-| `src/number-field/scrub-area/NumberFieldScrubArea.tsrx` | Pointer down commits the scrubbing state through `flushSync`, so the window `pointermove` listener is attached before the next event in the same script. The upstream test "calls onValueChange while scrubbing and onValueCommitted on pointerup" pins it. Strong has no synchronous commit: octanejs/octane#3268. |
-
-`src/utils/usePopupViewport.tsrx` and `src/floating-ui-react/hooks/useFloating.ts` also keep
-upstream's `useIsoLayoutEffect`. Each has an effect that must run after every commit, which has
-no Strong form apart from `null` dependencies.
+Every-commit effects have no Strong form, because Strong rejects `null` dependencies. The two
+upstream effects of that kind are replaced. `useFloating` wrote its context into the floating tree
+after every commit; the tree now keeps each node's context by id. `usePopupViewport` copied its
+content DOM after every commit; it now copies the outgoing content when the store's trigger
+changes.
 
 ## Export surface
 

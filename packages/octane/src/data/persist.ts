@@ -29,6 +29,7 @@
  *   mounted component is showing are never purged.
  */
 import * as devalue from 'devalue';
+import { onDataEvent, notify, type DataStorageEvent } from './observers.js';
 import { clearHostTimeout, hostDateNow, postHostTask, setHostTimeout } from '../host-task.js';
 import { decode, jsonExact } from './codec.js';
 import type { Read, StandardSchema, Write } from './contracts.js';
@@ -191,7 +192,9 @@ export type Saving = {
 	readonly read: PersistedRead;
 	/**
 	 * When the shared owner's request that read the value started, in a tab
-	 * that shares one. The owner keeps the value of the newest.
+	 * that shares one. The owner keeps the value of the newest, and none older
+	 * than an erase, against which it dates a value no request read by
+	 * `stored.savedAt`.
 	 */
 	readonly requestedAt?: number | undefined;
 };
@@ -199,8 +202,8 @@ export type Saving = {
 export interface Persistence {
 	/** The saved value for `key`, unless it was saved for another shape of `read`. */
 	restore(key: string, read: PersistedRead): Promise<(Stored & { revision: string }) | undefined>;
-	/** Save `key` in the next host task; `collect` reads its value then, and `null` deletes it. */
-	mark(key: string): void;
+	/** Save a collected value, or collect it in the next host task. Null deletes it. */
+	mark(key: string, saving?: Saving | null): void;
 	/** Collect `key`'s marked value now, before its read is evicted, so it is saved, not deleted. */
 	release(key: string): void;
 	/** Drop a saved value that failed validation or expired. */
@@ -215,7 +218,7 @@ export interface Persistence {
 	 */
 	recover(): Promise<Array<Journaled & { order: [number, number]; input?: unknown }>>;
 	/** Values saved before now that hold one of these tags are restored stale. */
-	invalidated(tags: readonly (string | null)[]): void;
+	invalidated(tags: readonly (string | null)[], at?: number): void;
 	/** The cursor a feed last saved, by its key; null when there is none. */
 	cursor(key: string): Promise<string | null>;
 	/** Save a feed's cursor, after every value already marked to save. */
@@ -433,7 +436,7 @@ export function createPersistence(
 	 * Changed values collected on the host task after they changed, as they were before the
 	 * quiet window, while they wait for it: a read evicted in the meantime is saved, not removed.
 	 */
-	const collected = new Map<string, Saving | null | undefined>();
+	const collected = new SaveQueue();
 	let collecting = false;
 	const delay = Math.max(0, options.delay ?? 50);
 	let writing: Promise<void> = Promise.resolve();
@@ -522,7 +525,7 @@ export function createPersistence(
 			postHostTask(() => {
 				collecting = false;
 				if (cleared || closing) return;
-				for (const key of dirty) collected.set(key, collect(key));
+				for (const key of dirty) collected.collect(key, collect(key));
 				dirty.clear();
 			});
 		}
@@ -575,7 +578,7 @@ export function createPersistence(
 		// A key marked again since it was collected is collected afresh: its value is newer.
 		// Disposal can end the source store while a prior key is encrypting.
 		const saves = keys.map((key) =>
-			closing?.has(key) ? closing.get(key) : dirty.has(key) ? collect(key) : collected.get(key),
+			closing?.has(key) ? closing.get(key) : dirty.has(key) ? collect(key) : collected.value(key),
 		);
 		collected.clear();
 		dirty.clear();
@@ -726,12 +729,13 @@ export function createPersistence(
 				return undefined;
 			}
 		},
-		mark(key) {
-			dirty.add(key);
+		mark(key, saving) {
+			if (saving === undefined) dirty.add(key);
+			else collected.collect(key, saving);
 			scheduleValues();
 		},
 		release(key) {
-			if (dirty.delete(key)) collected.set(key, collect(key));
+			if (dirty.delete(key)) collected.collect(key, collect(key));
 		},
 		discard(key, revision) {
 			void ready.then(async () => {
@@ -806,7 +810,8 @@ export function createPersistence(
 			writing = forgetting.catch(() => {});
 			return forgetting;
 		},
-		invalidated(tags) {
+		invalidated(tags, at) {
+			collected.invalidate(tags, at);
 			void ready.then(() => {
 				if (cleared) return;
 				// A later invalidation must outrank earlier saves, even in the same millisecond.
@@ -830,7 +835,7 @@ export function createPersistence(
 				stop();
 				return writing;
 			}
-			closing ??= new Map([...collected, ...[...dirty].map((key) => [key, collect(key)] as const)]);
+			closing ??= new Map([...dirty].map((key) => [key, collect(key)] as const));
 			const finishing = writing.then(() => flush(false)).finally(stop);
 			writing = finishing.catch(() => {});
 			return finishing;
@@ -851,6 +856,60 @@ export function createPersistence(
 			return clearing;
 		},
 	};
+}
+
+/** Without a request date, a wall-clock tie is ambiguous, as it is for an erase. */
+export function saveTime(saving: Saving): number {
+	return saving.requestedAt ?? saving.stored.savedAt;
+}
+
+type SaveMark = { order: number; at: number; earlier: SaveMark | undefined };
+
+/** Check a snapshot against changes since collection without visiting other queued reads. */
+export class SaveQueue extends Map<string, { saving: Saving | null | undefined; order: number }> {
+	private order = 0;
+	private readonly marks = new Map<string | null, SaveMark>();
+
+	collect(key: string, saving: Saving | null | undefined): void {
+		this.set(key, { saving, order: this.order });
+	}
+
+	invalidate(tags: readonly (string | null)[], at = Infinity): void {
+		if (!this.size) return;
+		const order = ++this.order;
+		for (const tag of tags) {
+			// A delayed event can have an earlier cutoff than a mark already in this batch.
+			let earlier = this.marks.get(tag);
+			while (earlier && earlier.at <= at) earlier = earlier.earlier;
+			this.marks.set(tag, { order, at, earlier });
+		}
+	}
+
+	value(key: string): Saving | null | undefined {
+		const { saving, order } = this.get(key)!;
+		if (!saving || saving.stored.stale || order === this.order) return saving;
+		const at = saveTime(saving);
+		const marked = (tag: string | null) => {
+			for (let mark = this.marks.get(tag); mark && mark.order > order; mark = mark.earlier) {
+				if (mark.at >= at) return true;
+			}
+			return false;
+		};
+		return marked(null) || saving.stored.tags.some(marked)
+			? { ...saving, stored: { ...saving.stored, stale: true } }
+			: saving;
+	}
+
+	override delete(key: string): boolean {
+		const deleted = super.delete(key);
+		if (deleted && !this.size) this.marks.clear();
+		return deleted;
+	}
+
+	override clear(): void {
+		super.clear();
+		this.marks.clear();
+	}
 }
 
 const expired = (meta: StoredMeta, now: number) => meta.expiresAt !== null && meta.expiresAt <= now;
@@ -897,7 +956,14 @@ export const done = (transaction: IDBTransaction) =>
  * A storage adapter over IndexedDB: one database, with metadata and values in
  * separate stores so the index loads without reading any value.
  */
-export function indexedDBStorage(options: { name?: string } = {}): PersistentStorage {
+export function indexedDBStorage(
+	options: {
+		name?: string;
+		/** @internal */
+		readonly [onDataEvent]?: ((event: DataStorageEvent) => void) | undefined;
+	} = {},
+): PersistentStorage {
+	const observe = options[onDataEvent];
 	let database: Promise<IDBDatabase> | undefined;
 	const open = () =>
 		(database ??= (() => {
@@ -912,27 +978,51 @@ export function indexedDBStorage(options: { name?: string } = {}): PersistentSto
 	const range = (partition: string) => IDBKeyRange.bound([partition], [partition, []]);
 	return {
 		async index(partition) {
-			const db = await open();
-			return request(db.transaction('meta').objectStore('meta').getAll(range(partition)));
+			try {
+				const db = await open();
+				const result = request(db.transaction('meta').objectStore('meta').getAll(range(partition)));
+				if (!observe) return result;
+				return await result;
+			} catch (error) {
+				if (observe) notify(observe, 'storage_index_failed');
+				throw error;
+			}
 		},
 		async get(partition, key) {
-			const db = await open();
-			return request(db.transaction('value').objectStore('value').get([partition, key]));
+			try {
+				const db = await open();
+				const result = request(db.transaction('value').objectStore('value').get([partition, key]));
+				if (!observe) return result;
+				const value = await result;
+				notify(observe, value === undefined ? 'storage_get_empty' : 'storage_get_found');
+				return value;
+			} catch (error) {
+				if (observe) notify(observe, 'storage_get_failed');
+				throw error;
+			}
 		},
 		async commit(partition, put, remove) {
-			const db = await open();
-			const transaction = db.transaction(['meta', 'value'], 'readwrite');
-			const meta = transaction.objectStore('meta');
-			const value = transaction.objectStore('value');
-			for (const item of put) {
-				meta.put(item.meta, [partition, item.meta.key]);
-				if (item.value !== undefined) value.put(item.value, [partition, item.meta.key]);
+			try {
+				const db = await open();
+				const transaction = db.transaction(['meta', 'value'], 'readwrite');
+				const meta = transaction.objectStore('meta');
+				const value = transaction.objectStore('value');
+				for (const item of put) {
+					meta.put(item.meta, [partition, item.meta.key]);
+					if (item.value !== undefined) value.put(item.value, [partition, item.meta.key]);
+				}
+				for (const key of remove) {
+					meta.delete([partition, key]);
+					value.delete([partition, key]);
+				}
+				const result = done(transaction);
+				if (!observe) return result;
+				await result;
+				notify(observe, 'storage_commit_succeeded');
+			} catch (error) {
+				if (observe) notify(observe, 'storage_commit_failed');
+				throw error;
 			}
-			for (const key of remove) {
-				meta.delete([partition, key]);
-				value.delete([partition, key]);
-			}
-			return done(transaction);
 		},
 		async clear(partition) {
 			const db = await open();

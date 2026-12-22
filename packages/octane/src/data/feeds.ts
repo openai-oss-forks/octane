@@ -17,16 +17,34 @@
 import { clearHostTimeout, setHostTimeout } from '../host-task.js';
 import { parse, type Entity, type Feed, type FeedChange, type FeedFrame } from './contracts.js';
 import {
+	arrivingFrame,
+	frameDeliveries,
+	inspection,
+	registerFeed,
+	type DataLinks,
+} from './inspection.js';
+import type { FeedStatus } from './inspect-store.js';
+import {
+	confirmedRefresh,
 	DataRetiredError,
 	entryKey,
+	frameTime,
 	internals,
 	ownerValidated,
+	pendingRefresh,
+	publicationChanges,
+	recordKey,
+	requestTimes,
 	rewrite,
+	sameWireValue,
 	seedCursorKey,
 	selections,
 	type DataStore,
 	type Entry,
 } from './store.js';
+import { frameArrival, pulledFrames } from './transport.js';
+
+declare const process: { env: { NODE_ENV?: string } };
 
 export interface FeedSnapshot {
 	/**
@@ -53,7 +71,21 @@ const MAX_DELAY = 30_000;
 const CONNECTING: FeedSnapshot = { status: 'connecting', error: undefined };
 const LIVE: FeedSnapshot = { status: 'live', error: undefined };
 
-const handles = new WeakMap<DataStore, Map<string, FeedHandle>>();
+type StoreFeed = FeedHandle & {
+	readonly refreshOnReconnect: boolean;
+	gap(resumed: boolean, frame?: FeedFrame, links?: DataLinks): void;
+};
+const handles = new WeakMap<DataStore, Map<string, StoreFeed>>();
+
+type FrameOrder = { through: number | null; at: number | undefined; ordinal: number | undefined };
+
+/** @internal When the owner received the frame and the last request it had seen. */
+export const frameOrders = new WeakMap<FeedFrame, FrameOrder>();
+
+/** The replica can detect a reconnect and receive gaps before the first frame. */
+export function replicaFeed(store: DataStore, key: string): StoreFeed | undefined {
+	return handles.get(store)?.get(key);
+}
 
 /**
  * Listen to `feed` with `params` through the store's `listen` option. Equal
@@ -71,14 +103,91 @@ export function listen<P, E>(store: DataStore, feed: Feed<P, E>, params: P): Fee
 	return handle;
 }
 
-function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: string): FeedHandle {
+function observe(
+	store: DataStore,
+	feed: Feed<any, any>,
+	key: string,
+	params: unknown,
+	observers: Set<() => void>,
+	cursor: string | null,
+	status: FeedStatus,
+	frame?: FeedFrame,
+	error?: unknown,
+	signal?: AbortSignal,
+	gap?: DataLinks,
+): DataLinks | undefined {
+	let reported: string | undefined;
+	let delivery: DataLinks | undefined;
+	if (status === 'frame' && signal && frame) {
+		reported = arrivingFrame(signal, frame);
+		delivery = frameDeliveries.get(signal);
+		frameDeliveries.delete(signal);
+	}
+	const s = inspection(store);
+	// Already observed IDs still belong to this arrival if a new listener
+	// attaches during validation. Do not create IDs for unobserved work.
+	if (!s) return delivery ?? (reported ? { frameId: reported } : undefined);
+	const feedId = s.id(observers);
+	if ((status === 'connect' || status === 'reconnect') && signal) s.link(signal, { feedId }, true);
+	if (status === 'frame' && frame && signal) {
+		// Each feed validates one arrival at a time, independently of other feeds.
+		s.link(
+			observers,
+			{
+				...delivery,
+				feedId: delivery?.feedId ?? feedId,
+				frameId: delivery?.frameId ?? reported ?? s.nextId(),
+			},
+			true,
+		);
+	}
+	const links =
+		status === 'gap'
+			? { ...gap, feedId: gap?.feedId ?? feedId }
+			: frame
+				? s.links(observers)
+				: undefined;
+	s.emit({
+		feedId,
+		...links,
+		type: 'feed',
+		key,
+		name: feed.name,
+		input: params,
+		references: observers.size,
+		cursor,
+		status,
+		frame,
+		error,
+	});
+	// A feed ID assigned by this store is local to this session. Only an
+	// owner's feed ID travels with the delivery across a restart.
+	return links?.feedId === feedId ? { ...links, feedId: undefined } : links;
+}
+
+// A tool may restart while an event is being validated. Preserve only the
+// IDs of this arrival, never its original session or a prior frame.
+function resumeArrival(store: DataStore, observers: object, links: DataLinks | undefined): void {
+	const s = inspection(store);
+	if (s && !s.links(observers).feedId)
+		s.link(observers, { ...links, feedId: links?.feedId ?? s.id(observers) }, true);
+}
+
+// Deferred work keeps only the IDs, not the frame or its data.
+function link(store: DataStore, target: object, source: object): void {
+	const s = inspection(store);
+	s?.link(target, s.links(source));
+}
+
+function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: string): StoreFeed {
 	const source = internals.get(store)!;
 	const observers = new Set<() => void>();
 	const seen = new Set<string>();
 	let snapshot = CONNECTING;
 	let cursor = params === undefined ? (source.seeded.get(seedCursorKey(feed.name)) ?? null) : null;
-	/** Whether a connection has been live, so one that comes back without a cursor missed events. */
-	let wasLive = false;
+	/** After a live connection or a known gap, a cursorless reconnect must refresh. */
+	let refreshOnReconnect = false;
+	let retryGap: 'stale' | 'all' | null = null;
 	/** Only a subscribed run reconciles page and disk after storage is ready. */
 	let restored = false;
 	/** Aborts the current run, when the last observer leaves. */
@@ -87,16 +196,47 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 	function set(next: FeedSnapshot): void {
 		if (next === snapshot) return;
 		snapshot = next;
+		if (process.env.NODE_ENV !== 'production' && next.status !== 'connecting')
+			observe(store, feed, key, params, observers, cursor, next.status, undefined, next.error);
 		for (const notify of [...observers]) notify();
 	}
 
-	function missed(): void {
-		if (!store.retired) store.invalidate(feed.covers);
+	function missed(frame?: FeedFrame, links?: DataLinks): void {
+		if (store.retired) return;
+		let tags = feed.covers;
+		if (process.env.NODE_ENV !== 'production') {
+			// Both callbacks can restart inspection. Carry this arrival's IDs
+			// through the gap instead of looking them up in a new session.
+			const gap = observe(
+				store,
+				feed,
+				key,
+				params,
+				observers,
+				cursor,
+				'gap',
+				frame,
+				undefined,
+				undefined,
+				links,
+			);
+			const s = inspection(store);
+			// The feed contract can reuse these tags. Only this call belongs to this gap.
+			if (s) {
+				tags = [...tags];
+				s.link(tags, { ...gap, feedId: gap?.feedId ?? s.id(observers) });
+			}
+		}
+		store.invalidate(tags);
 	}
 
-	async function apply(frame: FeedFrame, signal: AbortSignal): Promise<void> {
+	async function apply(
+		frame: FeedFrame,
+		signal: AbortSignal,
+		receivedAt: number,
+		links?: DataLinks,
+	): Promise<void> {
 		if (signal.aborted) return;
-		if (frame.gap) missed();
 		if ('event' in frame && !(frame.id !== undefined && seen.has(frame.id))) {
 			try {
 				const event = ownerValidated(frame)
@@ -106,11 +246,24 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 				const changes = feed.changes(event, params);
 				// The connection signal also aborts synchronously when the store retires.
 				if (signal.aborted) return;
-				receive(store, Array.isArray(changes) ? changes : [changes as never]);
-			} catch {
+				if (process.env.NODE_ENV !== 'production') resumeArrival(store, observers, links);
+				applyChanges(
+					store,
+					Array.isArray(changes) ? changes : [changes as never],
+					receivedAt,
+					frame,
+					requestTimes.get(frame),
+					pulledFrames.has(frame),
+					observers,
+				);
+			} catch (error) {
 				if (signal.aborted) return;
 				// An event the store cannot read or apply is one it missed.
-				missed();
+				if (process.env.NODE_ENV !== 'production') {
+					resumeArrival(store, observers, links);
+					observe(store, feed, key, params, observers, cursor, 'failed', frame, error);
+				}
+				missed(frame, links);
 			}
 			if (signal.aborted) return;
 			if (frame.id !== undefined) {
@@ -128,6 +281,8 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 	async function run(stop: AbortSignal): Promise<void> {
 		const connect = source.listen!;
 		const signal = AbortSignal.any([stop, source.retired]);
+		if (process.env.NODE_ENV !== 'production') registerFeed(store, signal, observers);
+		const arrival = frameArrival(signal, source.sequence);
 		if (!restored && source.persisted) {
 			const saved = await source.persisted.cursor(key);
 			if (signal.aborted) return;
@@ -140,20 +295,93 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 			cursor ??= saved;
 		}
 		let failures = 0;
+		let reconnecting = false;
 		while (!signal.aborted) {
+			// Without a cursor, an earlier attempt's refresh cannot cover the time offline.
+			if (cursor === null) retryGap = null;
 			let live = false;
 			let error: unknown;
 			try {
+				if (process.env.NODE_ENV !== 'production') {
+					observe(
+						store,
+						feed,
+						key,
+						params,
+						observers,
+						cursor,
+						reconnecting ? 'reconnect' : 'connect',
+						undefined,
+						undefined,
+						signal,
+					);
+					reconnecting = true;
+					if (signal.aborted) return;
+				}
 				for await (const frame of connect({ name: feed.name, params, cursor }, signal)) {
 					if (signal.aborted) break;
+					// Becoming live can itself notify an observer that calls refresh().
+					const receivedAt = arrival(frame);
+					const links =
+						process.env.NODE_ENV !== 'production'
+							? observe(
+									store,
+									feed,
+									key,
+									params,
+									observers,
+									cursor,
+									'frame',
+									frame,
+									undefined,
+									signal,
+								)
+							: undefined;
+					let gap = frame.gap;
 					if (!live) {
 						live = true;
 						failures = 0;
-						if (wasLive && cursor === null) missed();
-						wasLive = true;
+						if (!gap && retryGap) {
+							if (retryGap === 'all') {
+								// A read refreshed before opening may already have left memory.
+								source.persisted?.invalidated(feed.covers);
+								source.invalidateSeeds(feed.covers);
+							}
+							const reload = new Set<Entry>();
+							if (process.env.NODE_ENV !== 'production') link(store, reload, observers);
+							for (const entry of source.entries.values()) {
+								const { inflight, attempt } = entry;
+								if (retryGap === 'stale' && (inflight || !entry.stale)) continue;
+								if (!feed.covers.some((tag) => entry.tags.includes(tag) || entry.names.has(tag)))
+									continue;
+								if (!inflight) reload.add(entry);
+								else {
+									// Without replay, even a pending refresh can predate the opening.
+									// The store still needs the reload if the last feed observer leaves.
+									const retry = () => {
+										if (!store.retired && entry.attempt === attempt) {
+											const again = new Set([entry]);
+											if (process.env.NODE_ENV !== 'production') link(store, again, retry);
+											source.finish(again, [], new Set());
+										}
+									};
+									if (process.env.NODE_ENV !== 'production') link(store, retry, observers);
+									void inflight.then(retry, retry);
+								}
+							}
+							if (reload.size) source.finish(reload, [], new Set());
+						} else if ((refreshOnReconnect && cursor === null) || (retryGap && gap)) {
+							// Catch changes since the early refresh before the last observer can leave on LIVE.
+							missed(frame, links);
+							gap = false;
+						}
+						if (signal.aborted) break;
+						retryGap = null;
+						refreshOnReconnect = true;
 						set(LIVE);
 					}
-					await apply(frame, signal);
+					if (gap && !signal.aborted) missed(frame, links);
+					await apply(frame, signal, receivedAt, links);
 				}
 			} catch (cause) {
 				error = cause;
@@ -177,18 +405,32 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
 	}
 
 	return {
+		get refreshOnReconnect() {
+			return refreshOnReconnect;
+		},
+		gap(resumed, frame, links) {
+			refreshOnReconnect = true;
+			// A cursor on the first frame can be a new position, not a resume.
+			retryGap = resumed ? 'stale' : 'all';
+			missed(frame, links);
+		},
 		getSnapshot: () => snapshot,
 		subscribe(notify) {
 			// A server render reads the snapshot and never subscribes, so only a browser needs `listen`.
 			if (!source.listen)
 				throw new Error('octane/data: listening to a feed needs a store with `listen`');
 			observers.add(notify);
+			if (process.env.NODE_ENV !== 'production')
+				observe(store, feed, key, params, observers, cursor, 'subscribe');
 			if (!running && !store.retired) {
 				running = new AbortController();
 				void run(running.signal);
 			}
 			return () => {
-				if (!observers.delete(notify) || observers.size > 0) return;
+				if (!observers.delete(notify)) return;
+				if (process.env.NODE_ENV !== 'production')
+					observe(store, feed, key, params, observers, cursor, 'unsubscribe');
+				if (observers.size > 0) return;
 				running?.abort();
 				running = null;
 				snapshot = CONNECTING;
@@ -206,14 +448,59 @@ function createFeed<P, E>(store: DataStore, feed: Feed<P, E>, params: P, key: st
  * not validated, so pass only what a schema has already checked.
  */
 export function receive(store: DataStore, changes: readonly FeedChange[]): void {
+	applyChanges(store, changes, Infinity);
+}
+
+function predatesRefresh(
+	receivedAt: number,
+	frame: FrameOrder | undefined,
+	entry: Entry,
+	order = confirmedRefresh(entry),
+): boolean | undefined {
+	const through = frame ? frame.through : Infinity;
+	if (!order) return false;
+	if (order.start > receivedAt) return true;
+	// With no dispatched request, compare the publication and the owner's
+	// receipt of the frame. A clock tie cannot prove the frame is newer.
+	if (order.id === Infinity) {
+		if (frame?.at !== undefined && order.publishedAt !== undefined)
+			return (
+				frame.at < order.publishedAt || (frame.at === order.publishedAt && !!pendingRefresh(entry))
+			);
+		return !!frame && order === entry.refresh && !!pendingRefresh(entry);
+	}
+	if (through !== null) return through < order.id;
+}
+
+// A failed load may apply this frame later. Capture only its ordering metadata.
+function frameOrder(receivedAt: number, frame?: FrameOrder) {
+	return (entry: Entry) => predatesRefresh(receivedAt, frame, entry) ?? true;
+}
+
+// Preserve feed provenance even without a pending refresh to compare against.
+// This shared predicate needs no per-event allocation.
+const currentFrame = () => false;
+
+function applyChanges(
+	store: DataStore,
+	changes: readonly FeedChange[],
+	receivedAt: number,
+	source?: FeedFrame,
+	after?: number,
+	pulled = false,
+	observers?: object,
+): void {
 	if (store.retired) throw new DataRetiredError();
 	const {
 		entries,
 		inflight,
 		holding,
+		selectionKeys,
 		persisted,
+		invalidate,
 		invalidateSeeds,
 		discardSeed,
+		sequence,
 		viewed,
 		record,
 		rebase,
@@ -221,8 +508,81 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 	} = internals.get(store)!;
 	const reload = new Set<Entry>();
 	const changed: Entry[] = [];
+	let deferred: Set<Entry> | undefined;
 	const names = new Set<string>();
 	const tags: string[] = [];
+	const frame = source && frameOrders.get(source);
+	if (process.env.NODE_ENV !== 'production') {
+		const s = inspection(store);
+		if (s && observers) {
+			const links = s.links(observers);
+			s.link(tags, links);
+			s.link(reload, links);
+		}
+	}
+	const through = frame ? frame.through : Infinity;
+	function fallbackFrame() {
+		return { receivedAt, through: frame?.through ?? null, ordinal: frame?.ordinal, editOrdinal: 0 };
+	}
+
+	function pulledDuring(order: Entry['refresh'] | undefined): boolean {
+		// Owner validation can delay delivery. On a clock tie, rely on the
+		// owner request ID and the order observed by the replica.
+		return (
+			pulled &&
+			!!order &&
+			(receivedAt < order.finish ||
+				(through !== null && order.id !== Infinity && through < order.id) ||
+				(frame?.at !== undefined && order.finishedAt !== undefined && frame.at < order.finishedAt))
+		);
+	}
+
+	function earlier(saved: ReturnType<typeof fallbackFrame> | undefined): boolean {
+		if (!saved) return false;
+		// Keep the replica's boundary for an edited fallback only when
+		// the owner also saw the edit after this frame.
+		if (
+			receivedAt < saved.receivedAt &&
+			frame?.ordinal !== undefined &&
+			frame.ordinal < saved.editOrdinal
+		)
+			return true;
+		// Owner validation and replica validation can each reorder deliveries.
+		// Compare owner request boundaries first, then arrivals within one boundary.
+		if (through !== null && saved.through !== null && through !== saved.through)
+			return through < saved.through;
+		if (frame?.ordinal !== undefined && saved.ordinal !== undefined)
+			return frame.ordinal < saved.ordinal;
+		return receivedAt < saved.receivedAt;
+	}
+
+	function overtaken(entry: Entry, order = entry.refresh, key?: string): boolean {
+		const pending = pendingRefresh(entry);
+		const saved = pending?.order ?? entry.failedRefresh ?? entry.refresh;
+		if (earlier(saved?.fallbackFrame)) {
+			if (!key) return true;
+			// The shared index still describes the previous value. Only
+			// protect rows selected by the replacement if it may be adopted.
+			const fallback = pending?.fallback;
+			if (fallback) {
+				fallback.keys ??= new Set(selectionKeys(fallback.selected));
+				if (fallback.keys.has(key)) return true;
+			} else if (!entry.stale || entry.failedRefresh) return true;
+		}
+		if (!order) return false;
+		const older = predatesRefresh(receivedAt, frame, entry, order);
+		if (older !== undefined) return older;
+		// An older owner cannot order a frame against a refresh. Recheck only that read.
+		if (Math.max(order.start, order.finish) < entry.attempt) return false;
+		reload.add(entry);
+		// With no fetching observer there is no recheck. After the refresh finishes,
+		// show the update as stale so a later reader still checks it.
+		return (
+			entry.subscribers.size > entry.paused || !!pendingRefresh(entry) || receivedAt < order.finish
+		);
+	}
+	const newer = (entry: Entry, key?: string) => overtaken(entry, confirmedRefresh(entry), key);
+	let arrival: ((entry: Entry) => boolean) | undefined;
 	for (const change of changes) {
 		if ('invalidates' in change) {
 			tags.push(...change.invalidates);
@@ -238,7 +598,70 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 			const key = entryKey(change.read.name, change.input);
 			const entry = entries.get(key);
 			if (entry) {
-				rebase(entry, change.value, false, reload);
+				const older = overtaken(entry);
+				const pending = pendingRefresh(entry);
+				const order = pending?.order ?? entry.failedRefresh ?? entry.refresh;
+				// A server stream can queue events outside the listener. Even a
+				// frame pulled during the request may have arrived before it.
+				const uncertain = pulled && !older && pending;
+				if (pulledDuring((pending?.confirmed ?? entry.refresh)?.failedRecheck)) continue;
+				if (order && !older && pulledDuring(entry.refresh)) {
+					// Even a frame confirmed by the reply can supersede an earlier
+					// push that is still validating.
+					order.fallbackFrame = fallbackFrame();
+					if (!sameWireValue(entry.base, change.value)) reload.add(entry);
+					continue;
+				}
+				if (older || uncertain) {
+					// An earlier frame cannot answer a refresh. Keep the last valid
+					// value in case the live request fails after the cursor advances.
+					if (
+						pending &&
+						!pulledDuring(pending.confirmed) &&
+						(uncertain || (entry.baseSeq !== entry.attempt && !overtaken(entry, pending.confirmed)))
+					) {
+						const { value } = change;
+						if (uncertain && changes.length > 1) (deferred ??= new Set()).add(entry);
+						pending.fallback = {
+							value,
+							selected: selections(entry.read, value),
+							receivedAt,
+							seq: uncertain ? entry.attempt : Math.min(receivedAt, entry.attempt - 1),
+							newer: frameOrder(receivedAt, frame),
+						};
+						pending.order.fallbackFrame = fallbackFrame();
+						if (process.env.NODE_ENV !== 'production') link(store, pending.fallback, reload);
+					}
+					continue;
+				}
+				// A direct replacement has no owner reply date, just like publish().
+				if (receivedAt === Infinity && pending) entry.refresh!.publishedAt = frameTime();
+				if (inflight.size && receivedAt !== Infinity) arrival ??= frameOrder(receivedAt, frame);
+				const { error, failedRefresh } = entry;
+				const fallback =
+					error !== undefined &&
+					failedRefresh &&
+					(pulledDuring(failedRefresh) || predatesRefresh(receivedAt, frame, entry, failedRefresh));
+				rebase(
+					entry,
+					change.value,
+					false,
+					reload,
+					0,
+					undefined,
+					newer,
+					arrival ?? currentFrame,
+					undefined,
+					receivedAt,
+				);
+				// A pushed frame can replace the request directly or finish
+				// validating after it. Keep its receipt in both cases.
+				const saved = entry.failedRefresh ?? pending?.order ?? entry.refresh;
+				if (saved && receivedAt !== Infinity) saved.fallbackFrame = fallbackFrame();
+				if (fallback) {
+					entry.error = error;
+					entry.stale = true;
+				}
 				changed.push(entry);
 			} else {
 				discardSeed(key);
@@ -250,30 +673,91 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 		const entity = 'put' in change ? change.put : change.remove;
 		const id = 'put' in change ? entity.id(change.value) : change.id;
 		names.add(entity.name);
-		if (viewed(entity, id, value ?? undefined)) record(entity, id, value, reload);
+		const held = holding(entity, id);
+		if (viewed(entity, id, value ?? undefined)) {
+			// A refresh may still return an empty join after this frame enters the table.
+			if (inflight.size && receivedAt !== Infinity) arrival ??= frameOrder(receivedAt, frame);
+			// Editing another holder would publish the rejected record back into the table.
+			if (!record(entity, id, value, reload, newer, receivedAt, arrival ?? currentFrame)) continue;
+		}
 		// A load in flight may predate the change, whether or not its value will select the record.
-		for (const entry of inflight)
-			if (entry.read.entities && (!entry.hasBase || entry.names.has(entity.name)))
-				reload.add(entry);
-		for (const entry of holding(entity, id)) if (!entry.inflight) edit(entry, entity, id, value);
+		for (const entry of inflight) {
+			if (!entry.read.entities) continue;
+			const pending = pendingRefresh(entry);
+			if (
+				entry.hasBase &&
+				!entry.names.has(entity.name) &&
+				!pending?.fallback?.selected.some((item) => item.entity.name === entity.name)
+			) {
+				// A publication may select a type its cached value did not.
+				const work = entry.inflight;
+				if (
+					work &&
+					!entry.abort &&
+					work !== entry.storage &&
+					receivedAt >= entry.attempt &&
+					!overtaken(entry)
+				) {
+					let missed = publicationChanges.get(work);
+					if (!missed) publicationChanges.set(work, (missed = new Set()));
+					missed.add(entity.name);
+				}
+				continue;
+			}
+			const older = overtaken(entry);
+			if (!older) reload.add(entry);
+			// Later edits belong to the saved value if the refresh fails.
+			if (
+				pending &&
+				(pending.fallback || (older && entry.hasBase)) &&
+				entry.baseSeq !== entry.attempt &&
+				!overtaken(entry, pending.confirmed)
+			)
+				edit(entry, entity, id, value, pending);
+		}
+		for (const entry of held)
+			if (!entry.inflight && !overtaken(entry)) edit(entry, entity, id, value);
 	}
-	if (tags.length > 0) store.invalidate(tags);
+	// The live request checks deferred values. Edits and tags from the same
+	// frame must not cancel that request or its recheck.
+	if (deferred) for (const entry of deferred) reload.delete(entry);
+	if (tags.length > 0) invalidate(tags, after, through ?? 0, deferred);
 	// A saved value of these records that is not in memory, and so not saved again now, is restored stale.
 	if (names.size > 0) {
 		invalidateSeeds(names);
-		persisted?.invalidated([...names]);
+		persisted?.invalidated([...names], after);
 	}
-	finish(reload, changed, names);
+	finish(reload, changed, names, after);
 
 	/** Put or remove the record in a read the server ordered, which views do not cover. */
-	function edit(entry: Entry, entity: Entity<any>, id: string, value: unknown): void {
+	function edit(
+		entry: Entry,
+		entity: Entity<any>,
+		id: string,
+		value: unknown,
+		pending?: ReturnType<typeof pendingRefresh>,
+	): void {
+		// Only a load starts at its sequence. Two queued feed events may both
+		// arrive before the first edit gets a sequence, but apply in order.
+		const retained = entry.retained?.get(recordKey(entity, id));
+		if (
+			retained &&
+			retained.seq > receivedAt &&
+			(retained.origin === undefined || typeof retained.origin === 'number')
+		)
+			return;
+		const saved = pending?.fallback;
+		const base = saved ? saved.value : entry.base;
 		const replace = new Map<unknown, unknown>();
-		for (const { entity: selected, source } of selections(entry.read, entry.base)) {
+		for (const { entity: selected, source } of saved?.selected ?? selections(entry.read, base)) {
 			if (selected.name !== entity.name) continue;
 			if (!Array.isArray(source)) {
 				if (entity.id(source) !== id) continue;
 				// A single selected record has no shape for "absent", so the read reloads.
-				if (value === null) return void reload.add(entry);
+				if (value === null) {
+					if (!pending) reload.add(entry);
+					return;
+				}
 				replace.set(source, value);
 				continue;
 			}
@@ -285,7 +769,29 @@ export function receive(store: DataStore, changes: readonly FeedChange[]): void 
 			replace.set(source, next);
 		}
 		if (replace.size === 0) return;
-		rebase(entry, rewrite(entry.base, replace), true, reload);
+		const edited = rewrite(base, replace);
+		const receipt = (pending?.order ?? entry.failedRefresh)?.fallbackFrame;
+		if (receipt && frame?.ordinal !== undefined && receivedAt !== receipt.receivedAt)
+			receipt.editOrdinal = Math.max(receipt.editOrdinal, frame.ordinal);
+		if (pending) {
+			pending.fallback = {
+				value: edited,
+				selected: selections(entry.read, edited),
+				// A removed row was still covered by the original replacement.
+				keys:
+					saved?.keys ??
+					(value === null && saved ? new Set(selectionKeys(saved.selected)) : undefined),
+				edited: (saved?.edited ?? new Map<string, number>()).set(recordKey(entity, id), sequence()),
+				receivedAt: saved?.receivedAt,
+				seq: saved?.seq ?? entry.baseSeq,
+				newer: saved?.newer ?? frameOrder(receivedAt, frame),
+			};
+			if (process.env.NODE_ENV !== 'production') link(store, pending.fallback, reload);
+			return;
+		}
+		rebase(entry, edited, true, reload);
+		// A partial edit replaces only this projection, even if it reuses the original object.
+		entry.retained?.delete(recordKey(entity, id));
 		changed.push(entry);
 	}
 }

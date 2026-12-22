@@ -4,6 +4,7 @@
 
 import { getDeoptDesc, nodeAfterPortalRange, isHostBlock } from './deopt.js';
 import { hydrating } from '../hydration-flag.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
 import { __profileCount, ProfileCounter } from '../profiling.js';
 import type {
 	ComponentBody,
@@ -12,32 +13,45 @@ import type {
 	SuspenseRefEntry,
 	UncommittedRefAttaches,
 	ActivitySlot,
+	EffectSlot,
 } from './types.js';
 import {
-	EFFECT_HOOKS,
 	REF_ATTACH_DRIVER,
 	FRAGMENT_REF_TRAMPOLINE,
 	DEOPT_REF_DETACH,
 	activityRefState,
-	activityRefOwners,
+	ensureActivityRefState,
+	ensureActivityRefOwners,
 	retainActivityTracking,
 	releaseActivityTracking,
 	ROOT_RENDER_ROLLBACK,
+	TRANSITION_ROOT_DRIVER,
+	SLICE_ACTIVE,
+	SLICE_YIELDED,
+	ensureHydrationSlots,
+	RENDERER_REGION_OWNER_COUNT,
 } from './drivers.js';
-import { focusEntry } from '../focus-flag.js';
+import {
+	EFFECT_HOOKS,
+	FOR_SLOTS_USED,
+	CHILD_SLOTS_USED,
+	PORTAL_EVENTS_USED,
+	CATCH_ARM_ENABLED,
+} from '../capability-flags.js';
 import { renderBlock } from './signal-owners.js';
 import {
 	queueRefDetach,
 	blockSubtreeDisposed,
 	refAttachWasDiscarded,
 	type ActivityRefState,
-	attachRef,
+	commitRef,
 	type FragmentRefValue,
 	type FragmentInstance,
 } from './refs.js';
 import {
 	runEffectCleanupCallback,
 	journalRootProperty,
+	journalUndo,
 	activeFragments,
 	MaximumUpdateDepthError,
 	scheduleRender,
@@ -47,6 +61,7 @@ import {
 import { INSERTION, PASSIVE, discardSubtreeRefAttaches } from './effects.js';
 import { HIDDEN_REVEAL_ACTIONS, publishHiddenRevealActions, inInactiveSubtree } from './hooks.js';
 import { type TrackedThenable, resumeOnSettle } from './use.js';
+import { sliceUnwindLength } from './transitions.js';
 import { CURSOR } from './hydration.js';
 import {
 	blockRare,
@@ -114,6 +129,9 @@ export interface FragmentProps {
  */
 export const SUSPENSE_HIDDEN_MODE = 'octane-suspense-hidden';
 
+/** The host is disconnecting the settled child before publishing new props or context. */
+export const RETAINED_HIDDEN_MODE = 'octane-retained-hidden';
+
 /** Cold descriptor/dynamic-tag path; direct compiled Activities call activityBlock. */
 export function renderActivityDescriptor(props: any, scope: Scope): void {
 	const block = scope.block;
@@ -151,9 +169,9 @@ function findActivityRefOwners(block: Block): boolean {
 }
 
 export function registerActivityRef(block: Block, target: Element | FragmentInstance): void {
-	const refs = activityRefState!;
+	const refs = ensureActivityRefState();
 	if (refs.has(target)) return;
-	const owners = activityRefOwners!;
+	const owners = ensureActivityRefOwners();
 	let owned = owners.get(block);
 	if (owned === undefined) {
 		// A Block's logical parent is immutable. Cache both positive and negative
@@ -164,10 +182,22 @@ export function registerActivityRef(block: Block, target: Element | FragmentInst
 	if (owned) refs.set(target, { connected: null, hidden: false });
 }
 
-export function registerActivityInsertionEffect(block: Block): void {
+export function registerActivityInsertionEffect(block: Block, effect: EffectSlot): void {
+	let owners: ActivitySlot[] | null = null;
 	for (let current: Block | null = block; current !== null; current = current.parentBlock) {
 		const owner: ActivitySlot | undefined = current.rare?.activitySlot;
-		if (owner !== undefined && owner.block === current) owner.hasInsertionEffects = true;
+		if (owner !== undefined && owner.block === current) {
+			(owner.insertionEffects ??= new Set()).add(effect);
+			(owners ??= []).push(owner);
+		}
+	}
+	if (owners !== null) {
+		const retained = owners;
+		const remove = () => {
+			for (let i = 0; i < retained.length; i++) retained[i].insertionEffects!.delete(effect);
+		};
+		if (ROOT_RENDER_TRANSACTION !== null) journalUndo(remove);
+		(block.cleanups ??= []).push(remove);
 	}
 }
 
@@ -192,7 +222,9 @@ function hideActivityHostRange(block: Block, hidden: ActivityHiddenDom): void {
 	while (node !== null && node !== block.endMarker) {
 		// A foreign portal may target this same physical range. Its logical owner
 		// decides visibility; owned portal ranges are visited separately below.
-		const foreignEnd = (node as any).$$portalEnd as Node | undefined;
+		const foreignEnd = PORTAL_EVENTS_USED
+			? ((node as any).$$portalEnd as Node | undefined)
+			: undefined;
 		if (foreignEnd !== undefined) {
 			node = nodeAfterPortalRange(node, foreignEnd) as ChildNode | null;
 			continue;
@@ -241,7 +273,7 @@ function hideActivityRange(state: ActivitySlot): void {
 		(b.cleanups ??= []).push(() => releaseActivityRange(state, false));
 	}
 	hideActivityHostRange(b, hidden);
-	if (state.portals !== null) {
+	if (PORTAL_EVENTS_USED && state.portals !== null) {
 		for (const portal of state.portals) {
 			if (!portal.disposed) hideActivityHostRange(portal, hidden);
 		}
@@ -270,11 +302,12 @@ function hideActivityRange(state: ActivitySlot): void {
 	texts.clear();
 }
 
-export function rehideActivityAfterDescendantRender(state: ActivitySlot): void {
+export function rehideActivityAfterDescendantRender(state: ActivitySlot, immediate = false): void {
 	// The render's frontier inserts land at commit: hide the range after them.
-	const transaction = ROOT_RENDER_TRANSACTION;
-	if (transaction !== null) transaction.ops.push(rehideActivityRange, state);
-	else rehideActivityRange(state);
+	const transaction = immediate ? null : ROOT_RENDER_TRANSACTION;
+	if (transaction !== null) {
+		if (!transaction.aborted) (transaction.rehides ??= new Set()).add(state);
+	} else rehideActivityRange(state);
 }
 
 function rehideActivityRange(state: ActivitySlot): void {
@@ -308,11 +341,11 @@ function releaseActivityRange(state: ActivitySlot, restore: boolean): void {
 
 /** Reconnect current visible manifests, not stale attaches from hidden renders. */
 function queueCurrentActivityRefs(activity: ActivitySlot): void {
-	if (!REF_ATTACH_DRIVER || !activity.hasRefs) return;
+	if (!REF_ATTACH_DRIVER || !activity.hasRefs || activityRefState === null) return;
 	const block = activity.block!;
 	if (inInactiveSubtree(block)) return;
 	discardSubtreeRefAttaches(block);
-	const state = activityRefState!;
+	const state = activityRefState;
 	const refs: SuspenseRefEntry[] = [];
 	const seen = new Set<Element | FragmentInstance>();
 	collectVisibleSubtreeRefs(block, refs);
@@ -346,6 +379,7 @@ export function suspendHiddenActivity(
 }
 
 function setActivitySuspenseHandler(state: ActivitySlot, hidden: boolean): void {
+	if (!ROOT_SUSPENSE) return;
 	const block = state.block!;
 	if (hidden) {
 		state.suspend ??= (thenable) => suspendHiddenActivity(state, thenable);
@@ -375,15 +409,15 @@ function queueActivityDeactivation(state: ActivitySlot, block: Block, commitVers
 			// boundary after this Activity completed. Its outer Suspense
 			// deactivation already tore the effects down using the old committed
 			// Event body; retain the pending bit for the eventual Activity replay.
-			findSuspenseHiddenTry(block) !== null
+			(ROOT_SUSPENSE && findSuspenseHiddenTry(block) !== null)
 		) {
 			return;
 		}
 		// Event bodies were published before commit actions drain. Destroy while
 		// the DOM is still connected, then hide the preserved range.
-		deactivateScope(block, !state.keepPassive);
+		if (EFFECT_HOOKS) deactivateScope(block, !state.keepPassive);
 		if (blockSubtreeDisposed(block) || state.block !== block) return;
-		hideActivityRefs(state);
+		if (REF_ATTACH_DRIVER) hideActivityRefs(state);
 		if (blockSubtreeDisposed(block) || state.block !== block) return;
 		hideActivityRange(state);
 		state.deactivationPending = false;
@@ -414,7 +448,7 @@ function activityBlockImpl(
 		}
 	}
 	const keepPassive = mode === SUSPENSE_HIDDEN_MODE;
-	const wantHidden = keepPassive || mode === 'hidden';
+	const wantHidden = keepPassive || mode === 'hidden' || mode === RETAINED_HIDDEN_MODE;
 	if (wantHidden) ensureActivityVisibilityDriver();
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
@@ -424,7 +458,7 @@ function activityBlockImpl(
 		ROOT_RENDER_TRANSACTION !== null &&
 		parentBlock.createdStamp !== ROOT_RENDER_TRANSACTION.createdStamp
 	) {
-		const end = freshSlotEnd(parentBlock, domParent, anchor);
+		const end = freshSlotEnd(parentScope, slotKey, domParent, anchor);
 		if (end !== null) {
 			try {
 				activityBlockImpl(parentScope, slotKey, end.parentNode!, mode, body, end, env);
@@ -441,7 +475,9 @@ function activityBlockImpl(
 		// Hydration: visible Activities carry their server-rendered body inside one
 		// generic block range; hidden Activities carry the same EMPTY range because
 		// their body was intentionally skipped on the server. Adopt either shape.
-		const open = hydration?.resolveOpen(anchor ?? null, domParent) ?? null;
+		const open = hydration
+			? ensureHydrationSlots().resolveOpen(hydration, anchor ?? null, domParent)
+			: null;
 		if (open !== null) {
 			bStart = open;
 			bEnd = hydration!.close(open);
@@ -474,7 +510,7 @@ function activityBlockImpl(
 			pendingThenable: null,
 			suspend: null,
 			hasRefs: false,
-			hasInsertionEffects: false,
+			insertionEffects: null,
 			pendingInsertions: null,
 			hiddenDom: null,
 			portals: null,
@@ -494,7 +530,7 @@ function activityBlockImpl(
 			b.inactive = wantHidden;
 			state.hidden = wantHidden;
 			if (wantHidden) setActivitySuspenseHandler(state, true);
-			hydration.deferredActivities.push(() => {
+			(hydration.deferredActivities ??= []).push(() => {
 				if (b.disposed) return;
 				// The client tree builds off-document and lands between the adopted
 				// markers at commit, which hides it there.
@@ -508,7 +544,7 @@ function activityBlockImpl(
 				hydration.suspend(() => (state!.hidden ? renderHiddenActivity(state!) : renderBlock(b)));
 				if (state!.hidden) atCommit(hideActivityRange, state!);
 			});
-			hydration.parkPast(bEnd, parentScope);
+			ensureHydrationSlots().parkPast(hydration, bEnd, parentScope);
 			return;
 		}
 		if (wantHidden) {
@@ -517,14 +553,15 @@ function activityBlockImpl(
 			b.inactive = true;
 			state.hidden = true;
 			setActivitySuspenseHandler(state, true);
-			renderHiddenActivity(state);
-			// Adopted server hosts hide at commit, as the client tree above does.
-			if (adopted) atCommit(hideActivityRange, state);
-			else hideActivityRange(state);
+			if (!renderHiddenActivity(state, false, b, true)) {
+				// Adopted server hosts hide at commit, as the client tree above does.
+				if (adopted) atCommit(hideActivityRange, state);
+				else hideActivityRange(state);
+			}
 		} else {
 			renderBlock(b);
 		}
-		if (adopted) hydration!.parkPast(bEnd, parentScope);
+		if (hydrating && adopted) ensureHydrationSlots().parkPast(hydration!, bEnd, parentScope);
 		return;
 	}
 
@@ -556,7 +593,13 @@ function activityBlockImpl(
 			state.deactivationPending = true;
 			setActivitySuspenseHandler(state, true);
 			queueActivityDeactivation(state, b, commitVersion);
-			renderHiddenActivity(state);
+			if (
+				mode !== RETAINED_HIDDEN_MODE ||
+				state.pendingThenable !== null ||
+				state.pendingInsertions !== null
+			) {
+				renderHiddenActivity(state);
+			}
 		} else {
 			// hidden → hidden: prerender (no effects), then hide any new children.
 			// If a prior visible→hidden attempt has not committed yet, replace its
@@ -569,8 +612,15 @@ function activityBlockImpl(
 			if (state.deactivationPending) {
 				queueActivityDeactivation(state, b, commitVersion);
 			}
-			renderHiddenActivity(state);
-			rehideActivityAfterDescendantRender(state);
+			const opsBefore = transaction !== null ? transaction.ops.length : -1;
+			if (
+				!renderHiddenActivity(state, false, b, true) &&
+				(transaction === null ||
+					b.createdStamp === transaction.createdStamp ||
+					transaction.ops.length !== opsBefore)
+			) {
+				rehideActivityAfterDescendantRender(state);
+			}
 		}
 	} else {
 		if (state.hidden) {
@@ -586,9 +636,24 @@ function activityBlockImpl(
 			state.keepPassive = false;
 			state.deactivationPending = false;
 			setActivitySuspenseHandler(state, false);
+			const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
 			renderWithEffectReconnect(b, WIP_CAPTURE, state.pendingInsertions);
+			if (
+				TRANSITION_ROOT_DRIVER &&
+				unwindMark >= 0 &&
+				SLICE_YIELDED &&
+				sliceUnwindLength() > unwindMark
+			) {
+				TRANSITION_ROOT_DRIVER.defer(() => {
+					if (b.disposed || state.hidden) return;
+					state.pendingInsertions = null;
+					if (REF_ATTACH_DRIVER) queueCurrentActivityRefs(state);
+					publishHiddenRevealActions(state);
+				});
+				return;
+			}
 			state.pendingInsertions = null;
-			queueCurrentActivityRefs(state);
+			if (REF_ATTACH_DRIVER) queueCurrentActivityRefs(state);
 		} else {
 			// visible → visible: ordinary re-render in place.
 			renderBlock(b);
@@ -597,8 +662,7 @@ function activityBlockImpl(
 	}
 }
 
-export const activityBlock: typeof activityBlockImpl =
-	/* @__PURE__ */ focusEntry(activityBlockImpl);
+export const activityBlock: typeof activityBlockImpl = activityBlockImpl;
 
 /**
  * Enumerate the LIVE child scopes reachable from `scope` — component children plus
@@ -625,10 +689,10 @@ export function forEachSubtreeChild(
 			if (children !== null)
 				for (; c < children.length && children[c].at <= i; c++) visit(children[c].scope);
 			const val = slots[i];
-			if (val.__kind === 'forBlockSlot') {
+			if (FOR_SLOTS_USED && val.__kind === 'forBlockSlot') {
 				for (let b: Block | null = val.head; b !== null; b = b.nextSibling) visit(b);
 				if (val.emptyBlock) visit(val.emptyBlock);
-			} else if (val.__kind === 'childSlot') {
+			} else if (CHILD_SLOTS_USED && val.__kind === 'childSlot') {
 				if (val.block) visit(val.block);
 				if (val.forSlot) {
 					for (let b: Block | null = val.forSlot.head; b !== null; b = b.nextSibling) visit(b);
@@ -636,10 +700,11 @@ export function forEachSubtreeChild(
 				}
 				// Value-position portals keep their Block inside `portal`, not `block`.
 				// They remain logical descendants for Suspense effect/ref visibility.
-				if (val.portal?.block) visit(val.portal.block);
+				if (PORTAL_EVENTS_USED && val.portal?.block) visit(val.portal.block);
 			} else if (val.block) {
 				visit(val.block);
 				if (
+					ROOT_SUSPENSE &&
 					includeHiddenTry &&
 					val.__kind === 'trySlotSlot' &&
 					val.tryBlock &&
@@ -697,7 +762,8 @@ export function detachRegisteredSubtreeRefs(
 						el = bag[rm[j + 2]];
 						if (el == null) continue;
 						const spread = bag[rm[j + 1]];
-						ref = (spread?.[SIGNAL_HOST_PROP_SOURCES] === true ? spread.resolved : spread)?.ref;
+						ref = (spread?.[SIGNAL_HOST_PROP_SOURCES] !== undefined ? spread.resolved : spread)
+							?.ref;
 					} else {
 						// 'f' — <Fragment ref>: detach the FragmentInstance's current ref;
 						// reveal re-attaches the same instance.
@@ -709,7 +775,7 @@ export function detachRegisteredSubtreeRefs(
 					if (ref == null) continue;
 					out.push({ ref, el, scope: current });
 					if (shouldDetach && !refAttachWasDiscarded(uncommitted, el, ref)) {
-						attachRef(ref, null, el);
+						commitRef(ref, null, el);
 					}
 				}
 			}
@@ -724,7 +790,7 @@ export function detachRegisteredSubtreeRefs(
 				if (ref != null) {
 					out.push({ ref, el: s.el, scope: current });
 					if (shouldDetach && !refAttachWasDiscarded(uncommitted, s.el, ref)) {
-						attachRef(ref, null, s.el);
+						commitRef(ref, null, s.el);
 					}
 				}
 			}
@@ -771,7 +837,7 @@ export function detachDeoptTreeRefs(
 				// Suspense-hide: detach NOW (the caller re-attaches on reveal).
 				out.push({ ref, el: node as Element, scope: ownerScope! });
 				if (shouldDetach && !refAttachWasDiscarded(uncommitted, node as Element, ref)) {
-					attachRef(ref, null, node as Element);
+					commitRef(ref, null, node as Element);
 				}
 			} else {
 				// Teardown: DEFER the detach to commit (drainRefDetaches), before the
@@ -793,7 +859,9 @@ export function detachDeoptTreeRefs(
 				? null
 				: getFirstChild(node);
 		while (c !== null) {
-			const rangeEnd = (c as any).$$portalEnd as Node | undefined;
+			const rangeEnd = PORTAL_EVENTS_USED
+				? ((c as any).$$portalEnd as Node | undefined)
+				: undefined;
 			if (rangeEnd != null) {
 				c = nodeAfterPortalRange(c, rangeEnd);
 				continue;
@@ -860,7 +928,8 @@ export const deactivateScope = function deactivateScope(
 					runEffectCleanupCallback(cleanup, e.phase, scope);
 				} catch (err) {
 					if (err instanceof MaximumUpdateDepthError) throw err;
-					const handler = findTryHandler(scope.block);
+					const handler =
+						CATCH_ARM_ENABLED || RENDERER_REGION_OWNER_COUNT ? findTryHandler(scope.block) : null;
 					if (handler !== null) handler(err);
 					else console.error(err);
 				}
@@ -872,5 +941,13 @@ export const deactivateScope = function deactivateScope(
 			if (e.connectedFn !== null) e.disconnected = true;
 		}
 	}
-	forEachSubtreeChild(scope, (child) => deactivateScope(child, disconnectPassive));
+	forEachSubtreeChild(scope, disconnectPassive ? deactivateScopeAll : deactivateScopeLayout);
 };
+
+function deactivateScopeAll(scope: Scope): void {
+	deactivateScope(scope, true);
+}
+
+function deactivateScopeLayout(scope: Scope): void {
+	deactivateScope(scope, false);
+}

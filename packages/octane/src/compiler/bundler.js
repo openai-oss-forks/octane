@@ -18,7 +18,9 @@ import { parseModule } from '@tsrx/core';
 export { DOM_BINDING_COMPILER_ABI_VERSION } from './dom-bindings.js';
 import {
 	compile,
+	compileBlockExports,
 	compileForBundler,
+	compileWorkerChunk,
 	createJsxReturnBranchClassifier,
 	hasOnlyLowerableNullishExits,
 	isVoidJsxCodeBlockFunction,
@@ -40,6 +42,7 @@ import {
 	resolveRendererForFile,
 } from './renderers.js';
 import { findLeadingJsxImportSourcePragma } from './pragma.js';
+import { findPropSlotExports, reexportedContract } from './prop-slots.js';
 import { normalizeUniversalRuntime } from './universal-runtime.js';
 import { formatCompileDiagnostic } from './native-change-diagnostics.js';
 import {
@@ -71,9 +74,13 @@ export {
 	readCssModuleExports,
 	validateCssModuleConstants,
 } from './css-module-imports.js';
+export { reexportedContract };
 export { HYDRATE_QUERY_PARAM } from './hydrate-boundaries.js';
 export { DATA_WORKER_PATH } from '../data/worker-path.js';
+export { SHARED_WORKER_HOST_PATH, WORKER_HOST_PATH } from '../worker-path.js';
 export { createDataProgram, DATA_MANIFEST_MODULE, formatDataDiagnostic } from './data-contracts.js';
+export { ROUTE_FILES_DEFAULTS, routeTreeSource, writeRouteTree } from './router-files.js';
+export { createServerImportTypes } from './server-imports.js';
 export { DATA_CLIENT_MODULE, dataClientModule, dataClientWorker } from './data-client.js';
 import { stripDataImplementations } from './data-contracts.js';
 export { analyzeIslandsShell } from './islands-shell.js';
@@ -135,6 +142,42 @@ export function cleanModuleId(id) {
 	if (query !== -1) end = query;
 	if (hash !== -1 && hash < end) end = hash;
 	return id.slice(0, end);
+}
+
+const MODULE_BLOCK_REQUESTS = [
+	['server', 'server'],
+	['octane-worker', 'worker'],
+	['octane-worker-chunk', 'worker-chunk'],
+	['octane-worker-url', 'worker-url'],
+	['octane-shared-worker', 'sharedWorker'],
+	['octane-shared-worker-chunk', 'shared-worker-chunk'],
+	['octane-shared-worker-url', 'shared-worker-url'],
+];
+
+/**
+ * Which part of a `.tsrx`/`.tsx` file `id` requests, if only one of its
+ * blocks: `'server'` or `'worker'` for the exports of its `module server` or
+ * `module worker` block (`x.tsrx?server`, `x.tsrx?octane-worker`), which other
+ * modules import to call the block without loading the component;
+ * `'worker-chunk'` for the worker block's own code, which the worker imports;
+ * or `'worker-url'` for that code's URL, which the bundler plugin answers. A
+ * `module sharedWorker` block's are `'sharedWorker'`,
+ * `'shared-worker-chunk'` and `'shared-worker-url'`, under
+ * `?octane-shared-worker`.
+ */
+export function moduleBlockRequest(id) {
+	const file = cleanModuleId(id);
+	if (id[file.length] !== '?' || !/\.(?:tsrx|tsx)$/.test(file)) return null;
+	const hash = id.indexOf('#', file.length);
+	const query = new URLSearchParams(id.slice(file.length + 1, hash === -1 ? id.length : hash));
+	// A bare flag, as Vite reads `?raw`: `?server=1` is some other query.
+	for (const [flag, request] of MODULE_BLOCK_REQUESTS) if (query.get(flag) === '') return request;
+	return null;
+}
+
+/** Does `id` request only the `module server` exports of a `.tsrx`/`.tsx` file? */
+export function isServerExportsRequest(id) {
+	return moduleBlockRequest(id) === 'server';
 }
 
 function isPathInside(root, file) {
@@ -945,6 +988,35 @@ export function findDescriptorChildrenImports(source, id) {
 		}
 	}
 	return candidates;
+}
+
+/**
+ * How each component a module declares asks importers to compile the JSX inside
+ * it, by export name, and the re-exports a host follows to find the others.
+ */
+export function findComponentContracts(source, id) {
+	const contracts = new Map();
+	let ast;
+	try {
+		ast = parseModule(source, id);
+	} catch {
+		return { contracts, reexports: [] };
+	}
+	const { declared, extended } = findPropSlotExports(ast);
+	for (const [name, propSlots] of declared)
+		contracts.set(name, { descriptorChildren: false, propSlots });
+	for (const name of findDescriptorChildrenExports(ast, id))
+		contracts.set(name, { propSlots: contracts.get(name)?.propSlots, descriptorChildren: true });
+	return {
+		contracts,
+		reexports: [
+			...extended,
+			...findDescriptorChildrenImports(ast, id).filter(
+				({ exported }) =>
+					exported !== undefined && !extended.some((entry) => entry.exported === exported),
+			),
+		],
+	};
 }
 
 class OctaneBundlerCompiler {
@@ -1914,6 +1986,32 @@ class OctaneBundlerCompiler {
 		const passThrough = () => {
 			return targetRuntimeRequests(code, 'runtime-requests') ?? this._passThrough(code, collected);
 		};
+		const blockRequest = moduleBlockRequest(id);
+		if (blockRequest === 'worker-url' || blockRequest === 'shared-worker-url') {
+			throw new Error(`Octane \`?octane-${blockRequest}\` modules come from the bundler plugin.`);
+		}
+		if (blockRequest !== null) {
+			if (hydrateBoundaryPath !== null || bindingRequest !== null || islandRequest !== null) {
+				throw new Error(
+					'Octane `?server`, `?octane-worker` and `?octane-shared-worker` imports cannot be combined with other Octane queries.',
+				);
+			}
+			const out =
+				blockRequest === 'worker-chunk' || blockRequest === 'shared-worker-chunk'
+					? compileWorkerChunk(
+							code,
+							filename,
+							blockRequest === 'worker-chunk' ? 'worker' : 'sharedWorker',
+						)
+					: compileBlockExports(code, filename, environment, blockRequest);
+			const kind =
+				blockRequest === 'server'
+					? 'server-stubs'
+					: blockRequest === 'worker' || blockRequest === 'sharedWorker'
+						? 'worker-stubs'
+						: 'worker-chunk';
+			return { code: out.code, map: out.map, kind, ...finishMetadata(collected) };
+		}
 		// The browser's copy of a contract module keeps its contracts, never the functions serving them.
 		const dataClient = environment === 'client' ? stripDataImplementations(code, file) : null;
 		if (dataClient !== null)
@@ -2056,8 +2154,15 @@ class OctaneBundlerCompiler {
 				...(environment === 'client' && typeof options.isCompilerMemoImport === 'function'
 					? { isCompilerMemoImport: options.isCompilerMemoImport }
 					: null),
+				...(environment === 'client' &&
+				typeof options.compilerMemoImportRenderedProps === 'function'
+					? { compilerMemoImportRenderedProps: options.compilerMemoImportRenderedProps }
+					: null),
 				...(typeof options.isDescriptorChildrenImport === 'function'
 					? { isDescriptorChildrenImport: options.isDescriptorChildrenImport }
+					: null),
+				...(typeof options.propSlotsForImport === 'function'
+					? { propSlotsForImport: options.propSlotsForImport }
 					: null),
 				...(collectCssModuleConstants
 					? {
@@ -2106,6 +2211,9 @@ class OctaneBundlerCompiler {
 				...(out.compilerMemoExports === undefined
 					? null
 					: { compilerMemoExports: out.compilerMemoExports }),
+				...(out.compilerMemoRenderedProps === undefined
+					? null
+					: { compilerMemoRenderedProps: out.compilerMemoRenderedProps }),
 				...(out.liteComponentExports === undefined
 					? null
 					: { liteComponentExports: out.liteComponentExports }),

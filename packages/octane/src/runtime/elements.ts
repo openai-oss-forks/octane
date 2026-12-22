@@ -3,8 +3,13 @@
 // createElement, scoped elements and values, isValidElement, cloneElement,
 // Children, and the Fragment and Activity sentinels.
 
-import { enableDescriptorFormActions } from './host-props.js';
+import {
+	enableDescriptorFormActions,
+	enableFormControlAttrs,
+	enableOrderedInputProps,
+} from './host-props.js';
 import { hasOwnProp } from '../has-own.js';
+import { createLiteralTag } from '../dynamic-tags.js';
 import {
 	applyElementDefaultProps,
 	childElementKey,
@@ -31,13 +36,15 @@ import {
 import { componentSlot } from './component-slots.js';
 import { type FragmentProps, renderActivityDescriptor } from './activity.js';
 import { EMPTY_ARGS } from './events.js';
+import { HOST_BODY, enableHostDescriptors, installKeyedReconciler } from './drivers.js';
 import {
-	HOST_BODY,
 	ELEMENT_DESCRIPTORS,
-	enableHostDescriptors,
 	enableElementDescriptors,
-} from './drivers.js';
+	FRAGMENT_USED,
+	markFragmentUsed,
+} from '../capability-flags.js';
 import { ROOT_SUSPENSE } from '../rollback-flag.js';
+import { installFocusPreservation } from '../focus-flag.js';
 
 // The consumer's bundler substitutes the whole Node environment expression below,
 // so the source guard must stay written out literally. Declared module-locally — never
@@ -48,8 +55,17 @@ declare const process: { env: { NODE_ENV?: string } };
 // The VALUE stays the sentinel symbol (the compiler matches `Fragment` by
 // name and the runtime compares descriptor types by identity); the declared
 // TYPE is component-shaped so long-form `<Fragment key ref>` JSX type-checks —
-// which is the export's entire purpose (see above).
-export const Fragment = FRAGMENT_TAG as unknown as (props: FragmentProps) => unknown;
+// which is the export's entire purpose (see above). Importing public `Fragment`
+// arms `FRAGMENT_USED` so descriptor/dynamic-tag bundles that never import
+// `Fragment` drop `FragmentInstance` and its ref/activity helpers.
+function initializeFragmentSentinel(): symbol {
+	markFragmentUsed();
+	return FRAGMENT_TAG;
+}
+
+export const Fragment = /* @__PURE__ */ initializeFragmentSentinel() as unknown as (
+	props: FragmentProps,
+) => unknown;
 
 interface ActivityDescriptorDispatch {
 	type: symbol;
@@ -452,6 +468,15 @@ function scopedElementDescriptor<P>(
 	return finalizeElementDescriptor(descriptor);
 }
 
+/** Declare a host component at module scope, e.g. const Heading = tag`h2`. */
+export function tag(parts: TemplateStringsArray) {
+	const component = createLiteralTag(parts, createHostElement);
+	// The component accepts arbitrary host props, but its type is never a
+	// Fragment and the outer JSX site owns the key.
+	enableHostDescriptorProps();
+	return component;
+}
+
 // React-shape `createElement(type, props, ...children)`. Two-arg calls
 // (`createElement(Comp, props)`) stay the component-value form the compiler emits
 // for `{<Comp/>}`. With a string `type` and/or explicit children it produces a
@@ -478,12 +503,45 @@ export function createElement<P>(
 	return createElementFromConfig(undefined, type, props, children);
 }
 
-// Public factories accept arbitrary props, so they install every descriptor
-// capability a prop can select. Compiled JSX installs only what its props name.
-function enableDescriptorCapabilities(): void {
+function enableHostDescriptorProps(): void {
 	enableDescriptorFormActions();
+	enableFormControlAttrs();
+	enableOrderedInputProps();
+}
+
+let DESCRIPTOR_CAPS_ENABLED = false;
+
+// Public factories accept arbitrary props, so they install every descriptor
+// capability a prop can select. Compiled JSX and compiler-classified
+// createElement/cloneElement calls install only what their types and props name.
+function enableDescriptorCapabilities(): void {
+	if (DESCRIPTOR_CAPS_ENABLED) return;
+	DESCRIPTOR_CAPS_ENABLED = true;
+	enableHostDescriptorProps();
 	enableDescriptorFragmentRefs();
 	enableHostDescriptors();
+	enableKeyedDescriptors();
+}
+
+/**
+ * @internal Installed when an element descriptor can carry a `key` (or spread)
+ * or when Children.map/toArray synthesizes element keys. Unkeyed component
+ * descriptors never reorder rows in `reconcileKeyed` and never move focused
+ * DOM nodes, so bundles with only unkeyed component descriptors omit keyed
+ * list reordering (LIS/moves) and focus preservation.
+ */
+export function enableKeyedDescriptors(): void {
+	installKeyedReconciler();
+	installFocusPreservation();
+}
+
+/** @internal Compiler-classified createElement: capabilities installed statically at module init. */
+export function __createElement<P>(
+	type: ComponentBody<P> | string | typeof Fragment,
+	props?: P | null,
+	...children: any[]
+): ElementDescriptor<P> {
+	return createElementFromConfig(undefined, type, props, children);
 }
 
 /** @internal Compiler-emitted host descriptor: its props were classified statically. */
@@ -524,7 +582,7 @@ export function componentSlotFromConfig(
 	const props = copyElementConfig(config);
 	applyElementDefaultProps(comp, props);
 	const body =
-		comp === Fragment
+		FRAGMENT_USED && comp === (FRAGMENT_TAG as unknown)
 			? props.ref != null || hasOwnProp.call(props, 'ref')
 				? renderFragmentRefDescriptor
 				: renderFragmentConfig
@@ -659,10 +717,27 @@ export function cloneElement<P>(
 	config?: any,
 	...children: any[]
 ): ElementDescriptor<P> {
+	enableDescriptorCapabilities();
+	return cloneElementImpl(element, config, children);
+}
+
+/** @internal Compiler-classified cloneElement: new-prop capabilities installed statically at module init. */
+export function __cloneElement<P>(
+	element: ElementDescriptor<P>,
+	config?: any,
+	...children: any[]
+): ElementDescriptor<P> {
+	return cloneElementImpl(element, config, children);
+}
+
+function cloneElementImpl<P>(
+	element: ElementDescriptor<P>,
+	config: any,
+	children: any[],
+): ElementDescriptor<P> {
 	if (!isElementDescriptor(element)) {
 		throw new Error(formatClientError(4));
 	}
-	enableDescriptorCapabilities();
 	let scopedChildren: (() => unknown) | undefined;
 	let copiedGetter: (() => unknown) | undefined;
 	let props: any;
@@ -780,6 +855,7 @@ export function cloneElement<P>(
 }
 
 function cloneAndReplaceElementKey(element: ElementDescriptor, key: string): ElementDescriptor {
+	enableKeyedDescriptors();
 	const scoped = SCOPED_ELEMENT_PROPS.has(element.props);
 	let descriptor: ElementDescriptor;
 	if (scoped) {

@@ -50,11 +50,19 @@ import type {
 import {
 	drainPassivePhase,
 	schedulePassiveFlush,
-	NATIVE_READ_DRIVER,
+	NATIVE_READ_PUBLICATIONS,
 	REF_ATTACH_DRIVER,
 	TRANSITION_ROOT_DRIVER,
 	RENDERER_REGION_OWNER_COUNT,
 } from './drivers.js';
+import {
+	MUTATION_EFFECTS,
+	PASSIVE_EFFECTS,
+	EFFECT_EVENT_UPDATES_USED,
+	EFFECT_EVENT_ACTIONS_USED,
+	CONTROLLED_SYNCS_USED,
+	STORE_SYNC_ENABLED,
+} from '../capability-flags.js';
 import {
 	storeSyncQueue,
 	type RefStateUpdate,
@@ -220,6 +228,7 @@ export function renderWritesForbidden(): boolean {
  * Real apps should not call this; rely on the normal post-paint scheduler.
  */
 export function drainPassiveEffects(): void {
+	if (!PASSIVE_EFFECTS) return;
 	// Cancel any scheduler-side passive drain that hadn't fired yet — we're
 	// about to drain inline.
 	passiveScheduled = false;
@@ -237,26 +246,35 @@ export function drainPassiveEffects(): void {
  * "pending" by this definition — they need `waitFor`/async `act`.
  */
 export function hasPendingWork(): boolean {
-	return TRANSITION_QUEUE.length > 0 || TRANSITION_FALLS.length > 0 || hasScheduledWork();
+	return hasPendingSchedulerWork(true);
+}
+
+export function hasPendingSchedulerWork(includePassive: boolean): boolean {
+	return (
+		(TRANSITION_ROOT_DRIVER && (TRANSITION_QUEUE.length > 0 || TRANSITION_FALLS.length > 0)) ||
+		hasScheduledWork(includePassive)
+	);
 }
 
 /** hasPendingWork() without the transition renders waiting for their task. */
-export function hasScheduledWork(): boolean {
+export function hasScheduledWork(includePassive = true): boolean {
 	return (
 		QUEUE.length > 0 ||
 		ROOT_RENDER_TRANSACTIONS.length > 0 ||
-		(LAYOUT_SNAPSHOT_DRIVER !== null && LAYOUT_SNAPSHOT_DRIVER.pending !== null) ||
+		(LAYOUT_SNAPSHOT_DRIVER ? LAYOUT_SNAPSHOT_DRIVER.pending !== null : false) ||
 		(FRAME_SNAPSHOT_DRIVER ? FRAME_SNAPSHOT_DRIVER.pending !== null : false) ||
 		(TRANSITION_ROOT_DRIVER ? PENDING_SIGNAL_PROMOTIONS !== null : false) ||
-		effectEventQueue.length > 0 ||
-		effectEventCommitActions.length > 0 ||
-		effectQueues[INSERTION].length > 0 ||
-		effectQueues[LAYOUT].length > 0 ||
-		effectQueues[PASSIVE].length > 0 ||
-		pendingPassiveUnmounts.length > 0 ||
-		storeSyncQueue.length > 0 ||
+		(EFFECT_EVENT_UPDATES_USED ? effectEventQueue.length > 0 : false) ||
+		(EFFECT_EVENT_ACTIONS_USED ? effectEventCommitActions.length > 0 : false) ||
+		(MUTATION_EFFECTS
+			? effectQueues[INSERTION].length > 0 || effectQueues[LAYOUT].length > 0
+			: false) ||
+		(PASSIVE_EFFECTS && includePassive
+			? effectQueues[PASSIVE].length > 0 || pendingPassiveUnmounts.length > 0
+			: false) ||
+		(STORE_SYNC_ENABLED ? storeSyncQueue.length > 0 : false) ||
 		(hydrationStarted ? NATIVE_ADOPTION_RELEASES !== null : false) ||
-		hasControlledSyncs()
+		(CONTROLLED_SYNCS_USED ? hasControlledSyncs() : false)
 	);
 }
 
@@ -268,7 +286,7 @@ export function drainQueuedEffectEventUpdates(): void {
 		const block = entry.block;
 		if (
 			!entry.cell.active ||
-			(NATIVE_READ_DRIVER && !NATIVE_READ_DRIVER.publicationCurrent(entry)) ||
+			(NATIVE_READ_PUBLICATIONS && !NATIVE_READ_PUBLICATIONS.publicationCurrent(entry)) ||
 			blockSubtreeDisposed(block)
 		)
 			continue;
@@ -426,11 +444,11 @@ function fireCurrentEffectCleanup(e: PendingEffect, slot: EffectSlot): void {
 }
 
 export function nativeEffectPublicationCurrent(entry: PendingEffect, slot: EffectSlot): boolean {
-	if (!NATIVE_READ_DRIVER || NATIVE_READ_DRIVER.publicationCurrent(entry)) return true;
+	if (!NATIVE_READ_PUBLICATIONS || NATIVE_READ_PUBLICATIONS.publicationCurrent(entry)) return true;
 	// A skipped setup still belongs to the next render, even with an unchanged
 	// explicit dependency array or a memoized parent. Preserve any connected
 	// cleanup until that render decides whether the call site remains present.
-	if (ROOT_RENDER_TRANSACTION !== null) journalObjectOnce(slot);
+	if (ROOT_RENDER_TRANSACTION !== null) journalObjectOnce(slot, entry.scope.block);
 	slot.deps = undefined;
 	slot.active = slot.connectedFn !== null;
 	// The superseding render may have already drained before this old entry was
@@ -585,12 +603,16 @@ export function drainRegisteredPassiveUnmounts(): void {
 }
 
 // True if the store's current snapshot differs from the inst's last-committed
-// value. A throwing getSnapshot is treated as "changed" so the render-phase read
-// re-runs and surfaces the error (React's behavior). Hoisted (not a per-render
-// closure) — the inst carries everything it needs.
+// value or from the read of its latest render attempt. React compares only the
+// committed value, but its retries always render afresh; an Octane Suspense
+// replay instead reuses the suspended attempt's use() reads unless the owner has
+// an update queued. A throwing getSnapshot is treated as "changed" so the
+// render-phase read re-runs and surfaces the error (React's behavior). Hoisted
+// (not a per-render closure) — the inst carries everything it needs.
 export function checkStoreChanged(inst: StoreInst<any>): boolean {
 	try {
-		return !Object.is(inst.value, inst.getSnapshot());
+		const snapshot = inst.getSnapshot();
+		return !Object.is(inst.value, snapshot) || !Object.is(inst.rendered, snapshot);
 	} catch {
 		return true;
 	}

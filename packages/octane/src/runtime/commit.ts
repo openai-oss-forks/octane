@@ -25,8 +25,10 @@ import { blockIsAncestorOf } from './effects.js';
 import { CURSOR } from './hydration.js';
 import {
 	invalidateRender,
-	LiteBlockImpl,
+	type LiteBlockImpl,
 	unmountBlock,
+	unmountScope,
+	unmountScopeChildrenAndSlotsOnly,
 	unmountSlot,
 	SLOTS_REGISTERED,
 	releaseLiteArm,
@@ -36,8 +38,9 @@ import { owningBlock, replaceSharedBlockBoundary, UNMOUNT_LITE_ARM } from './bra
 import { forEachSubtreeChild } from './activity.js';
 import type { ForSlot } from './lists.js';
 import { getFirstChild, getNextSibling } from './templates.js';
-import { type HandlerBundle, EMPTY_ARGS, _dispatchDepth, CAPTURE_SLOTS } from './events.js';
+import { _dispatchDepth, CAPTURE_SLOTS } from './events.js';
 import {
+	HOST_BODY,
 	REF_ATTACH_DRIVER,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
@@ -46,7 +49,11 @@ import {
 	TRANSITION_JOURNAL_BAG_WINDOW,
 	TRANSITION_JOURNAL_DEPTH,
 	OPS_CHECKPOINT,
+	BAGS_STAGED,
+	RENDERER_REGION_OWNER_COUNT,
 } from './drivers.js';
+import { CATCH_ARM_ENABLED, PORTAL_EVENTS_USED } from '../capability-flags.js';
+import { ROOT_SUSPENSE } from '../rollback-flag.js';
 
 // The consumer's bundler substitutes the whole Node environment expression below,
 // so the source guard must stay written out literally. Declared module-locally — never
@@ -101,6 +108,10 @@ export const JOURNAL_INPUTS = 8;
 export const JOURNAL_EVENT_OWNER = 9;
 /** A nested window's start in its root's commit ops; replay drops what follows (dropRootOps). */
 export const JOURNAL_OPS = 10;
+/** Frontier first mount on an existing scope: resets markers and uncommitted child slots on rollback. */
+export const JOURNAL_FRONTIER_MOUNT = 11;
+/** Fresh slot mounted into a committed parent's frontier: trims uncommitted slot/child entries on rollback. */
+export const JOURNAL_FRESH_SLOT = 12;
 /** Undo updates the prepared host projection without publishing rollback writes. */
 let TRANSITION_JOURNAL_REPLAYING = false;
 
@@ -146,89 +157,17 @@ let TRANSITION_JOURNAL_REPLAYING = false;
 // binding (its `_r`), and an unchanged one writes the marker back.
 // ─────────────────────────────────────────────────────────────────────────────
 export const BAG_SIZE = 255;
-const BAG_STAGED = 256;
-const BAG_QUEUED = 512;
+export const BAG_STAGED = 256;
+export const BAG_QUEUED = 512;
 /** Eight spare cell arrays, seeded at load: see the section comment. */
 export const BAG_POOL: any[][] = [[], [], [], [], [], [], [], []];
-
-/**
- * Record one binding the compiled template found changed, or any binding of a
- * resumed bag (the bag itself when it equals the committed value, so a later
- * render can revert a cell).
- *
- * A compiled handler bundle compares itself in the template and, when it changed
- * or its bag resumed, passes its callback against the bag as its committed
- * value, then itself and its captures (or, for arity N, its argument array): it
- * records the whole pending bundle, so the commit function tests its first cell
- * alone. A resumed bundle that did not change commits its own values back. A
- * handler's signal authority refreshes in the template, through
- * setEventHandler, which this recorder never names: a template without
- * handlers does not retain it.
- */
-export function bagRecord(
-	s: Scope,
-	next: any[] | null,
-	cell: number,
-	value: unknown,
-	committed: unknown,
-	bundle?: HandlerBundle,
-	a0?: unknown,
-	a1?: unknown,
-): any[] | null {
-	const bag = s.slots[0] as any;
-	const changed = value !== committed;
-	if (next === null) {
-		// The render's first record stages the bag, inline: a changed row costs
-		// its recorders and `C` alone.
-		let state = bag.$;
-		if (!changed && state <= BAG_SIZE) return null;
-		const size = state & BAG_SIZE;
-		if (state > BAG_SIZE) next = bagResume(bag);
-		else {
-			next = bag.next;
-			if (typeof next === 'function') {
-				// Kept packed: the commit function reads every cell. A longer pooled
-				// array's extra cells go unread.
-				const commit = next;
-				next = bag.next = BAG_POOL.pop() ?? [];
-				while (next.length < size + 3) next.push(bag);
-				next[size + 2] = commit;
-			}
-			// A loop, not fill(): a builtin call costs more than a few cells.
-			for (let i = size - 1; i >= 0; i--) next![i] = bag;
-			bag.$ = state |= BAG_STAGED;
-		}
-		// A render that may be dropped queues `C` now, a resumed bag included;
-		// one that cannot commits it from the template's trailing bagDone.
-		const transaction = ROOT_RENDER_TRANSACTION;
-		if (
-			(state & BAG_QUEUED) === 0 &&
-			transaction !== null &&
-			!hydrating &&
-			((TRANSITION_JOURNAL && TRANSITION_JOURNAL_DEPTH !== 1) ||
-				s.block.createdStamp !== ROOT_DISCARD_STAMP)
-		) {
-			next![size] = s;
-			next![size + 1] = transaction.ops.length;
-			bag.$ = state | BAG_QUEUED;
-			transaction.ops.push(commitQueuedBag, bag);
-		}
-	}
-	next![cell] = changed ? value : bag;
-	if (bundle !== undefined) {
-		const args = bundle.args;
-		if (args !== EMPTY_ARGS) next![cell + 1] = changed ? a0 : bag;
-		if (args === 2 || args === -2) next![cell + 2] = changed ? a1 : bag;
-	}
-	return next;
-}
 
 /**
  * Resume a bag staged earlier in this transaction. A nested window that first
  * writes a bag queued by an outer window saves its cells, so dropping the
  * nested window restores the outer window's pending values.
  */
-function bagResume(bag: any): any[] {
+export function bagResume(bag: any): any[] {
 	const next = bag.next;
 	if (
 		TRANSITION_JOURNAL &&
@@ -266,6 +205,21 @@ export function bagDone(s: Scope, bag: any): void {
 export function commitQueuedBag(bag: any, careful: boolean): void {
 	const next = bag.next;
 	next[(bag.$ &= BAG_SIZE) + 2](bag, next, careful);
+}
+
+/** Set only when a slot records a shared-boundary replacement on its pending SlotNext. */
+let BOUNDARY_REPLACED = false;
+
+export function setSlotBound(
+	next: SlotNext,
+	block: Block,
+	oldStart: Node | null,
+	oldEnd: Node | null,
+	newStart: Node | null,
+	newEnd: Node | null,
+): NonNullable<SlotNext['bound']> {
+	BOUNDARY_REPLACED = true;
+	return (next.bound = [block, oldStart, oldEnd, newStart, newEnd]);
 }
 
 /** The open root render's pending structure for `slot`, queued for its commit. */
@@ -320,7 +274,11 @@ export function slotFrontier(
 	before: Node | null,
 ): DocumentFragment {
 	const next = slotNext(slot);
-	if (next.frag === null) openFrontier(next, owner, parent, before);
+	if (next.frag === null) {
+		const pf = ROOT_RENDER_TRANSACTION!.portalFrontiers;
+		if (pf !== null) pf.delete(parent);
+		openFrontier(next, owner, parent, before);
+	}
 	return next.frag!;
 }
 
@@ -333,8 +291,39 @@ export function queueFrontier(
 	owner: Block | null,
 	parent: Node,
 	before: Node | null,
+	coalesce = false,
 ): DocumentFragment {
 	const tx = ROOT_RENDER_TRANSACTION!;
+	let canCoalesce =
+		coalesce &&
+		!TRANSITION_JOURNAL &&
+		!tx.hasDeletions &&
+		tx.retired === null &&
+		tx.hydrating !== true &&
+		RENDERER_REGION_OWNER_COUNT === 0;
+	if (canCoalesce && (CATCH_ARM_ENABLED || ROOT_SUSPENSE)) {
+		for (
+			let b: Block | null = owner === null ? null : owningBlock(owner);
+			b !== null;
+			b = b.parentBlock
+		) {
+			const rare = b.rare;
+			if (
+				rare !== null &&
+				(rare.tryHandler !== null || rare.suspenseHandler !== null || rare.trySlot !== null)
+			) {
+				canCoalesce = false;
+				break;
+			}
+		}
+	}
+	let map = tx.portalFrontiers;
+	if (canCoalesce) {
+		let existing: SlotNext | undefined;
+		if (map !== null && (existing = map.get(parent)) !== undefined) return existing.frag!;
+	} else if (map !== null) {
+		map.delete(parent);
+	}
 	const next: SlotNext = {
 		tx,
 		out: [],
@@ -348,7 +337,12 @@ export function queueFrontier(
 		bound: null,
 	};
 	tx.ops.push(applySlotNext, { next });
-	return openFrontier(next, owner, parent, before);
+	const frag = openFrontier(next, canCoalesce ? null : owner, parent, canCoalesce ? null : before);
+	if (canCoalesce) {
+		if (map === null) tx.portalFrontiers = map = new Map();
+		map.set(parent, next);
+	}
+	return frag;
 }
 
 /** A detached arm root's members: none, and nothing adds any (it has no fragment). */
@@ -402,7 +396,9 @@ export function usesFrontier(parentBlock: Block, domParent: Node): boolean {
 	)
 		return false;
 	// A Block this render created writes fresh DOM, unless it adopted live DOM.
-	const owner = parentBlock instanceof LiteBlockImpl ? parentBlock.ownerBlock : parentBlock;
+	const owner = !parentBlock.block
+		? (parentBlock as unknown as LiteBlockImpl).ownerBlock
+		: parentBlock;
 	if (owner.createdStamp === transaction.createdStamp && !transaction.retainedCreated?.has(owner)) {
 		if (!hydrationStarted) return false;
 		// A root's hydrating attempt creates every Block, and the server DOM they
@@ -428,6 +424,9 @@ export function queueSlotDeletion(
 	first: Node | null,
 	last: Node | null,
 ): void {
+	const tx = ROOT_RENDER_TRANSACTION!;
+	tx.hasDeletions = true;
+	tx.portalFrontiers = null;
 	retireRootBlock(owner.block);
 	slotNext(slot).out.push(owner, first, last);
 }
@@ -450,14 +449,14 @@ export function applySlotNext(slot: { next: SlotNext | null }): void {
 	applyOutgoing(out, parent);
 	const members = next.members;
 	// A deletion cleanup can unmount the slot's owner before its content lands.
-	if (members === null || next.owner!.disposed) return;
+	if (members === null || (next.owner !== null && next.owner.disposed)) return;
 	const frag = next.frag;
 	// A branch arm's detached root lands alone, with no members to rehome.
 	if (frag !== null || next.root !== null) parent.insertBefore(frag ?? next.root!, before);
 	for (let i = 0; i < members.length; i += 2) {
 		const member = members[i];
 		const from = members[i + 1];
-		if (member.__kind !== undefined) {
+		if (SLOTS_REGISTERED && member.__kind !== undefined) {
 			rehomeSlot(member, from, parent);
 			continue;
 		}
@@ -475,14 +474,15 @@ export function applySlotNext(slot: { next: SlotNext | null }): void {
 			for (const key in bag) if (bag[key] === from) bag[key] = parent;
 	}
 	const bound = next.bound;
-	if (bound !== null) replaceSharedBlockBoundary(bound[0], bound[1], bound[2], bound[3], bound[4]);
+	if (BOUNDARY_REPLACED && bound !== null)
+		replaceSharedBlockBoundary(bound[0], bound[1], bound[2], bound[3], bound[4]);
 	if (process.env.NODE_ENV !== 'production')
 		for (let i = 0; i < members.length; i += 2) assertRehomed(members[i], members[i + 1]);
 	if (frag === null) return;
 	(frag as any).$$next = undefined;
 	// Nothing names a committed frontier any more (assertRehomed).
 	if (
-		SPARE_FRONTIERS.length < 64 &&
+		SPARE_FRONTIERS.length < 256 &&
 		getFirstChild(frag) === null &&
 		frag.ownerDocument === document
 	)
@@ -491,7 +491,7 @@ export function applySlotNext(slot: { next: SlotNext | null }): void {
 
 /** Point a try, error or portal slot created directly in a committed frontier at its live parent. */
 function rehomeSlot(member: any, frag: DocumentFragment, parent: Node): void {
-	if (member.__kind !== 'portalSlotSlot') {
+	if (!PORTAL_EVENTS_USED || member.__kind !== 'portalSlotSlot') {
 		if (member.domParent === frag) member.domParent = parent;
 		return;
 	}
@@ -507,6 +507,7 @@ function rehomeSlot(member: any, frag: DocumentFragment, parent: Node): void {
 function assertRehomed(scope: any, frag: DocumentFragment): void {
 	if (
 		scope.__kind === 'trySlotSlot' ||
+		scope.__kind === 'plainHydrateRange' ||
 		scope.__kind === 'errorSlotSlot' ||
 		scope.__kind === 'portalSlotSlot'
 	) {
@@ -616,8 +617,14 @@ export function placeHydratedText([parent, node, before, replaces]: [
 
 /** Queue outgoing content no slot record owns: one `out` entry of its own. */
 export function queueRootDeletion(owner: unknown, first: Node | null, last: Node | null): void {
-	ROOT_RENDER_TRANSACTION!.ops.push(applyOutgoing, [owner, first, last]);
+	const tx = ROOT_RENDER_TRANSACTION!;
+	tx.hasDeletions = true;
+	tx.portalFrontiers = null;
+	tx.ops.push(applyOutgoing, [owner, first, last]);
 }
+
+/** Re-entrant scratch stack for applyOutgoing's range snapshots (zero per-call array allocs). */
+const OUTGOING_NODES: Node[] = [];
 
 /**
  * Delete outgoing content at commit, in React's commitDeletionEffects order.
@@ -654,18 +661,23 @@ export function applyOutgoing(out: any[], parent?: Node): void {
 			if (first!.parentNode === host) host.removeChild(first!);
 			continue;
 		}
-		const nodes: Node[] = [];
+		const base = OUTGOING_NODES.length;
 		if (host !== null) {
 			for (let node: Node | null = first; node !== null; node = getNextSibling(node)) {
-				nodes.push(node);
+				OUTGOING_NODES.push(node);
 				if (node === last) break;
 			}
 		}
-		for (let j = 0; j < nodes.length; j++) retireEventHostTree(nodes[j]);
-		if (kind !== null) releaseOutgoing(kind);
-		for (let j = 0; j < nodes.length; j++) {
-			const node = nodes[j];
-			if (node.parentNode === host) host!.removeChild(node);
+		const end = OUTGOING_NODES.length;
+		try {
+			for (let j = base; j < end; j++) retireEventHostTree(OUTGOING_NODES[j]!);
+			if (kind !== null) releaseOutgoing(kind);
+			for (let j = base; j < end; j++) {
+				const node = OUTGOING_NODES[j]!;
+				if (node.parentNode === host) host!.removeChild(node);
+			}
+		} finally {
+			OUTGOING_NODES.length = base;
 		}
 	}
 }
@@ -673,7 +685,7 @@ export function applyOutgoing(out: any[], parent?: Node): void {
 /** Run an outgoing owner's deletion cleanups: a Block's, a lite arm's, a slot's, or a callback. */
 function releaseOutgoing(owner: any): void {
 	if (typeof owner === 'function') owner();
-	else if (SLOTS_REGISTERED && owner.__kind !== undefined) unmountSlot(owner, false);
+	else if (SLOTS_REGISTERED && owner.__kind !== undefined) unmountSlot(owner, false, false);
 	else if (owner.block === owner) unmountBlock(owner, false);
 	else if (UNMOUNT_LITE_ARM) releaseLiteArm(owner);
 }
@@ -688,12 +700,13 @@ export function dropRootOps(
 	from: number,
 	retired: number,
 ): void {
+	transaction.portalFrontiers = null;
 	const ops = transaction.ops;
 	for (let i = from; i < ops.length; i += 2) {
 		const target = ops[i + 1];
 		// A bag keeps its committed values; a slot drops its pending structure.
 		if (ops[i] === applySlotNext) target.next = null;
-		else if (ops[i] === commitQueuedBag) target.$ &= BAG_SIZE;
+		else if (BAGS_STAGED && ops[i] === commitQueuedBag) target.$ &= BAG_SIZE;
 	}
 	ops.length = from;
 	const set = transaction.retired;
@@ -750,7 +763,7 @@ export function queueRootUnmount(scope: Scope, exclusive: boolean, out?: any[]):
 		last = parent.lastChild;
 	}
 	// A teardown inside an aborted mount keeps that mount's ref suppression.
-	const suppressed = REF_DETACH_SUPPRESSION;
+	const suppressed = REF_ATTACH_DRIVER ? REF_DETACH_SUPPRESSION : null;
 	const owner =
 		suppressed === null
 			? scope
@@ -788,8 +801,11 @@ export function listNext(state: ForSlot, parentBlock: Block, at: number): SlotNe
 	// A hydrating list's end may still be to place (placeAtCommit): only then
 	// is it parentless, so an ordinary list update makes no extra call.
 	const parent = state.end.parentNode ?? markerParent(state.end)!;
-	if (state.adopt !== null || !usesFrontier(parentBlock, parent)) return null;
-	const owner = parentBlock instanceof LiteBlockImpl ? parentBlock.ownerBlock : parentBlock;
+	if ((HOST_BODY && state.adopt !== null) || !usesFrontier(parentBlock, parent)) return null;
+	if (tx.portalFrontiers !== null) tx.portalFrontiers.delete(parent);
+	const owner = !parentBlock.block
+		? (parentBlock as unknown as LiteBlockImpl).ownerBlock
+		: parentBlock;
 	// Its members list starts with its first run (listRun).
 	const next: SlotNext = (state.next = {
 		tx,
@@ -927,17 +943,17 @@ export function journalBag(): void {
 		const window = TRANSITION_JOURNAL_BAG_WINDOW;
 		if (bag.__journalWindow === window) return;
 		const snapshot = cloneBindingBag(bag, arity);
-		TRANSITION_JOURNAL!.push(JOURNAL_BAG, bag, snapshot, null);
+		TRANSITION_JOURNAL!.push(JOURNAL_BAG, bag, snapshot, scope.block);
 		bag.__journalWindow = window;
 		return;
 	}
 	// The spill bagOf path and runtime slots retain the generic, exact snapshot.
 	if ((bag as any).__kind !== undefined) return;
-	journalObjectOnce(bag);
+	journalObjectOnce(bag, scope.block);
 }
 
 /** Record every own value of `obj`, once per window, so it can be put back. */
-export function journalObjectOnce(obj: object): void {
+export function journalObjectOnce(obj: object, ownerBlock?: Block | null): void {
 	if (!TRANSITION_JOURNAL) return;
 	const seen = TRANSITION_JOURNAL_BAGS!;
 	if ((seen.get(obj) ?? -1) >= TRANSITION_JOURNAL_CHECKPOINT) return;
@@ -945,7 +961,12 @@ export function journalObjectOnce(obj: object): void {
 	// These are runtime-owned records. Copy once on the ordinary write path;
 	// enumerating keys and removing speculative additions belongs to rollback.
 	// Event argument arrays also need their non-enumerable length restored.
-	TRANSITION_JOURNAL!.push(JOURNAL_BAG, obj, { ...obj }, Array.isArray(obj) ? obj.length : null);
+	TRANSITION_JOURNAL!.push(
+		JOURNAL_BAG,
+		obj,
+		{ ...obj },
+		Array.isArray(obj) ? obj.length : (ownerBlock ?? null),
+	);
 }
 
 /**
@@ -1018,7 +1039,7 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 	if (
 		ROOT_RENDER_TRANSACTION !== null &&
 		((ROOT_RENDER_TRANSACTION.hydrating === true && hydrating && CURSOR !== null) ||
-			state.adopt !== null)
+			(HOST_BODY && state.adopt !== null))
 	) {
 		// The initial chain is empty even though its DOM is already owned: server
 		// nodes or raw hosts being upgraded to Blocks. A failed adoption discards
@@ -1051,7 +1072,7 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 			seen.delete(state);
 		},
 		record,
-		null,
+		state,
 	);
 	return link ? record : null;
 }
@@ -1152,10 +1173,15 @@ export function journalForListClear(state: ForSlot): void {
 		empty: state.emptyBlock,
 		entries: oldItems,
 	};
-	journalUndo(() => {
-		restoreForSlot(state, snapshot, null);
-		seen.delete(state);
-	});
+	TRANSITION_JOURNAL!.push(
+		JOURNAL_UNDO,
+		() => {
+			restoreForSlot(state, snapshot, null);
+			seen.delete(state);
+		},
+		null,
+		state,
+	);
 	state.items = new Map();
 	state.inOrder = true;
 }
@@ -1215,7 +1241,11 @@ function restoreForSlot(state: ForSlot, snapshot: any, chain: Block[] | null): v
 }
 
 /** Undo writes and invalidate their rendered owners since `checkpoint`, newest first. */
-export function rollbackTransitionJournal(checkpoint: number, owner: Block): void {
+export function rollbackTransitionJournal(
+	checkpoint: number,
+	owner: Block,
+	preserveValid?: boolean,
+): void {
 	if (checkpoint < 0) return;
 	const log = TRANSITION_JOURNAL;
 	if (log === null) return;
@@ -1245,7 +1275,11 @@ export function rollbackTransitionJournal(checkpoint: number, owner: Block): voi
 					dropRootOps(target as RootRenderTransaction, a, b);
 					break;
 				case JOURNAL_RENDER:
-					if (!target.disposed && (target === owner || blockIsAncestorOf(owner, target))) {
+					if (
+						!preserveValid &&
+						!target.disposed &&
+						(target === owner || blockIsAncestorOf(owner, target))
+					) {
 						invalidateRender(target, owner);
 					}
 					break;
@@ -1255,6 +1289,46 @@ export function rollbackTransitionJournal(checkpoint: number, owner: Block): voi
 				case JOURNAL_EVENT_OWNER:
 					target.$$signalOwner = a;
 					break;
+				case JOURNAL_FRONTIER_MOUNT: {
+					const scope = target as Scope;
+					const block = scope.block;
+					if (block.disposed) break;
+					scope.mounted = false;
+					if (scope === block) {
+						block.startMarker = a;
+						block.endMarker = b;
+					}
+					if (scope.slots.length !== 0 || scope._slots !== null || scope.children !== null) {
+						unmountScopeChildrenAndSlotsOnly(scope, false);
+						scope.slots = [];
+						scope._slots = null;
+						scope.children = null;
+						scope.refFields = null;
+					}
+					break;
+				}
+				case JOURNAL_FRESH_SLOT: {
+					const parentScope = target as Scope;
+					if (parentScope.block.disposed || parentScope.slots[a] === undefined) break;
+					parentScope.slots[a] = undefined;
+					const slotsLen = Math.floor(b / 0x100000);
+					const childrenLen = b - slotsLen * 0x100000;
+					if (
+						SLOTS_REGISTERED &&
+						parentScope._slots !== null &&
+						parentScope._slots.length > slotsLen
+					) {
+						for (let k = parentScope._slots.length - 1; k >= slotsLen; k--)
+							unmountSlot(parentScope._slots[k], false);
+						parentScope._slots.length = slotsLen;
+					}
+					if (parentScope.children !== null && parentScope.children.length > childrenLen) {
+						for (let k = parentScope.children.length - 1; k >= childrenLen; k--)
+							unmountScope(parentScope.children[k].scope, false);
+						parentScope.children.length = childrenLen;
+					}
+					break;
+				}
 				default:
 					// Spread snapshots include enumerable symbols as well as strings.
 					// Leave non-enumerable state outside the snapshot, including an
@@ -1275,7 +1349,7 @@ export function rollbackTransitionJournal(checkpoint: number, owner: Block): voi
 						}
 						target[key] = a[key];
 					}
-					if (b !== null) target.length = b;
+					if (typeof b === 'number') target.length = b;
 					// This bag is back to its pre-window values, so a later write in an
 					// enclosing window has to snapshot it again rather than trust the
 					// entry that just got replayed.
@@ -1305,31 +1379,37 @@ function activeElementForDocument(doc: Document): Element | null {
 			focused = focused?.shadowRoot?.activeElement ?? null;
 			if (focused === null) return null;
 		}
-		while (focused !== null) {
-			if (focused.localName === 'iframe') {
-				let nested: Document | null;
-				try {
-					const frameWindow = (focused as HTMLIFrameElement).contentWindow;
-					if (frameWindow === null || typeof frameWindow.location.href !== 'string') break;
-					nested = frameWindow.document;
-				} catch {
-					break;
-				}
-				if (nested === null) break;
-				const inner = nested.activeElement;
-				if (inner === null) break;
-				focused = inner;
-				continue;
-			}
-			const inner = focused.shadowRoot?.activeElement;
-			if (inner === null || inner === undefined) break;
-			focused = inner;
-		}
+		if (focused !== null && (focused.localName === 'iframe' || focused.shadowRoot !== null))
+			return descendActiveElement(focused);
 		return focused;
 	} catch {
 		// Reading activeElement on a torn-down document can throw.
 		return null;
 	}
+}
+
+function descendActiveElement(focused: Element): Element {
+	for (;;) {
+		if (focused.localName === 'iframe') {
+			let nested: Document | null;
+			try {
+				const frameWindow = (focused as HTMLIFrameElement).contentWindow;
+				if (frameWindow === null || typeof frameWindow.location.href !== 'string') break;
+				nested = frameWindow.document;
+			} catch {
+				break;
+			}
+			if (nested === null) break;
+			const inner = nested.activeElement;
+			if (inner === null) break;
+			focused = inner;
+			continue;
+		}
+		const inner = focused.shadowRoot?.activeElement;
+		if (inner === null || inner === undefined) break;
+		focused = inner;
+	}
+	return focused;
 }
 
 function hasTextSelection(element: HTMLElement): boolean {
@@ -1409,40 +1489,44 @@ export function captureFocusSelection(doc: Document): FocusSelectionSnapshot | n
 		};
 	}
 	if (focused.contentEditable === 'true' || focused.getAttribute('contenteditable') === 'true') {
-		const selection = focused.ownerDocument.getSelection();
-		if (
-			selection !== null &&
-			selection.anchorNode !== null &&
-			selection.focusNode !== null &&
-			focused.contains(selection.anchorNode) &&
-			focused.contains(selection.focusNode)
-		) {
-			const anchorNode = selection.anchorNode;
-			const focusNode = selection.focusNode;
-			if (
-				anchorNode === focusNode &&
-				anchorNode.nodeType === 3 &&
-				anchorNode === getFirstChild(focused)
-			) {
-				// A direct first text child has no preceding text to count.
-				return {
-					focused,
-					start: selection.anchorOffset,
-					end: selection.focusOffset,
-					contentEditable: true,
-				};
-			}
-			const snapshot = captureContentEditableSelection(
-				focused,
-				anchorNode,
-				selection.anchorOffset,
-				focusNode,
-				selection.focusOffset,
-			);
-			if (snapshot !== null) return snapshot;
-		}
+		const snapshot = captureContentEditableFocus(focused);
+		if (snapshot !== null) return snapshot;
 	}
 	return { focused, start: -1, end: -1, contentEditable: false };
+}
+
+function captureContentEditableFocus(focused: HTMLElement): FocusSelectionSnapshot | null {
+	const selection = focused.ownerDocument.getSelection();
+	if (
+		selection === null ||
+		selection.anchorNode === null ||
+		selection.focusNode === null ||
+		!focused.contains(selection.anchorNode) ||
+		!focused.contains(selection.focusNode)
+	)
+		return null;
+	const anchorNode = selection.anchorNode;
+	const focusNode = selection.focusNode;
+	if (
+		anchorNode === focusNode &&
+		anchorNode.nodeType === 3 &&
+		anchorNode === getFirstChild(focused)
+	) {
+		// A direct first text child has no preceding text to count.
+		return {
+			focused,
+			start: selection.anchorOffset,
+			end: selection.focusOffset,
+			contentEditable: true,
+		};
+	}
+	return captureContentEditableSelection(
+		focused,
+		anchorNode,
+		selection.anchorOffset,
+		focusNode,
+		selection.focusOffset,
+	);
 }
 
 /** Convert a content-editable text offset back into its current text-node position. */
@@ -1502,6 +1586,11 @@ function restoreFocusSelection(snapshot: FocusSelectionSnapshot | null): void {
 	const { focused } = snapshot;
 	const doc = focused.ownerDocument;
 	if (activeElementForDocument(doc) === focused || !focused.isConnected) return;
+	refocusMovedElement(snapshot, doc);
+}
+
+function refocusMovedElement(snapshot: FocusSelectionSnapshot, doc: Document): void {
+	const { focused } = snapshot;
 	if (snapshot.start !== -1) {
 		if (snapshot.contentEditable) {
 			restoreContentEditableRange(doc, focused, snapshot.start, snapshot.end, false);

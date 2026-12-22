@@ -2,6 +2,12 @@ import type { NativeReadSubscription } from './read-protocol.js';
 import { formatClientError } from '../error-codes.client.generated.js';
 import { ROOT_SUSPENSE, installRootSuspense } from '../rollback-flag.js';
 import {
+	NATIVE_DOM_VALUE_USED,
+	SIGNAL_LIFECYCLE_USED,
+	SIGNAL_STORED_STATE_USED,
+	markSignalLifecycleUsed,
+} from './signal-flags.js';
+import {
 	createDeclaredSignalCell,
 	prepareDeclaredCellOptions,
 	createOwnerScope,
@@ -74,7 +80,7 @@ export const retiredIdentities = new WeakSet<object>();
 registerEarlySignalHydration();
 const documentInstances = new WeakMap<object, Set<object>>();
 const instanceDocuments = new WeakMap<object, object>();
-const frozenDocuments = new WeakMap<object, Promise<void>>();
+let frozenDocuments: WeakMap<object, Promise<void>> | undefined;
 
 /** @internal */
 export function isScope(owner: SignalOwner): owner is OwnerScope {
@@ -97,8 +103,10 @@ function resolveIdentity(identity: object, scopeKey: string, owner: SignalOwner)
 		scope = createOwnerScope(scopeKey);
 		identityScopes.set(identity, scope);
 		scopeOwners.set(scope, owner);
-		const barrier = frozenDocuments.get(isRendererOwner(owner) ? owner.documentOwner : owner);
-		if (barrier !== undefined) (scope as ScopeImpl).readBarrier = barrier;
+		if (SIGNAL_LIFECYCLE_USED && frozenDocuments !== undefined) {
+			const barrier = frozenDocuments.get(isRendererOwner(owner) ? owner.documentOwner : owner);
+			if (barrier !== undefined) (scope as ScopeImpl).readBarrier = barrier;
+		}
 	}
 	return scope;
 }
@@ -114,8 +122,10 @@ export function initializeDocumentSignalOwner(owner: SignalOwnerIdentity, seed: 
 	}
 	// The owner scope validates and copies the seed before publishing any ownership.
 	const scope = createSeededOwnerScope(owner.scopeKey, seed);
-	const barrier = frozenDocuments.get(owner);
-	if (barrier !== undefined) (scope as ScopeImpl).readBarrier = barrier;
+	if (SIGNAL_LIFECYCLE_USED && frozenDocuments !== undefined) {
+		const barrier = frozenDocuments.get(owner);
+		if (barrier !== undefined) (scope as ScopeImpl).readBarrier = barrier;
+	}
 	identityScopes.set(owner, scope);
 	scopeOwners.set(scope, owner);
 }
@@ -213,6 +223,7 @@ function supersedeOwner(owner: SignalOwner): boolean {
 
 /** @internal A document may freeze read work without retiring data or accepted writes. */
 export function createSignalOwnerLifecycle(owner: SignalOwner) {
+	markSignalLifecycleUsed();
 	installRootSuspense();
 	if (isRendererOwner(owner)) throw new TypeError(formatClientError(157));
 	let barrier: Promise<void> | undefined;
@@ -237,7 +248,7 @@ export function createSignalOwnerLifecycle(owner: SignalOwner) {
 			barrier = new Promise<void>((resolve) => {
 				release = resolve;
 			});
-			frozenDocuments.set(owner, barrier);
+			(frozenDocuments ??= new WeakMap()).set(owner, barrier);
 			const existing = scopes();
 			// Mark the whole document before abort handlers can cross instance scopes.
 			for (const scope of existing) scope.readBarrier = barrier;
@@ -247,7 +258,7 @@ export function createSignalOwnerLifecycle(owner: SignalOwner) {
 			if (this.retired || barrier === undefined) return;
 			const existing = scopes();
 			barrier = undefined;
-			frozenDocuments.delete(owner);
+			frozenDocuments?.delete(owner);
 			for (const scope of existing) scope.readBarrier = undefined;
 			release?.();
 			release = undefined;
@@ -259,7 +270,7 @@ export function createSignalOwnerLifecycle(owner: SignalOwner) {
 		retire() {
 			if (disposed) return;
 			disposed = true;
-			frozenDocuments.delete(owner);
+			frozenDocuments?.delete(owner);
 			const existing = scopes();
 			// Facade retirement also prevents a later descriptor from creating a new scope.
 			for (const instance of documentInstances.get(owner) ?? []) retiredIdentities.add(instance);
@@ -416,53 +427,23 @@ export abstract class Descriptor<T, H extends SignalHandle<T>> implements OwnerB
 	}
 
 	/**
-	 * A body declares its derived$ and query$ again on every render, so a closure
-	 * that captures one captures a new descriptor each time. It still reads the
-	 * cell the committed closure reads, unless this render presents a redeclared
-	 * definition of that cell through a private view. Compared by identity, every
-	 * such closure would run again on every render, and a result that never
-	 * compares equal (a pending read, a new error or object) would make its
-	 * readers render, and declare it, again without end.
-	 */
-	[SIGNAL_SAME_CAPTURE](committed: unknown, owner: object): boolean {
-		if (
-			this.site === undefined ||
-			!(committed instanceof Descriptor) ||
-			committed.constructor !== this.constructor ||
-			committed.key !== this.key ||
-			committed.site !== this.site ||
-			committed.owner !== this.owner
-		)
-			return false;
-		try {
-			const token = readerOwner(this.owner, owner as OwnerScope);
-			const target = resolveDescriptorOwner(this.site, token) as ScopeImpl;
-			// An alias may have read the cell even if this descriptor did not.
-			// Without a cell, reevaluate the closure: it may still guard this read,
-			// and keeping its old capture would select stale props on first use.
-			if (!target.nodes.has(this.key)) return false;
-			return !isDeclarationView(this.resolvedCell(target, token));
-		} catch {
-			return false;
-		}
-	}
-
-	/**
 	 * `token` is the owner the reader resolved. Only the declaring owner's cell
 	 * belongs to the render that evaluated this declaration; a component that
 	 * received the handle declares its own cell in its own render.
 	 */
-	private resolvedCell(target: OwnerScope, token: SignalOwner): H {
+	protected resolvedCell(target: OwnerScope, token: SignalOwner): H {
 		let cell = this.cells.get(target);
 		if (!cell) {
 			// An accepted view resolves to its canonical cell from now on. A render
 			// declares in one owner, so one slot covers the common case; another
 			// owner's view is found again through its cell's staged declaration.
-			const view = this.view;
-			if (view !== undefined && this.viewOwner === target && !isRetiredDeclarationView(view))
-				return view;
+			if (SIGNAL_STORED_STATE_USED) {
+				const view = this.view;
+				if (view !== undefined && this.viewOwner === target && !isRetiredDeclarationView(view))
+					return view;
+			}
 			cell = this.create(target, token === this.owner ? this.invocation : 0);
-			if (isDeclarationView(cell)) {
+			if (SIGNAL_STORED_STATE_USED && isDeclarationView(cell)) {
 				this.view = cell;
 				this.viewOwner = target;
 			} else this.cells.set(target, cell);
@@ -498,17 +479,19 @@ export abstract class Descriptor<T, H extends SignalHandle<T>> implements OwnerB
 
 	private readNativeDom(): T {
 		const cell = this.resolve();
-		const observer = getNativeReadObserver() as
-			| (ReturnType<typeof getNativeReadObserver> & {
-					__domHandle?: unknown;
-					__domResolved?: unknown;
-			  })
-			| null;
-		if (
-			observer?.__domHandle === this &&
-			this[NATIVE_DOM_VALUE] === Descriptor.prototype[NATIVE_DOM_VALUE]
-		)
-			observer.__domResolved = cell;
+		if (NATIVE_DOM_VALUE_USED) {
+			const observer = getNativeReadObserver() as
+				| (ReturnType<typeof getNativeReadObserver> & {
+						__domHandle?: unknown;
+						__domResolved?: unknown;
+				  })
+				| null;
+			if (
+				observer?.__domHandle === this &&
+				this[NATIVE_DOM_VALUE] === Descriptor.prototype[NATIVE_DOM_VALUE]
+			)
+				observer.__domResolved = cell;
+		}
 		return cell.get();
 	}
 
@@ -598,6 +581,55 @@ class SignalDescriptor<T> extends Descriptor<T, WritableSignal<T>> implements Wr
 	set(value: T | ((previous: T) => T)): void {
 		this.resolve().set(value);
 	}
+}
+
+let descriptorSameCaptureInstalled = false;
+
+/**
+ * @internal A body declares derived$ and query$ again on every render, so a
+ * closure capturing any Descriptor (including a SignalDescriptor) compares
+ * cell identity instead of descriptor identity. Installed only when a
+ * redeclarable descriptor is created, so signal$-only bundles omit it.
+ */
+export function installDescriptorSameCapture(): void {
+	if (descriptorSameCaptureInstalled) return;
+	descriptorSameCaptureInstalled = true;
+	(
+		Descriptor.prototype as unknown as {
+			[SIGNAL_SAME_CAPTURE](committed: unknown, owner: object): boolean;
+		}
+	)[SIGNAL_SAME_CAPTURE] = function (
+		this: Descriptor<unknown, SignalHandle<unknown>>,
+		committed: unknown,
+		owner: object,
+	): boolean {
+		if (
+			this.site === undefined ||
+			!(committed instanceof Descriptor) ||
+			committed.constructor !== this.constructor ||
+			committed.key !== this.key ||
+			committed.site !== this.site ||
+			committed.owner !== this.owner
+		)
+			return false;
+		try {
+			const token = readerOwner(this.owner, owner as OwnerScope);
+			const target = resolveDescriptorOwner(this.site, token) as ScopeImpl;
+			// An alias may have read the cell even if this descriptor did not.
+			// Without a cell, reevaluate the closure: it may still guard this read,
+			// and keeping its old capture would select stale props on first use.
+			if (!target.nodes.has(this.key)) return false;
+			return !isDeclarationView(
+				(
+					this as unknown as {
+						resolvedCell(target: OwnerScope, token: SignalOwner): SignalHandle<unknown>;
+					}
+				).resolvedCell(target, token),
+			);
+		} catch {
+			return false;
+		}
+	};
 }
 
 /** @internal Scalar and general derivations share the same public handle. */
@@ -700,6 +732,7 @@ export function __derivedScalarAt<T>(
 	const explicit = signalOptionsKey(options);
 	site ??= explicit;
 	const key = declarationKey(site, descriptorKey(site, explicit));
+	installDescriptorSameCapture();
 	const sequence = signalDeclarationSequence(site);
 	return new DerivedDescriptor(
 		key,

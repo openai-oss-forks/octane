@@ -1,7 +1,6 @@
 /** @jsxImportSource octane */
 'use client';
 import * as React from 'octane';
-import { useIsoLayoutEffect } from '@octanejs/base-ui-utils/useIsoLayoutEffect';
 import { useStableCallback } from '@octanejs/base-ui-utils/useStableCallback';
 import { ownerDocument } from '@octanejs/base-ui-utils/owner';
 import { clamp } from '@octanejs/base-ui-utils/clamp';
@@ -102,19 +101,25 @@ export function useDrawerSnapPoints() {
 		}
 	});
 
-	useIsoLayoutEffect(() => {
+	// OCTANE DIVERGENCE[nested-drawer-resize][ordinary:base-ui-nested-drawer-resize]:
+	// only snap points read the viewport height, so the viewport is observed only when the drawer
+	// has them. A viewport sized by its popup follows a nested drawer's height during that drawer's
+	// resize delivery, where the browser would report its resize as an undelivered notification.
+	const hasSnapPoints = Boolean(snapPoints && snapPoints.length > 0);
+
+	React.useLayoutEffect(() => {
 		measureViewportHeight();
 
-		if (!viewportElement || typeof ResizeObserver !== 'function') {
+		if (!viewportElement || !hasSnapPoints || typeof ResizeObserver !== 'function') {
 			return undefined;
 		}
 
-		const resizeObserver = React.createResizeObserver(measureViewportHeight);
+		const resizeObserver = new ResizeObserver(measureViewportHeight);
 		resizeObserver.observe(viewportElement);
 		return () => {
 			resizeObserver.disconnect();
 		};
-	}, [measureViewportHeight, viewportElement]);
+	});
 
 	const resolvedSnapPoints = React.useMemo<ResolvedDrawerSnapPoint[]>(() => {
 		if (!snapPoints || snapPoints.length === 0 || viewportHeight <= 0 || popupHeight <= 0) {

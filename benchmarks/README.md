@@ -95,6 +95,7 @@ runner loops their per-target invocations and merges them),
 **universal-template-events**, **universal-native-hover**, **universal-owner-drafts**,
 **universal-hook-slot**,
 **universal-draft-lookup**, **scoped-descriptor-shapes**, **memo-wrapper-shapes**,
+**runtime-object-shapes**,
 **universal-external-store**,
 **lynx-render**, **lynx-bundle-size**, **tsrx-renderer-validation-ranges**, and
 **tsrx-local-component-name-catalog** are Node-only,
@@ -337,7 +338,7 @@ internally, get their own baseline and guard namespace.
 | `external-store-integrations` | external-store-integrations | none (builds) | real Zustand stores, Jotai atoms, and TanStack Query caches with selector fan-out, query invalidation, and seven-framework cleanup gates |
 | `store-selector-fanout` | store-selector-fanout | none (builds) | 512 subscribers reading one store through a `with-selector`-shaped selector, 20 unrelated parent re-renders with the store untouched, and deterministic selector-invocation counts beside render and snapshot counts |
 | `hook-store-composition` | hook-store-composition | none (builds) | matched direct/nested callbacks and actual Octane Zustand traditional/MobX bindings; separate production timings, named-work counts, and observable identity/update/cleanup controls |
-| `base-ui-components` | base-ui-components | none (builds) | production `@octanejs/base-ui` Select, Menu, Combobox, Dialog, and Toast: 24-instance mount, ten parent re-renders reaching every Root and Trigger, and opening every popup, each checked in the timed task; `BASE_UI_BENCH_ROOT` builds another checkout for a paired A/B |
+| `base-ui-components` | base-ui-components | none (builds) | production `@octanejs/base-ui` Select, Menu, Combobox, Dialog, Drawer, Navigation Menu, Collapsible, Accordion, and Toast: 24-instance mount, ten parent re-renders reaching every Root and Trigger, and opening every popup, each checked in the timed task; `BASE_UI_BENCH_ROOT` builds another checkout for a paired A/B |
 | `layout-churn` | layout-churn | none (headless Chromium) | Chromium layout passes and layout time when 100 and 400 rows size a bar from a measured label: interleaved layout effects, a writing `useLayoutSnapshot` measurement, and an interleaved handler loop, against batched controls with equal final geometry |
 | `scheduler-responsiveness` | scheduler-responsiveness | none (builds) | real controlled typing during eight 512-subscriber store updates at 6× CPU throttling, with focus, caret, frame, and notification gates |
 | `suspense-recovery` | suspense-recovery | none (builds) | seven-framework visible async pending, rejection, retry, cancellation, and stale-response correctness |
@@ -389,6 +390,7 @@ internally, get their own baseline and guard namespace.
 | `universal-draft-lookup` | universal-draft-lookup | none (Node-only) | root-owned ref lookups from 0, 1, 128, and 1,024 changing child owners, with own-ref and plain-object controls and host, state, and structural-command checks |
 | `scoped-descriptor-shapes` | scoped-descriptor-shapes | none (Node-only) | production client/server scoped element and value descriptor creation, reads, enumeration, cloning, Children.map and SSR, with plain-element controls and deferred-child/key/order checks |
 | `memo-wrapper-shapes` | memo-wrapper-shapes | none (Node-only) | production client/server creation and metadata reads across 128 and 1,024 distinct memo wrappers, with plain-function/data-only controls, live defaults, static-hoisting checks, and untimed V8 shape diagnostics |
+| `runtime-object-shapes` | runtime-object-shapes | none (Node-only) | untimed V8 fast-properties gate for the record an attached native-read witness controller shares with its collector, with nested, detached and replayed witness outcome controls; `run.mjs` there stays a manual runtime-bundle diagnostic |
 | `universal-external-store` | universal-external-store | none (Node-only) | 128 native universal store subscribers, getter/subscribe identity controls, notification bursts, and deterministic subscription-lifetime and state-projection guards |
 | `lynx-render` | lynx-render | none (Node-only) | dual-thread Lynx render CPU: empty startup, create 1,000 and 10,000 keyed rows through the real background root, transport, and main receiver over a cheap fake Element PAPI, plus a gate that a native tap reaches its background handler via the engine `publishEvent` receiver |
 | `lynx-table` | lynx-table | none (Node-only; separate Chromium harness) | deterministic per-operation wire cost of the cross-framework krausest table (command counts and serialized commit bytes vs a changed-rows floor) through the real dual-thread path and real tap tokens |
@@ -521,6 +523,14 @@ install. The `octane/behavior` fixture adopts existing DOM,
 registers an externally owned range, handles a native click, and disposes its
 owners and handlers while preserving the original nodes. Both production builds
 reject renderer, compiler, and server modules.
+
+Run `node benchmarks/bundle-size/run-minimal.mjs guest-home` to compare the
+ordinary and compiled TanStack Router entries on the same server-rendered
+reading list. Both builds use default transition and function form action support.
+The client adopts a form, updates a signal from input, moves a keyed row on
+submission and navigates to a second route. Each build reports the renderer,
+signals and total client bytes, compressed per chunk, using the split below.
+The total includes the router and the code that exercises the page.
 
 The `split-shell` fixture ships the way a production Rolldown and oxc application
 does: ESM chunks whose `codeSplitting` groups put Octane's signal engine and the

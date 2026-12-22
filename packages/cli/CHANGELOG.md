@@ -1,5 +1,63 @@
 # @octanejs/cli
 
+## 0.4.6
+
+### Patch Changes
+
+- 64fae12: `octane doctor --scope changed --base <ref>` takes the merge base with that branch or commit instead of `origin/HEAD`. Without a remote default branch, the base is `HEAD`, so commits made during a task were not part of the change and a run could pass with exit 0 over them; passing the commit the task started from checks them. `--base` is a usage error when git finds no merge base with it, and without `--scope changed`.
+
+## 0.4.5
+
+### Patch Changes
+
+- a3b0013: Honor the last JSON flag when reporting CLI errors and ignore JSON flags passed after the argument terminator.
+- 26160c0: `octane doctor` now checks code as well as setup, scores the project, and can check only your change.
+
+  - It reports every finding `octane analyze` reports, across `.tsrx` and Octane-owned `.tsx` modules. In modules that have not opted into Strong mode, it also reports Strong checks as advisory findings, and it reports uses of deprecated `octane` and `@octanejs/*` APIs. Rules come from the installed `octane`; an `octane` too old to ship them gets compiler findings from the CLI's own copy.
+  - Each finding has a category, a severity, its fix, and a docs link, and the run ends with a 0–100 score. JSON adds `findings`, `score`, `rulesSource`, `octaneVersion`, `skipped`, `partial`, and `scope`, and keeps every existing field.
+  - `--scope changed` reports only the code findings your change introduced against the merge base, with the score before and after. Setup checks still run.
+  - Behavior change: doctor now exits with code 3 when a code finding has error severity, as `octane analyze` does, and the JSON `ok` field is `false` in the same case (`summary` still counts setup checks only). `--only` and `--category` still run setup checks alone, and `--fix` still repairs setup only.
+- 9a4a749: Read JSONC configuration files saved with a UTF-8 byte order mark so the CLI can detect their TypeScript settings.
+
+## 0.4.4
+
+### Patch Changes
+
+- d46ad90: Strong mode reports signal writes (`.set()`), component state/reducer updates, and DOM writes inside `derived$` computations at compile time (`OCTANE_STRONG_DERIVED_WRITE`), whether the `derived$` is declared at module scope, in a store factory, or inside a component. Async `derived$` loaders awaiting `fetch` or `module server` functions and writes in `action$` or event handlers remain valid.
+- 77c4f90: Strong mode rejects a static `id` on an element that every row of an `@for` renders (`OCTANE_STRONG_FOR_STATIC_ID`). Such a list puts duplicate IDs in the document, and a label or ARIA attribute that points at one finds only the first row. Call `useId()` in the row, or derive the ID from the row's key.
+
+  Strong mode also checks code in an `@for` row that depends on the item, such as `{item ? ref.current : null}`. It treated the item as always `undefined` and skipped that code.
+- f77b289: Strong mode rejects reassigning a component-local or hook-local `let` or `var` after render (`OCTANE_STRONG_LOCAL_REASSIGNMENT`) — in event handlers, effects, cleanups, ref callbacks, timers, microtasks, promise callbacks, or after an `await`. Reassignment during render, in synchronous render callbacks (known array methods, IIFEs), and on locals declared inside the callback itself remains valid.
+- 0d2386b: `octane analyze --fix` no longer rewrites `{cond && <X />}` to `@if` where that changes behavior: when the JSX contains a component with children or calls a hook, or when the `&&` is directly inside a component. `OCTANE_STRONG_LOGICAL_JSX` still reports these, and the change is left to you. After `&&` a component receives its children as a value, a string or an element, and a hook belongs to the enclosing component. In an `@if` arm the component receives a render block, and the hook's state ends when the arm hides.
+- 9ec0f43: Strong mode rejects `{cond && <JSX>}` in `.tsrx` template children (`OCTANE_STRONG_LOGICAL_JSX`) in favor of `@if` and attaches a deterministic `--fix` suggestion. Using `@if` routes conditional markup through compiled template branches and prevents falsy numbers like `0` or `NaN` from leaking as text. The React codemod also wraps unproven `&&` JSX guards in Strong migrations with `@{ const child = ...; <>{child}</> }` so numeric children, single evaluation, and TypeScript narrowing are preserved.
+- 3b6ecc2: Add Strong mode compiler diagnostics for renderer-mismatched hook imports (`OCTANE_STRONG_WRONG_RENDERER_HOOK`), prop mutation during render (`OCTANE_STRONG_RENDER_PROP_MUTATION`), module-level variable writes during render (`OCTANE_STRONG_RENDER_MODULE_STATE_WRITE`), conditional or post-early-return hooks in React mode (`OCTANE_STRONG_REACT_HOOK_ORDER`), missing captured values in explicit `useMemo` dependency arrays (`OCTANE_STRONG_EXPLICIT_DEPENDENCIES`), component definitions created during render (`OCTANE_STRONG_NESTED_COMPONENT`), and JSX created inside a JavaScript `try/catch` during render (`OCTANE_STRONG_TRY_JSX`), update the CLI and MCP Strong diagnostic catalogs and migration skill, and align `@octanejs/remix-router` and `@octanejs/tanstack-router` Strong modules with the new checks.
+
+## 0.4.3
+
+### Patch Changes
+
+- b4a5a99: Strong mode no longer lets a deferral hide a state update or signal write from
+  the effect setup check. Effect setup and callback refs now report
+  `OCTANE_STRONG_EFFECT_STATE_UPDATE` and `OCTANE_STRONG_REF_STATE_UPDATE` for a
+  write in a callback they schedule with `setTimeout` at any delay,
+  `requestAnimationFrame`, or `requestIdleCallback`, as they already did for
+  `queueMicrotask` and a zero-delay `setTimeout`. This covers `window.` and bound or
+  destructured aliases, nested frames, and self-rescheduling timer and frame loops.
+  The diagnostics now point the write at the event handler that causes the change,
+  or the reducer or transition that handler starts, which also starts any delay.
+  `setInterval` callbacks and timers scheduled from an event handler are unchanged.
+- 8c9bcf3: Strong mode now checks Octane's built-in hooks when a module reaches them through another module that only re-exports or renames them, such as `export { useLayoutEffect as useIsoLayoutEffect } from 'octane'`, `export const useX = React.useLayoutEffect`, or an SSR guard whose server branch is a function that does nothing. A call through such an import reports exactly what a direct call reports. Hooks with bodies of their own stay trusted.
+
+  - The bundler compiler follows each `use*` import of a Strong module through re-exports, `export *`, and module `const` aliases, in the same package or another one, and passes what it proves to the compiler as `builtinHookImports`. Vite, Rspack, and Rsbuild builds get the checks without configuration, and every module the walk reads is watched.
+  - `octane analyze` passes the same facts, so `--strong-preview` and Strong runs report these findings too.
+  - `compile`, `collectDiagnostics`, `slotHooks`, and `compileToVolarMappings` accept `builtinHookImports` directly. A single module compiled without it, or an import that goes through a bundler alias, is still trusted.
+  - Only Strong diagnostics read these facts, so compiled output does not change.
+- 7d026c4: Strong mode now accepts `flushSync` where it does its job: in event handlers, interval and external subscription callbacks, and pending promise callbacks, where later code in the same task must observe an update. It no longer reports `OCTANE_STRONG_COMPAT_IMPORT` for a `flushSync` import or namespace access. `unstable_batchedUpdates` and `StrictMode` are still compatibility imports.
+
+  The new `OCTANE_STRONG_FLUSH_SYNC` error reports a `flushSync` call that runs during render, including in updaters, reducers, and render callbacks, or in effect setup or cleanup or a callback ref. These are the places where the runtime already reports the call in development. Callbacks that setup defers with `startTransition`, `queueMicrotask`, `Promise.resolve().then`, `setTimeout`, `requestAnimationFrame`, or `requestIdleCallback` count as setup, as they do for state updates. The check follows local helpers, aliases, and Effect Events.
+
+  Updates inside a `flushSync` callback are checked as if the callback ran where `flushSync` is called. A continuation of pending work in an effect therefore still needs the cleanup proof that `OCTANE_STRONG_EFFECT_DATA_FETCH` asks for, and the callback cannot hide it. Compiled output does not change.
+
 ## 0.4.2
 
 ### Patch Changes

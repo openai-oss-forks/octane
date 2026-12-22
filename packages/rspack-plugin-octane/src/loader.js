@@ -1,7 +1,12 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import remapping from '@jridgewell/remapping';
-import { canonicalModuleId, cleanModuleId, createOctaneCompiler } from 'octane/compiler/bundler';
+import {
+	canonicalModuleId,
+	cleanModuleId,
+	createOctaneCompiler,
+	moduleBlockRequest,
+} from 'octane/compiler/bundler';
 import { resolveRendererForFile } from 'octane/compiler/renderers';
 import {
 	clearCssModuleBuildInfo,
@@ -16,6 +21,7 @@ import {
 } from './shared.js';
 import { loadDescriptorChildrenImports } from './descriptor-children.js';
 import { textTypeFactsForLoader } from './text-types.js';
+import { WORKER_HOSTS, workerBlockKey, workerUrlModule } from './worker-host.js';
 import {
 	clearVoidComponentBuildInfo,
 	finishVoidComponents,
@@ -148,8 +154,30 @@ export default function octaneLoader(source, inputSourceMap) {
 		});
 		const id = realModuleId(this.resource ?? this.resourcePath);
 		const authoredSource = String(source);
+		const blockRequest = moduleBlockRequest(id);
+		if (blockRequest === 'worker-url' || blockRequest === 'shared-worker-url') {
+			const key = workerBlockKey(root, cleanModuleId(id));
+			this.callback(
+				null,
+				workerUrlModule(
+					key,
+					environment === 'client' && this.hot === true,
+					options.crossOriginWorkerHost,
+					WORKER_HOSTS[blockRequest],
+					options.sharedWorkerHost === 'dataWorker',
+				),
+			);
+			return;
+		}
+		// `x.tsrx?server` and the worker's requests hold only a block, so none of
+		// the component preparation below applies.
+		const blockOnly = blockRequest !== null;
 		const textTypeCandidate =
-			options.textTypes !== undefined && this.mode === 'production' && !dev && this.hot !== true;
+			!blockOnly &&
+			options.textTypes !== undefined &&
+			this.mode === 'production' &&
+			!dev &&
+			this.hot !== true;
 		let textTypeFilename;
 		if (textTypeCandidate) {
 			const file = cleanModuleId(id);
@@ -179,25 +207,30 @@ export default function octaneLoader(source, inputSourceMap) {
 			// their generic output for a later one-shot typed build either.
 			this.cacheable?.(false);
 		}
+		// A worker's child compiler holds no project and is never in watch mode
+		// itself, so both come from the page's compiler, its root.
+		const textTypeCompiler = this._compiler?.root;
 		const textTypes =
 			textTypeFilename !== undefined &&
-			this._compiler?.watchMode !== true &&
-			this._compiler?.options?.watch !== true;
+			textTypeCompiler?.watchMode !== true &&
+			textTypeCompiler?.options?.watch !== true;
 		const cssModuleConstants =
-			this[CSS_MODULE_CONTEXT_KEY]?.enabled === true
+			!blockOnly && this[CSS_MODULE_CONTEXT_KEY]?.enabled === true
 				? prepareCssModuleConstants(this, compiler, authoredSource, id, {
 						environment,
 						hmr,
 						dev,
 					})
 				: null;
-		const voidComponents = prepareVoidComponents(this, authoredSource, id, {
-			environment,
-			hmr,
-			dev,
-			profile,
-		});
-		const finish = (clientOnlyImports, isDescriptorChildrenImport, textTypeFacts, callback) => {
+		const voidComponents = blockOnly
+			? null
+			: prepareVoidComponents(this, authoredSource, id, {
+					environment,
+					hmr,
+					dev,
+					profile,
+				});
+		const finish = (clientOnlyImports, componentContracts, textTypeFacts, callback) => {
 			try {
 				const result = compiler.transform(authoredSource, id, {
 					environment,
@@ -205,7 +238,7 @@ export default function octaneLoader(source, inputSourceMap) {
 					dev,
 					profile,
 					...(clientOnlyImports.length > 0 ? { clientOnlyImports } : null),
-					...(isDescriptorChildrenImport === null ? null : { isDescriptorChildrenImport }),
+					...componentContracts,
 					...(textTypeFacts === undefined ? null : { textTypeFacts }),
 					...cssModuleConstants?.transformOptions,
 					...voidComponents?.transformOptions,
@@ -229,7 +262,7 @@ export default function octaneLoader(source, inputSourceMap) {
 					transformKind: result.kind,
 					...(result.streamedSignals === true ? { streamedSignals: true } : null),
 					serverRpc:
-						result.kind === 'compile' &&
+						(result.kind === 'compile' || result.kind === 'server-stubs') &&
 						(result.code.includes('_$__serverRpc') ||
 							result.code.includes('export const _$_server_$_')),
 					...(Array.isArray(result.independentWidgets) && result.independentWidgets.length > 0
@@ -256,6 +289,7 @@ export default function octaneLoader(source, inputSourceMap) {
 				? compiler.clientReferenceForFile(id)
 				: null;
 		const needsServerImports =
+			!blockOnly &&
 			environment === 'server' &&
 			currentReference === null &&
 			typeof this.getResolve === 'function';
@@ -263,6 +297,7 @@ export default function octaneLoader(source, inputSourceMap) {
 			? compiler.findServerImportRequests(authoredSource, id)
 			: [];
 		const mayUseDescriptorImports =
+			!blockOnly &&
 			typeof this.getResolve === 'function' &&
 			(environment !== 'server' || currentReference === null) &&
 			/\.(?:tsrx|tsx)$/.test(cleanModuleId(id)) &&
@@ -275,7 +310,7 @@ export default function octaneLoader(source, inputSourceMap) {
 				mayUseDescriptorImports ? loadDescriptorChildrenImports(this, authoredSource, id) : null,
 				textTypes
 					? textTypeFactsForLoader(
-							this._compiler,
+							textTypeCompiler,
 							options.textTypes.tsconfig,
 							compilerOptions.renderers,
 							cleanModuleId(id),
@@ -288,8 +323,8 @@ export default function octaneLoader(source, inputSourceMap) {
 						}))
 					: undefined,
 			]).then(
-				([imports, descriptorImport, textTypeFacts]) =>
-					finish(imports, descriptorImport, textTypeFacts, asyncCallback),
+				([imports, componentContracts, textTypeFacts]) =>
+					finish(imports, componentContracts, textTypeFacts, asyncCallback),
 				(error) => asyncCallback(error instanceof Error ? error : new Error(String(error))),
 			);
 			return;

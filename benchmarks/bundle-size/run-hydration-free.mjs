@@ -88,6 +88,8 @@ const clients = [
 		['prop-attributes', 'tsrx'],
 		['context', 'tsrx'],
 		['suspense-transition', 'tsrx'],
+		['activity-only', 'tsrx'],
+		['activity-transition', 'tsrx'],
 	].map(([id, extension]) => ({
 		name: `${id}-vite`,
 		bundler: 'vite',
@@ -245,7 +247,9 @@ const rootRanges = resolveDeclarationRanges(
 		{ name: 'createRoot', source: 'runtime.ts' },
 		{ name: '__createVoidRoot', source: 'runtime.ts' },
 		{ name: '__createVoidRootDefaultOptions', source: 'runtime.ts' },
+		{ name: '__createVoidRootPlainOptions', source: 'runtime.ts' },
 		{ name: '__createRootDefaultOptions', source: 'runtime.ts' },
+		{ name: '__createRootPlainOptions', source: 'runtime.ts' },
 	],
 );
 const retainedBy = (maps, candidates) => {

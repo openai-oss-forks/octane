@@ -11,7 +11,7 @@
 // default client minifier (`'oxc'`); Vite's `'esbuild'` mode would turn off
 // Rolldown's own minifier and the dead-code elimination that comes with it.
 // esbuild scenarios represent esbuild users and keep esbuild's `minify: true`.
-// The split-shell scenario builds a multi-chunk ESM application whose
+// Each split scenario builds a multi-chunk ESM application whose
 // `codeSplitting` groups put Octane's runtime and signal engine in chunks of
 // their own, and reports each group's chunk beside the whole application.
 process.env.NODE_ENV = 'production';
@@ -63,6 +63,8 @@ const existingScenarios = [
 	['deferred-hydration', 'tsrx'],
 	['hydrate-frame', 'ts'],
 	['suspense-transition', 'tsrx'],
+	['activity-only', 'tsrx'],
+	['activity-transition', 'tsrx'],
 	['render-errors', 'tsrx'],
 	['server-hooks', 'ts'],
 	['server-render', 'ts'],
@@ -86,6 +88,8 @@ const streamClaimFreeClientScenarios = new Set([
 	'prop-attributes',
 	'context',
 	'suspense-transition',
+	'activity-only',
+	'activity-transition',
 ]);
 const signalFreeClientScenarios = new Set([
 	'cli-spa-starter',
@@ -100,6 +104,9 @@ const signalFreeClientScenarios = new Set([
 	'hydrate-root',
 	'deferred-hydration',
 	'suspense-transition',
+	'activity-only',
+	'activity-transition',
+	'render-errors',
 ]);
 // Renderer clients that never hydrate and render no binding view. A dynamic
 // text hole must not retain the hydration range-marker validator for them.
@@ -164,6 +171,15 @@ const bindingScenarios = [
 		forbidden: /\/packages\/usehooks-ts\/src\/timing\.ts$/,
 	},
 ];
+// Keep the fixture in the router workspace so both public entries resolve there.
+const guestDirectory = path.join(repository, 'packages/tanstack-router/tests/_fixtures/guest-home');
+const guestHome = {
+	id: 'guest-home',
+	name: 'guest-home',
+	bundler: 'vite-split',
+	entry: path.join(guestDirectory, 'client.ts'),
+	server: path.join(guestDirectory, 'server.ts'),
+};
 const splitShell = path.join(directory, 'fixtures/split-shell');
 const scenarios = [
 	...existingScenarios.map(([id, extension]) => ({
@@ -178,6 +194,16 @@ const scenarios = [
 		bundler: 'vite-split',
 		entry: path.join(splitShell, 'client.ts'),
 		server: path.join(splitShell, 'server.ts'),
+	},
+	guestHome,
+	{
+		...guestHome,
+		name: 'guest-home-compiled',
+		resolve: {
+			alias: [
+				{ find: /^@octanejs\/tanstack-router$/, replacement: '@octanejs/tanstack-router/compiled' },
+			],
+		},
 	},
 	...['vite', 'esbuild'].map((bundler) => ({
 		id: 'behavior-root',
@@ -301,7 +327,6 @@ const effectControls = {
 		'runRegisteredLayoutEffects',
 		'finishEffectRender',
 		'runEffectCleanupCallback',
-		'drainCommitRefs',
 	],
 	'binding-hooks': [
 		'drainRegisteredPassivePhase',
@@ -374,6 +399,9 @@ const eventDelegationDeclarations = [
 	'buildDelegatedPath',
 	'prepareDelegatedEvent',
 	'invokeEventSlot',
+	'stopDelegatedPropagation',
+	'stopImmediateNativePropagation',
+	'delegatedFrameFor',
 ];
 const focusPreservationDeclarations = [
 	'captureFocusSelection',
@@ -385,7 +413,161 @@ const focusPreservationDeclarations = [
 	'captureQueuedFocusSelection',
 	'restoreQueuedFocusSelection',
 ];
-const listAndSlotTeardownDeclarations = ['placeRoots', 'placeRun', 'unmountSlot', 'releaseLiteArm'];
+const listAndSlotTeardownDeclarations = [
+	'placeRoots',
+	'placeRun',
+	'unmountSlot',
+	'releaseLiteArm',
+	'rehomeSlot',
+	'replaceSharedBlockBoundary',
+];
+const catchHandlerDeclarations = ['findTryHandler', 'resolveTeardownHandler'];
+const hookCellDeclarations = [
+	'discardHookFolds',
+	'restoreRenderPhaseUpdate',
+	'commitHookCells',
+	'publishHookCell',
+];
+const commitWorkSlowPathDeclarations = ['drainEffectEventCommitActions', 'drainCommitRefs'];
+const passiveEffectDeclarations = [
+	'drainRegisteredPassivePhase',
+	'drainRegisteredPassiveUnmounts',
+	'scheduleRegisteredPassiveFlush',
+	'flushPassivePostPaint',
+	'schedulePostPaint',
+	'drainPostPaint',
+	'cancelPostPaint',
+	'initPostAfterPaint',
+];
+const mutationEffectDeclarations = ['drainRegisteredMutationEffects', 'runRegisteredLayoutEffects'];
+const captureAndPortalEventDeclarations = [
+	'stopImmediateNativePropagation',
+	'prepareRegisteredPortalEventOwners',
+	'PORTAL_EVENT_PATH_LENGTH',
+	'_delegatedCapture',
+	'runCaptureDispatch',
+	'finishCaptureDispatch',
+];
+const phase5bUnusedDeclarations = [
+	'delegatedEventFlags',
+	'delegateEvents',
+	'clearFlushedTransitions',
+	'canInheritAsyncAction',
+	'reapplyFragmentBindings',
+	'settleNestedUpdateChain',
+	'countPassiveUpdate',
+];
+const phase5dCaptureDeclarations = [
+	'createRootOffscreenCapture',
+	'spliceOffscreenCapture',
+	'discardOffscreenCapture',
+];
+const phase5dVoidRootDeclarations = [
+	'isElementDescriptor',
+	'ROOT_RENDERABLE_BODY',
+	'EMPTY_ROOT_BODY',
+];
+const phase5eSignalOnlyDeclarations = [
+	'createNativeReadPublications',
+	'nativeReadInvocation',
+	'nativeReadEnclosingInvocation',
+	'installDescriptorSameCapture',
+	'setNodeQueuedAt',
+	'getNodeWakeup',
+	'setNodeWakeup',
+	'setNodeInvalidateAttempt',
+	'setNodeRetryRequest',
+];
+const phase5fNonFormSpreadDeclarations = [
+	'setFormAction',
+	'handleFormSubmit',
+	'startTransition',
+	'ensureTransitionDrivers',
+	'beginTransitionSlice',
+	'setFormControlAttr',
+	'setAutoFocus',
+	'queueSignalHostControlAdoption',
+	'snapshotHydrationControl',
+	'consumeHydrationControl',
+	'installEarlyControlBridge',
+];
+const phase5hDeferredHydrationDeclarations = [
+	'tryBlockCore',
+	'mountTry',
+	'handleSuspense',
+	'switchToCatch',
+	'suspenseRetryBatchForSubtree',
+	'findScheduledVisibilityOwner',
+	'renderVisibleTry',
+	'attemptHiddenReveal',
+	'createHydrationSuspense',
+	'createHydrateBoundaryBody',
+];
+const phase5jDeferredHydrationDeclarations = [
+	'collectHydrateContexts',
+	'serverHydrateContexts',
+	'forgetShadowedContexts',
+	'forEachSubtreeChild',
+	'beginHydrateStreamWait',
+	'hasPendingHydrateStreamReveal',
+	'beginHydratePreload',
+	'beginProceduralHydratePrefetch',
+	'waitForHydratePrefetchStrategy',
+	'failHydrateBoundary',
+	'__PermanentStaticHydrate',
+	'preservePermanentStaticHydrationRange',
+];
+const phase5kPositionalListDeclarations = [
+	'lis',
+	'moveBlockBefore',
+	'moveFocusedNodeBefore',
+	'refreshMatchingRowBindings',
+	'sweepAdoptedLeftovers',
+];
+const phase5kDescriptorFreeDeclarations = [
+	...phase5kPositionalListDeclarations,
+	'componentSlotImpl',
+	'noteDeoptRef',
+	'markInputCheckedness',
+	'isHostBlock',
+];
+const phase5lClientOnlyHydrationDeclarations = [
+	'ensureHydrationChildSlots',
+	'ensureHydrationSlots',
+];
+const phase5lClientChildListDeclarations = [
+	...phase5lClientOnlyHydrationDeclarations,
+	'forSlotLinks',
+	'depsEqual',
+];
+const phase5mContextFreeDeclarations = [
+	'promoteMemoAncestry',
+	'forEachSubtreeChild',
+	'drainStoreSyncs',
+];
+const phase5mNoDynamicHostPropsDeclarations = ['dangerouslySetInnerHTMLOwnsChild'];
+const phase5mBranchFreeDeclarations = ['markerlessBranchRoots'];
+const phase5nActivitySuspenseFreeDeclarations = [
+	'tryBlockCore',
+	'mountTry',
+	'handleSuspense',
+	'switchToCatch',
+	'switchToCatchInner',
+	'commitResumeInner',
+	'attemptHiddenReveal',
+	'attemptHiddenRevealInner',
+	'renderVisibleTry',
+	'wrapVisibleTrySlice',
+	'hideTryContentAndMountPending',
+	'findScheduledVisibilityOwner',
+	'findSuspenseHiddenTry',
+	'findTryHandler',
+	'dropCaptureWindow',
+	'hideActivityRefs',
+	'deactivateScope',
+	'suspendHiddenActivity',
+	'withholdHiddenActivityInsertions',
+];
 const optionalSignalGraphDeclarations = [
 	'AdoptionFrameImpl',
 	'decodeSeed',
@@ -416,7 +598,95 @@ const optionalSignalGraphDeclarations = [
 	'finishTransitionHookBatch',
 	'placeMarker',
 ];
+const phase5pSignalTransitionFreeDeclarations = [
+	'attachNativeReadWitnesses',
+	'buildGraphBridge',
+	'restorePending',
+];
+const phase5pWritableOnlySignalDeclarations = [
+	...phase5pSignalTransitionFreeDeclarations,
+	'publishNode',
+	'commitState',
+	'sameState',
+	'isPlainReady',
+	'releaseRetention',
+	'invalidateNode',
+];
+const phase5qActivityTrackingDeclarations = [
+	'registerActivityPortal',
+	'registerActivityRef',
+	'findActivityRefOwners',
+	'registerActivityInsertionEffect',
+	'nodeAfterPortalRange',
+];
+const phase5rUnkeyedChildListDeclarations = ['reconcileKeyed', 'placeRoots', 'renderLiteListItem'];
+const phase5sRootOnlySignalDeclarations = [
+	'structuralSignalInstanceKey',
+	'signalIdentityKey',
+	'signalIdentityToken',
+];
+const phase5sWritableOnlySignalDeclarations = [
+	'getNodeState',
+	'setNodeState',
+	'getNodeLastState',
+	'setNodeLastState',
+	'buildNodeState',
+	'storeNodeStates',
+	'setStoredState',
+	'setStoredLastState',
+	'dropStoredStates',
+	'retireNodeCold',
+	'retryNode',
+	'isValidLink',
+	'readNode',
+	'observeRead',
+	'strictValue',
+	'readyState',
+	'retiredSnapshot',
+	'SignalIdleError',
+	'queueTransitionBlock',
+	'inCommitCallback',
+	'adoptTransitionQueue',
+	'upgradeTransitionBlock',
+	'scheduleTransitionTask',
+	'postHostTask',
+];
+const phase5tCoreDeclarations = [
+	'bumpContextEpoch',
+	'beginBindingEvent',
+	'markBindingEvent',
+	'HOST_CONTEXT_REQUEST_TAG',
+	'createHostContextRequest',
+];
+const phase5tSignalDeclarations = [
+	'setObserverObserved',
+	'presentQueued',
+	'stopScopeEffects',
+	'hasNativeReadCapture',
+	'NATIVE_TRANSITION_CONSUMER',
+	'presentNativeBatch',
+	'seedKey',
+];
+const phase5uScalarDerivedDeclarations = [
+	'DerivedBinding',
+	'presentDerivedView',
+	'installPendingDerived',
+	'CandidateUnsupportedError',
+	'applyDerivedBridge',
+	'declarationViewFork',
+	'initializeScopeRetention',
+	'consumeScopeSeed',
+	'initialScopeSeed',
+	'retainedScopeSeed',
+];
 const featureControls = {
+	// Streaming SSR's document-root check reads only a @try marker's arm, so
+	// server rendering keeps that narrow reader and drops the full marker parser
+	// with its item-key decoder.
+	'server-render': {
+		dropped: ['parseBindingMarker', 'decodeBindingKey'],
+		kept: ['bindingTryArm'],
+	},
 	'descriptor-children': {
 		dropped: [
 			'renderPortalChild',
@@ -424,14 +694,31 @@ const featureControls = {
 			'useContextInternal',
 			...contextDependencyDeclarations,
 			...memoBailDeclarations,
+			...orderedInputDeclarations,
+			...phase5fNonFormSpreadDeclarations,
+			'FragmentInstance',
+			'mountFragmentRef',
 			'rendererRegionOwnerForBlock',
 			'collectRetiredSignalRetryOwners',
+			...phase5lClientChildListDeclarations,
+			...phase5mContextFreeDeclarations,
+			'refreshMatchingRowBindings',
+			'renderLiteListItem',
 		],
-		kept: ['childSlot', 'tryImplicitBail', ...hostDescriptorRenderer],
+		kept: ['childSlot', 'tryImplicitBail', 'isElementDescriptor', ...hostDescriptorRenderer],
 	},
 	'renderable-holes': {
-		dropped: hostDescriptorRenderer,
-		kept: ['childSlot', 'renderPreparedChildList'],
+		dropped: [
+			...hostDescriptorRenderer,
+			...focusPreservationDeclarations,
+			...phase5kPositionalListDeclarations,
+			...orderedInputDeclarations,
+			...phase5lClientChildListDeclarations,
+			...phase5mContextFreeDeclarations,
+			...phase5mNoDynamicHostPropsDeclarations,
+			...phase5rUnkeyedChildListDeclarations,
+		],
+		kept: ['childSlot', 'renderPreparedChildList', 'reconcileUnkeyed'],
 	},
 	// Components imported through a plain `.ts` re-export index keep their void
 	// proof, so no generic component slot can resolve a host string tag.
@@ -442,12 +729,22 @@ const featureControls = {
 	// A runtime-chosen component under a typeof-function guard cannot be a host
 	// string, so it skips the generic slot's host-tag renderer.
 	'guarded-component-tag': {
-		dropped: ['hostStringTagBody', ...hostDescriptorRenderer],
+		dropped: [
+			'hostStringTagBody',
+			...hostDescriptorRenderer,
+			...focusPreservationDeclarations,
+			...phase5kPositionalListDeclarations,
+			...phase5lClientChildListDeclarations,
+			...phase5mContextFreeDeclarations,
+			...phase5mNoDynamicHostPropsDeclarations,
+			...phase5rUnkeyedChildListDeclarations,
+		],
 		kept: ['componentSlotFunction'],
 	},
 	context: {
 		dropped: [
 			...signalOwnerDeclarations,
+			'stampSignalInstanceKey',
 			...memoBailDeclarations,
 			'rendererRegionOwnerForBlock',
 			...layoutQueueDeclarations,
@@ -457,33 +754,94 @@ const featureControls = {
 	// A provider in a directive arm is as private as one in the template, so it
 	// needs neither the generic child slot nor the host descriptor renderer.
 	'context-arms': {
-		dropped: ['childSlot', ...hostDescriptorRenderer],
+		dropped: [
+			'childSlot',
+			...hostDescriptorRenderer,
+			...phase5lClientOnlyHydrationDeclarations,
+			'forSlotLinks',
+		],
 		kept: ['useContextInternal'],
 	},
 	'memo-context': {
-		dropped: ['hostStringTagBody', ...orderedInputDeclarations],
-		kept: [...contextDependencyDeclarations, ...memoBailDeclarations],
+		dropped: [
+			'childSlot',
+			'componentSlotFunction',
+			'reconcileKeyed',
+			'markWarm',
+			'registerWarmPlan',
+			'warmChild',
+			'hostStringTagBody',
+			...hostDescriptorRenderer,
+			...orderedInputDeclarations,
+		],
+		kept: [...contextDependencyDeclarations, ...memoBailDeclarations, 'componentSlotVoid'],
 	},
 	'host-spread': {
 		dropped: [
 			...orderedInputDeclarations,
 			...signalOwnerDeclarations,
+			...focusPreservationDeclarations,
+			...phase5fNonFormSpreadDeclarations,
+			...phase5kDescriptorFreeDeclarations,
+			...phase5lClientChildListDeclarations,
+			...phase5mContextFreeDeclarations,
+			...phase5mBranchFreeDeclarations,
 			'bindCompiledSignalHostPropSources',
 			'bindImplicitSignalChild',
+			'isAggregatedFormControlProp',
+			'isInputControlProp',
+			...phase5rUnkeyedChildListDeclarations,
 		],
-		kept: ['setHostProps'],
+		kept: ['setHostProps', 'commitPlainHostSources'],
 	},
-	// Only a controlled select value installs the select projection.
+	'root-static': {
+		dropped: [
+			...focusPreservationDeclarations,
+			...phase5kDescriptorFreeDeclarations,
+			...phase5lClientChildListDeclarations,
+			...phase5mContextFreeDeclarations,
+			...phase5mNoDynamicHostPropsDeclarations,
+			...phase5mBranchFreeDeclarations,
+			...phase5rUnkeyedChildListDeclarations,
+			...phase5tCoreDeclarations,
+		],
+		kept: ['childSlot', 'renderReturnedValue'],
+	},
+	// Only a controlled select value installs the select projection, and static
+	// restore flags keep dynamic event classification out of text-input bundles.
 	'controlled-input': {
-		dropped: ['projectSelectValue', 'restoreCheckedState', ...orderedInputDeclarations],
+		dropped: [
+			'projectSelectValue',
+			'restoreCheckedState',
+			...orderedInputDeclarations,
+			...phase5bUnusedDeclarations,
+			...phase5dCaptureDeclarations,
+			...phase5dVoidRootDeclarations,
+			'ACTIVE_WARM_PLANS',
+			'isSuspenseException',
+			'trackSignalRetryListKeys',
+			'DISCRETE_EVENTS',
+			'_delegatedCapture',
+			'drainQueuedControlledSyncs',
+			'frontierRootMount',
+		],
 		kept: ['restoreControlledElement'],
 	},
 	'signal-counter': {
 		dropped: [
 			'childSlot',
 			'bindSignalChild',
+			'frontierRootMount',
 			...optionalSignalGraphDeclarations,
 			...writableOnlySignalDeclarations,
+			...phase5eSignalOnlyDeclarations,
+			...phase5pWritableOnlySignalDeclarations,
+			...phase5sRootOnlySignalDeclarations,
+			...phase5sWritableOnlySignalDeclarations,
+			...phase5tCoreDeclarations,
+			...phase5tSignalDeclarations,
+			'retainNativeRetryReads',
+			'drainCommitRefs',
 		],
 		kept: ['enableSignalBindings'],
 	},
@@ -492,12 +850,33 @@ const featureControls = {
 			...eventDelegationDeclarations,
 			...focusPreservationDeclarations,
 			...listAndSlotTeardownDeclarations,
+			...catchHandlerDeclarations,
+			...hookCellDeclarations,
+			...commitWorkSlowPathDeclarations,
+			...phase5bUnusedDeclarations,
+			...phase5dCaptureDeclarations,
+			...phase5dVoidRootDeclarations,
+			'frontierRootMount',
+			'ACTIVE_WARM_PLANS',
+			'isSuspenseException',
+			'trackSignalRetryListKeys',
+			'rethrowAfterControlledRestore',
+			'finishEffectCommit',
+			'LiteBlockImpl',
+			'commitQueuedBag',
+			'reportEffectError',
 			'DISCRETE_EVENTS',
 		],
 		kept: ['renderBlockInner'],
 	},
 	'cli-spa-starter': {
-		dropped: [...eventDelegationDeclarations, 'DISCRETE_EVENTS'],
+		dropped: [
+			...eventDelegationDeclarations,
+			...catchHandlerDeclarations,
+			...phase5lClientOnlyHydrationDeclarations,
+			'forSlotLinks',
+			'DISCRETE_EVENTS',
+		],
 		kept: ['captureFocusSelection', 'restoreFocusSelection'],
 	},
 	'hydrate-root': {
@@ -505,6 +884,17 @@ const featureControls = {
 			...eventDelegationDeclarations,
 			...focusPreservationDeclarations,
 			...listAndSlotTeardownDeclarations,
+			...catchHandlerDeclarations,
+			...hookCellDeclarations,
+			...commitWorkSlowPathDeclarations,
+			...phase5dCaptureDeclarations,
+			...phase5dVoidRootDeclarations,
+			...phase5tCoreDeclarations,
+			'trackSignalRetryListKeys',
+			'createHydrationSlots',
+			'cursorIn',
+			'ssrForMarkerState',
+			'LiteBlockImpl',
 			'DISCRETE_EVENTS',
 		],
 		kept: ['renderBlockInner'],
@@ -514,21 +904,152 @@ const featureControls = {
 			...layoutQueueDeclarations,
 			...focusPreservationDeclarations,
 			...listAndSlotTeardownDeclarations,
+			...catchHandlerDeclarations,
+			...passiveEffectDeclarations,
+			...captureAndPortalEventDeclarations,
+			...phase5bUnusedDeclarations,
+			...phase5dVoidRootDeclarations,
+			...phase5tCoreDeclarations,
+			'frontierRootMount',
+			'ACTIVE_WARM_PLANS',
+			'isSuspenseException',
+			'trackSignalRetryListKeys',
+			'rethrowAfterControlledRestore',
+			'drainEffectEventCommitActions',
+			'drainQueuedEffectEventUpdates',
+			'drainQueuedStoreSyncs',
+			'drainCommitRefs',
+			'LiteBlockImpl',
+			'DISCRETE_EVENTS',
+			'frontierRootMount',
+		],
+		kept: [
+			'dispatchDelegated',
+			'buildDelegatedPath',
+			'stopDelegatedPropagation',
+			'commitHookCells',
+			'drainRegisteredMutationEffects',
+			'runRegisteredLayoutEffects',
+			'spliceOffscreenCapture',
+		],
+	},
+	'binding-hooks': {
+		dropped: [
+			...mutationEffectDeclarations,
+			...captureAndPortalEventDeclarations,
+			'drainEffectEventCommitActions',
+			'drainQueuedEffectEventUpdates',
+			'drainCommitRefs',
+			'isHandlerBundle',
+		],
+		kept: [
+			'drainRegisteredPassivePhase',
+			'drainRegisteredPassiveUnmounts',
+			'scheduleRegisteredPassiveFlush',
+			'drainQueuedStoreSyncs',
 			'DISCRETE_EVENTS',
 		],
-		kept: ['dispatchDelegated', 'buildDelegatedPath'],
+	},
+	'component-owned-effects': {
+		dropped: [
+			...passiveEffectDeclarations,
+			...mutationEffectDeclarations,
+			...captureAndPortalEventDeclarations,
+			'drainEffectEventCommitActions',
+			'drainQueuedEffectEventUpdates',
+			'drainQueuedStoreSyncs',
+			'isHandlerBundle',
+		],
+		kept: ['renderBlockInner'],
 	},
 	// Only an entry that can drop a render installs its rollback; an error
 	// boundary, an uncaught error and a failed root replacement need none. A
 	// catch-only @try is an error boundary, so it ships no tryBlock either.
-	'suspense-transition': { dropped: [], kept: RENDER_ROLLBACK_NAMES },
+	'suspense-transition': {
+		dropped: ['requestReset', ...phase5lClientOnlyHydrationDeclarations],
+		kept: [
+			...RENDER_ROLLBACK_NAMES,
+			'tryBlockCore',
+			'mountTry',
+			'handleSuspense',
+			'renderVisibleTry',
+			'attemptHiddenReveal',
+		],
+	},
+	'activity-only': {
+		dropped: [
+			'wrapHiddenActivitySlice',
+			'wrapSliceBoundary',
+			'truncateSliceUnwind',
+			'beginTransitionSlice',
+			'finishTransitionSlice',
+			'resumePausedTransitions',
+			'rollbackTransitionJournal',
+			...phase5nActivitySuspenseFreeDeclarations,
+			...focusPreservationDeclarations,
+			...phase5qActivityTrackingDeclarations,
+			'drainQueueWithFocus',
+			'drainCommitRefs',
+		],
+		kept: ['activityBlockImpl', 'renderHiddenActivity'],
+	},
+	'activity-transition': {
+		dropped: [
+			'requestReset',
+			...phase5nActivitySuspenseFreeDeclarations,
+			...phase5qActivityTrackingDeclarations,
+			'drainCommitRefs',
+		],
+		kept: [
+			'activityBlockImpl',
+			'renderHiddenActivity',
+			'wrapHiddenActivitySlice',
+			'wrapSliceBoundary',
+			'truncateSliceUnwind',
+			'beginTransitionSlice',
+			'finishTransitionSlice',
+			'resumePausedTransitions',
+		],
+	},
+	'deferred-hydration': {
+		dropped: [...phase5hDeferredHydrationDeclarations, ...phase5jDeferredHydrationDeclarations],
+		kept: ['hydrateBoundaryRange', 'activateHydrateBoundary'],
+	},
 	'render-errors': {
-		dropped: [...RENDER_ROLLBACK_NAMES, 'tryBlockImpl'],
-		kept: ['rollbackRootRender', 'errorBlock', 'reconcileKeyed'],
+		dropped: [
+			...RENDER_ROLLBACK_NAMES,
+			...signalOwnerDeclarations,
+			...phase5lClientOnlyHydrationDeclarations,
+			'forSlotLinks',
+			'stampSignalInstanceKey',
+			'isSuspenseException',
+			'ROOT_RENDERABLE_BODY',
+			'EMPTY_ROOT_BODY',
+			'tryBlockImpl',
+			'frontierRootMount',
+		],
+		kept: ['rollbackRootRender', 'errorBlock', 'reconcileKeyed', 'findTryHandler'],
 	},
 	'signal-instance-derived': {
-		dropped: nonTransitionSignalDeclarations,
-		kept: ['presentDerivedView', 'promoteDeclarationView', 'suspendRootRender'],
+		dropped: [
+			...nonTransitionSignalDeclarations,
+			...phase5pSignalTransitionFreeDeclarations,
+			...phase5sRootOnlySignalDeclarations,
+			...phase5tCoreDeclarations,
+			...phase5tSignalDeclarations,
+			...phase5uScalarDerivedDeclarations,
+			'createNativeReadPublications',
+			'setNodeRetryRequest',
+		],
+		kept: [
+			'enableSignalBindings',
+			'installDerivedGraph',
+			'presentScalarView',
+			'promoteDeclarationView',
+			'suspendRootRender',
+			'installDescriptorSameCapture',
+			'nativeReadInvocation',
+		],
 	},
 	// Module declarations are never declared again, so no view stages them, and
 	// its portal has no Fragment ref to own it.
@@ -543,6 +1064,8 @@ const featureControls = {
 			'renderPortalChild',
 			'bindImplicitSignalChild',
 			...signalOwnerDeclarations,
+			'stampSignalInstanceKey',
+			'createHydrationSlots',
 			'placeMarker',
 		],
 	},
@@ -571,8 +1094,18 @@ const splitControls = {
 };
 // Feature controls declared outside runtime.ts, by their owning module.
 const declarationSources = {
+	parseBindingMarker: 'dom-binding-protocol.ts',
+	decodeBindingKey: 'dom-binding-protocol.ts',
+	bindingTryArm: 'dom-binding-protocol.ts',
+	DerivedBinding: 'signals/computations.ts',
 	presentDerivedView: 'signals/computations.ts',
+	presentScalarView: 'signals/scalar-computations.ts',
 	promoteDeclarationView: 'signals/graph.ts',
+	applyDerivedBridge: 'signals/graph.ts',
+	declarationViewFork: 'signals/graph.ts',
+	installPendingDerived: 'signals/pending.ts',
+	CandidateUnsupportedError: 'signals/transition-state.ts',
+	initializeScopeRetention: 'signals/engine.ts',
 	AdoptionFrameImpl: 'signals/engine.ts',
 	decodeSeed: 'signals/engine.ts',
 	PlainCell: 'signals/graph.ts',
@@ -615,6 +1148,10 @@ const declarationSources = {
 	retainNativeRetryReads: 'runtime/signal-owners.ts',
 	clearSignalRetryOwners: 'runtime/signal-owners.ts',
 	signalRetryBoundary: 'runtime/signal-owners.ts',
+	stampSignalInstanceKey: 'runtime/signal-owners.ts',
+	createHydrationSlots: 'runtime/hydration.ts',
+	cursorIn: 'runtime/hydration.ts',
+	ssrForMarkerState: 'runtime/templates.ts',
 	forEachSubtreeChild: 'runtime/activity.ts',
 	useThenable: 'runtime/use.ts',
 	suspensionOnAll: 'runtime/use.ts',
@@ -627,6 +1164,16 @@ const declarationSources = {
 	buildDelegatedPath: 'runtime/events.ts',
 	prepareDelegatedEvent: 'runtime/events.ts',
 	invokeEventSlot: 'runtime/events.ts',
+	stopDelegatedPropagation: 'runtime/events.ts',
+	stopImmediateNativePropagation: 'runtime/events.ts',
+	prepareRegisteredPortalEventOwners: 'runtime/events.ts',
+	PORTAL_EVENT_PATH_LENGTH: 'runtime/events.ts',
+	_delegatedCapture: 'runtime/events.ts',
+	runCaptureDispatch: 'runtime/events.ts',
+	finishCaptureDispatch: 'runtime/events.ts',
+	isHandlerBundle: 'runtime/events.ts',
+	delegateEvents: 'runtime/events.ts',
+	delegatedFrameFor: 'runtime/events.ts',
 	captureFocusSelection: 'runtime/commit.ts',
 	restoreFocusSelection: 'runtime/commit.ts',
 	captureContentEditableSelection: 'runtime/commit.ts',
@@ -639,6 +1186,189 @@ const declarationSources = {
 	placeRun: 'runtime/engine.ts',
 	unmountSlot: 'runtime/block.ts',
 	releaseLiteArm: 'runtime/block.ts',
+	rehomeSlot: 'runtime/commit.ts',
+	replaceSharedBlockBoundary: 'runtime/branches.ts',
+	findTryHandler: 'runtime/suspense.ts',
+	resolveTeardownHandler: 'runtime/block.ts',
+	discardHookFolds: 'runtime/block.ts',
+	restoreRenderPhaseUpdate: 'runtime/block.ts',
+	commitHookCells: 'runtime/hooks.ts',
+	publishHookCell: 'runtime/hooks.ts',
+	drainEffectEventCommitActions: 'runtime/effects.ts',
+	drainQueuedEffectEventUpdates: 'runtime/effects.ts',
+	drainQueuedStoreSyncs: 'runtime/effects.ts',
+	drainRegisteredMutationEffects: 'runtime/effects.ts',
+	runRegisteredLayoutEffects: 'runtime/effects.ts',
+	drainRegisteredPassivePhase: 'runtime/engine.ts',
+	drainRegisteredPassiveUnmounts: 'runtime/effects.ts',
+	scheduleRegisteredPassiveFlush: 'runtime/effects.ts',
+	flushPassivePostPaint: 'runtime/effects.ts',
+	schedulePostPaint: 'runtime/effects.ts',
+	drainPostPaint: 'runtime/effects.ts',
+	cancelPostPaint: 'runtime/effects.ts',
+	initPostAfterPaint: 'runtime/effects.ts',
+	drainCommitRefs: 'runtime/engine.ts',
+	finishEffectCommit: 'runtime/engine.ts',
+	LiteBlockImpl: 'runtime/block.ts',
+	commitQueuedBag: 'runtime/commit.ts',
+	reportEffectError: 'runtime/engine.ts',
+	reapplyFragmentBindings: 'runtime/engine.ts',
+	settleNestedUpdateChain: 'runtime/engine.ts',
+	countPassiveUpdate: 'runtime/engine.ts',
+	rethrowAfterControlledRestore: 'runtime/engine.ts',
+	clearFlushedTransitions: 'runtime/transitions.ts',
+	canInheritAsyncAction: 'runtime/transitions.ts',
+	drainQueuedControlledSyncs: 'runtime/forms.ts',
+	createRootOffscreenCapture: 'runtime/refs.ts',
+	spliceOffscreenCapture: 'runtime/component-slots.ts',
+	discardOffscreenCapture: 'runtime/component-slots.ts',
+	isElementDescriptor: 'runtime/elements.ts',
+	ROOT_RENDERABLE_BODY: 'runtime/roots.ts',
+	EMPTY_ROOT_BODY: 'runtime/roots.ts',
+	ACTIVE_WARM_PLANS: 'runtime/engine.ts',
+	isSuspenseException: 'runtime/use.ts',
+	frontierRootMount: 'runtime/roots.ts',
+	createNativeReadPublications: 'signals/native-read-client.ts',
+	nativeReadInvocation: 'signals/native-read-client.ts',
+	nativeReadEnclosingInvocation: 'signals/native-read-client.ts',
+	installDescriptorSameCapture: 'signals/facade.ts',
+	setNodeQueuedAt: 'signals/graph.ts',
+	getNodeWakeup: 'signals/graph.ts',
+	setNodeWakeup: 'signals/graph.ts',
+	setNodeInvalidateAttempt: 'signals/graph.ts',
+	setNodeRetryRequest: 'signals/graph.ts',
+	setFormAction: 'runtime/actions.ts',
+	handleFormSubmit: 'runtime/actions.ts',
+	startTransition: 'runtime/transitions.ts',
+	ensureTransitionDrivers: 'runtime/drivers.ts',
+	beginTransitionSlice: 'runtime/transitions.ts',
+	setFormControlAttr: 'runtime/host-props.ts',
+	commitPlainHostSources: 'runtime/render.ts',
+	setAutoFocus: 'runtime/forms.ts',
+	FragmentInstance: 'runtime/refs.ts',
+	mountFragmentRef: 'runtime/refs.ts',
+	queueSignalHostControlAdoption: 'runtime/signal-bindings.ts',
+	snapshotHydrationControl: 'hydration/control-capture.ts',
+	consumeHydrationControl: 'hydration/control-capture.ts',
+	installEarlyControlBridge: 'signals/early-values.ts',
+	tryBlockCore: 'runtime/suspense.ts',
+	mountTry: 'runtime/suspense.ts',
+	handleSuspense: 'runtime/suspense.ts',
+	switchToCatch: 'runtime/suspense.ts',
+	suspenseRetryBatchForSubtree: 'runtime/suspense.ts',
+	findScheduledVisibilityOwner: 'runtime/suspense.ts',
+	renderVisibleTry: 'runtime/render.ts',
+	attemptHiddenReveal: 'runtime/render.ts',
+	createHydrationSuspense: 'runtime/hydration.ts',
+	createHydrateBoundaryBody: 'runtime/hydrate-boundary.ts',
+	hydrateBoundaryRange: 'runtime/hydrate-boundary.ts',
+	collectHydrateContexts: 'runtime/hydrate-boundary.ts',
+	serverHydrateContexts: 'runtime/hydrate-boundary.ts',
+	forgetShadowedContexts: 'runtime/hydrate-boundary.ts',
+	beginHydrateStreamWait: 'runtime/hydrate-boundary.ts',
+	hasPendingHydrateStreamReveal: 'runtime/hydrate-boundary.ts',
+	beginHydratePreload: 'runtime/hydrate-boundary.ts',
+	beginProceduralHydratePrefetch: 'runtime/hydrate-boundary.ts',
+	waitForHydratePrefetchStrategy: 'runtime/hydrate-boundary.ts',
+	failHydrateBoundary: 'runtime/hydrate-boundary.ts',
+	__PermanentStaticHydrate: 'runtime/hydrate-boundary.ts',
+	preservePermanentStaticHydrationRange: 'runtime/hydrate-boundary.ts',
+	activateHydrateBoundary: 'runtime/render.ts',
+	lis: 'runtime/lists.ts',
+	moveBlockBefore: 'runtime/lists.ts',
+	moveFocusedNodeBefore: 'runtime/lists.ts',
+	refreshMatchingRowBindings: 'runtime/lists.ts',
+	sweepAdoptedLeftovers: 'runtime/deopt.ts',
+	componentSlotImpl: 'runtime/component-slots.ts',
+	noteDeoptRef: 'runtime/deopt.ts',
+	markInputCheckedness: 'runtime/deopt.ts',
+	isHostBlock: 'runtime/deopt.ts',
+	renderReturnedValue: 'runtime/block.ts',
+	requestReset: 'runtime/suspense.ts',
+	ensureHydrationChildSlots: 'runtime/drivers.ts',
+	ensureHydrationSlots: 'runtime/drivers.ts',
+	forSlotLinks: 'runtime/commit.ts',
+	depsEqual: 'runtime/lists.ts',
+	promoteMemoAncestry: 'runtime/context.ts',
+	markerlessBranchRoots: 'runtime/branches.ts',
+	dangerouslySetInnerHTMLOwnsChild: 'runtime/host-props.ts',
+	drainStoreSyncs: 'runtime/engine.ts',
+	switchToCatchInner: 'runtime/suspense.ts',
+	commitResumeInner: 'runtime/render.ts',
+	attemptHiddenRevealInner: 'runtime/render.ts',
+	wrapVisibleTrySlice: 'runtime/render.ts',
+	hideTryContentAndMountPending: 'runtime/suspense.ts',
+	findSuspenseHiddenTry: 'runtime/suspense.ts',
+	dropCaptureWindow: 'runtime/component-slots.ts',
+	rollbackTransitionJournal: 'runtime/commit.ts',
+	hideActivityRefs: 'runtime/engine.ts',
+	deactivateScope: 'runtime/activity.ts',
+	suspendHiddenActivity: 'runtime/activity.ts',
+	withholdHiddenActivityInsertions: 'runtime/render.ts',
+	attachNativeReadWitnesses: 'signals/native-read-collector.ts',
+	buildGraphBridge: 'signals/graph.ts',
+	restorePending: 'signals/graph.ts',
+	publishNode: 'signals/graph.ts',
+	commitState: 'signals/graph.ts',
+	sameState: 'signals/graph.ts',
+	isPlainReady: 'signals/graph.ts',
+	releaseRetention: 'signals/graph.ts',
+	invalidateNode: 'signals/graph.ts',
+	installDerivedGraph: 'signals/graph.ts',
+	registerActivityPortal: 'runtime/activity.ts',
+	registerActivityRef: 'runtime/activity.ts',
+	findActivityRefOwners: 'runtime/activity.ts',
+	registerActivityInsertionEffect: 'runtime/activity.ts',
+	nodeAfterPortalRange: 'runtime/deopt.ts',
+	drainQueueWithFocus: 'runtime/engine.ts',
+	isAggregatedFormControlProp: 'runtime/host-props.ts',
+	isInputControlProp: 'runtime/host-props.ts',
+	reconcileUnkeyed: 'runtime/lists.ts',
+	renderLiteListItem: 'runtime/render.ts',
+	structuralSignalInstanceKey: 'runtime/signal-owners.ts',
+	signalIdentityKey: 'runtime/signal-owners.ts',
+	signalIdentityToken: 'runtime/signal-owners.ts',
+	getNodeState: 'signals/graph.ts',
+	setNodeState: 'signals/graph.ts',
+	getNodeLastState: 'signals/graph.ts',
+	setNodeLastState: 'signals/graph.ts',
+	buildNodeState: 'signals/graph.ts',
+	storeNodeStates: 'signals/graph.ts',
+	setStoredState: 'signals/graph.ts',
+	setStoredLastState: 'signals/graph.ts',
+	dropStoredStates: 'signals/graph.ts',
+	retireNodeCold: 'signals/graph.ts',
+	retryNode: 'signals/graph.ts',
+	isValidLink: 'signals/graph.ts',
+	readNode: 'signals/graph.ts',
+	observeRead: 'signals/graph.ts',
+	strictValue: 'signals/graph.ts',
+	readyState: 'signals/graph.ts',
+	retiredSnapshot: 'signals/graph.ts',
+	SignalIdleError: 'signals/errors.ts',
+	queueTransitionBlock: 'runtime/transitions.ts',
+	inCommitCallback: 'runtime/transitions.ts',
+	adoptTransitionQueue: 'runtime/engine.ts',
+	upgradeTransitionBlock: 'runtime/engine.ts',
+	scheduleTransitionTask: 'runtime/engine.ts',
+	postHostTask: 'host-task.ts',
+	bumpContextEpoch: 'context-epoch.ts',
+	beginBindingEvent: 'dom-binding-handoff.ts',
+	markBindingEvent: 'dom-binding-handoff.ts',
+	HOST_CONTEXT_REQUEST_TAG: 'runtime/context.ts',
+	createHostContextRequest: 'runtime/context.ts',
+	setObserverObserved: 'signals/graph.ts',
+	presentQueued: 'signals/graph.ts',
+	stopScopeEffects: 'signals/graph.ts',
+	hasNativeReadCapture: 'signals/native-read-client.ts',
+	NATIVE_TRANSITION_CONSUMER: 'signals/read-protocol.ts',
+	presentNativeBatch: 'signals/read-protocol.ts',
+	seedKey: 'signals/engine.ts',
+	retainNativeRetryReads: 'runtime/signal-owners.ts',
+	markWarm: 'runtime/use.ts',
+	registerWarmPlan: 'runtime/use.ts',
+	warmChild: 'runtime/use.ts',
+	delegatedEventFlags: 'event-names.js',
 	DISCRETE_EVENTS: 'event-names.js',
 	...Object.fromEntries(layoutQueueDeclarations.map((name) => [name, 'layout-phases.ts'])),
 	...Object.fromEntries(RENDER_ROLLBACK_DECLARATIONS.map(({ name, source }) => [name, source])),
@@ -694,7 +1424,7 @@ export function run(container) {
 // companion's `render()` runs from a production server build of the same
 // application modules, and its HTML is handed to the measured client bundle.
 // The server build itself is never measured.
-async function renderServerMarkup({ id, server }) {
+async function renderServerMarkup({ id, server, resolve }) {
 	const entry = server ?? path.join(fixtures, `${id}.server.ts`);
 	if (!fs.existsSync(entry)) return undefined;
 	const result = await buildVite({
@@ -705,6 +1435,7 @@ async function renderServerMarkup({ id, server }) {
 		plugins: [octane({ hmr: false })],
 		define: productionDefines,
 		ssr: { noExternal: true },
+		resolve,
 		build: {
 			write: false,
 			ssr: entry,
@@ -722,7 +1453,7 @@ async function renderServerMarkup({ id, server }) {
 		const file = path.join(outDir, 'server.mjs');
 		fs.writeFileSync(file, chunks[0].code);
 		const { render } = await import(pathToFileURL(file).href);
-		const html = render();
+		const html = await render();
 		assert.equal(typeof html, 'string', `${id}: server render must return markup`);
 		return html;
 	} finally {
@@ -771,7 +1502,7 @@ async function linkChunks(chunks, entryChunk) {
 	});
 	const built = Array.isArray(result) ? result : [result];
 	const linked = built[0].output.filter((file) => file.type === 'chunk');
-	assert.equal(linked.length, 1, 'split-shell: the linked chunks must form one script');
+	assert.equal(linked.length, 1, 'the linked chunks must form one script');
 	return linked[0].code;
 }
 
@@ -783,6 +1514,7 @@ async function buildSplitScenario(scenario, entry) {
 		logLevel: 'error',
 		plugins: [octane({ hmr: false })],
 		define: productionDefines,
+		resolve: scenario.resolve,
 		build: {
 			write: false,
 			minify: 'oxc',

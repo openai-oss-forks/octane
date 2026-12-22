@@ -293,6 +293,11 @@ export function Banner({ visible, count }: { visible?: boolean; count: number })
 }`;
 		const result = transformModule(source, 'banner.tsx', { strong: true, strictNullChecks: true });
 		expect(result.rules['template-if']).toBe(1);
+		expect(compileErrors(result.code, 'banner.tsrx', true)).toEqual([]);
+		expect(result.code).toContain('@if (visible)');
+		expect(result.code).toContain(
+			'@{ const child = Boolean(count) && <b>Count</b>; <>{child}</> }',
+		);
 		const { Banner } = loadCompiledFixtureSource(result.code, {
 			id: 'banner.tsrx',
 			mode: 'server',
@@ -303,6 +308,36 @@ export function Banner({ visible, count }: { visible?: boolean; count: number })
 		);
 		expect(render({ visible: false, count: 0 })).toBe('<section>0</section>');
 		expect(render({ count: 0 })).toBe('<section>0</section>');
+		expect(render({ visible: false, count: Number.NaN })).toBe('<section>NaN</section>');
+	});
+
+	it('preserves TypeScript narrowing, single evaluation, and fresh names for unproven && guards in Strong mode', () => {
+		const source = `export function Card(props: { item?: { text: string }; child: string }) {
+	let calls = 0;
+	const check = (value?: { text: string }) => {
+		calls += 1;
+		return value;
+	};
+	return (
+		<section data-child={props.child}>
+			{props.item && <b>{props.item.text}</b>}
+			{check(props.item) && <i>{String(calls)}</i>}
+		</section>
+	);
+}`;
+		const result = transformModule(source, 'card.tsx', { strong: true, strictNullChecks: true });
+		expect(compileErrors(result.code, 'card.tsrx', true)).toEqual([]);
+		expect(result.code).toContain('const child_ =');
+		const { Card } = loadCompiledFixtureSource(result.code, {
+			id: 'card.tsrx',
+			mode: 'server',
+		});
+		expect(renderToStaticMarkup(Card, { item: { text: 'Hello' }, child: 'c' }).html).toBe(
+			'<section data-child="c"><b>Hello</b><i>1</i></section>',
+		);
+		expect(renderToStaticMarkup(Card, { child: 'c' }).html).toBe(
+			'<section data-child="c"></section>',
+		);
 	});
 
 	it('spells a hole as text only when the project proves it cannot be null', () => {
@@ -398,7 +433,7 @@ root.render(<App />);`;
 		expect(code).toContain('type Root as OctaneRoot');
 		expect(code).toContain('export const mounted: OctaneRoot = root;');
 		expect(code).toContain("import('octane').Root");
-		expect(code).toContain('root.render(App);');
+		expect(code).toContain('root.render(App, {});');
 		expect(code).not.toContain('react-dom/client');
 	});
 
@@ -407,7 +442,7 @@ root.render(<App />);`;
 			`import { createElement, StrictMode } from 'react';\nimport { createRoot, hydrateRoot } from 'react-dom/client';\nimport { renderToString } from 'react-dom/server';\nimport { App } from './App';\nconst root = createRoot(document.body);\n${call};\n`;
 		const render = (/** @type {string} */ call) =>
 			transformModule(source(call), 'main.tsx').code.split('\n').at(-2);
-		expect(render('root.render(<App />)')).toBe('root.render(App);');
+		expect(render('root.render(<App />)')).toBe('root.render(App, {});');
 		expect(render('root.render(<StrictMode><App size={2} on /></StrictMode>)')).toBe(
 			'root.render(App, { size: 2, on: true });',
 		);
@@ -415,12 +450,13 @@ root.render(<App />);`;
 			'root.render(createElement(App, { depth: 10 }));',
 		);
 		expect(render('createRoot(document.body).render(createElement(App))')).toBe(
-			'createRoot(document.body).render(App);',
+			'createRoot(document.body).render(App, {});',
 		);
 		expect(render('hydrateRoot(document.body, <App size={2} />)')).toBe(
 			'hydrateRoot(document.body, App, { size: 2 });',
 		);
-		// React's server renderers return the HTML; Octane's return `{ html, css }`.
+		// React's server renderers return the HTML; Octane's return `{ html, css }`
+		// and supply the empty props object that client roots do not.
 		expect(render('renderToString(createElement(App))')).toBe('renderToString(App).html;');
 		expect(render('renderToString(createElement(App, undefined))')).toBe(
 			'renderToString(App).html;',
@@ -506,7 +542,7 @@ export function shadow(h) {
 }`;
 		const { code } = transformModule(source, 'main.tsx');
 		expect(code).toContain('root.render(h(App, { key, label }))');
-		expect(code).toContain('root.render(App)');
+		expect(code).toContain('root.render(App, {})');
 		expect(code).toContain('hydrateRoot(host, h(App, config))');
 		expect(code).toContain('renderToStaticMarkup(h(App, config)).html');
 		expect(code).toContain('renderToStaticMarkup(h(App, { key: 1 })).html');
@@ -1745,6 +1781,222 @@ declare module 'react' {
 		expect(named.code).not.toContain('onInput');
 	});
 
+	// Octane's Base UI takes only a function as `render`; an element throws.
+	it("passes an element in Base UI's `render` as a function that spreads Base UI's props first", () => {
+		const migrate = (/** @type {string} */ source) =>
+			transformModule(
+				`import { Menu } from '@base-ui/react/menu';\nimport * as Dialog from '@octanejs/base-ui/dialog';\nimport { Button } from './button';\nimport { createRoot } from 'react-dom/client';\n${source}`,
+				'menu.tsx',
+			);
+		const { code, notes, rules } = migrate(
+			[
+				'export function Bar({ open, props }: { open: boolean; props: { label: string } }) {',
+				'\treturn (',
+				'\t\t<div>',
+				'\t\t\t<Menu.Trigger render={<Button variant="outline">Open</Button>} />',
+				'\t\t\t<Dialog.Close render={open ? <button type="button" /> : undefined} />',
+				'\t\t\t<Menu.Item render={<a href="/">{props.label as string}</a>} />',
+				'\t\t</div>',
+				'\t);',
+				'}',
+				'createRoot(document.body).render(<Menu.Trigger render={<b />} />);',
+				'',
+			].join('\n'),
+		);
+		expect(notes).toEqual([]);
+		expect(rules['base-ui-render']).toBe(4);
+		// The element's own props come after Base UI's, so they win, as `mergeProps` let them.
+		expect(code).toContain(
+			'<Menu.Trigger render={(props) => <Button {...props} variant="outline">Open</Button>} />',
+		);
+		// A conditional's elements each become a function; its other values stay.
+		expect(code).toContain(
+			'<Dialog.Close render={open ? ((props) => <button {...props} type="button" />) : undefined} />',
+		);
+		// The element still reads the component's own `props`.
+		expect(code).toContain(
+			'<Menu.Item render={(renderProps) => <a {...renderProps} href="/">{props.label as string}</a>} />',
+		);
+		// Wherever the element is emitted, including as a root's props.
+		expect(code).toContain('render(Menu.Trigger, { render: (props) => <b {...props} /> });');
+		expect(code).not.toContain('mergeProps');
+		expect(compileErrors(code, 'menu.tsrx')).toEqual([]);
+		// Only Base UI's components take a render function.
+		for (const tag of ['Button', 'Tooltip.Trigger']) {
+			const other = transformModule(
+				`import { Tooltip } from 'tooltip-kit';\nimport { Button } from './button';\nexport const t = <${tag} render={<b />} />;\n`,
+				'other.tsx',
+			);
+			expect([other.code, other.notes]).toEqual([
+				expect.stringContaining(`<${tag} render={<b />} />`),
+				[],
+			]);
+		}
+	});
+
+	it("merges a Base UI `render` element's handlers, `className`, `style`, and spreads through `mergeProps`", () => {
+		const migrate = (/** @type {string} */ source) =>
+			transformModule(
+				`import { Select } from '@base-ui/react/select';\nimport { Field } from '@base-ui/react/field';\n${source}`,
+				'select.tsx',
+			);
+		const { code, notes } = migrate(
+			[
+				'export function Icon({ rest, set }: { rest: object; set(v: string): void }) {',
+				'\treturn (',
+				'\t\t<Select.Root>',
+				'\t\t\t<Select.Icon render={<Chevron className="size-4" />} />',
+				'\t\t\t<Select.Value render={<span key="v" {...rest} aria-label="Value" hidden style={{ color: "red" }} />} />',
+				'\t\t\t<Field.Control render={<input onChange={(e) => set(e.currentTarget.value)} />} />',
+				'\t\t</Select.Root>',
+				'\t);',
+				'}',
+				'function Chevron(_: object) {',
+				'\treturn null;',
+				'}',
+				'',
+			].join('\n'),
+		);
+		expect(notes).toEqual([]);
+		expect(code).toContain("import { mergeProps } from '@octanejs/base-ui/merge-props';");
+		expect(code).toContain(
+			'<Select.Icon render={(props) => <Chevron {...mergeProps(props, { className: "size-4" })} />} />',
+		);
+		// Props keep their order, so a spread still yields to what follows it; the key stays apart.
+		expect(code).toContain(
+			'<Select.Value render={(props) => <span key="v" {...mergeProps(props, { ...rest, "aria-label": "Value", hidden: true, style: { color: "red" } })} />} />',
+		);
+		// A text field's `onChange` still becomes `onInput`, which fires per edit.
+		expect(code).toContain(
+			'<Field.Control render={(props) => <input {...mergeProps(props, { onInput: (e) => set(e.currentTarget.value) })} />} />',
+		);
+		expect(compileErrors(code, 'select.tsrx')).toEqual([]);
+		// The module's own import of Base UI's `mergeProps` serves, under its name.
+		const own = migrate(
+			'import { mergeProps as merge } from \'@base-ui/react/merge-props\';\nexport const icon = <Select.Icon render={<b className="x" />} />;\n',
+		);
+		expect(own.code).toContain('render={(props) => <b {...merge(props, { className: "x" })} />}');
+		expect(own.code).not.toContain('@octanejs/base-ui/merge-props');
+		// Not where a closer binding of that name would take the call.
+		const shadowed = migrate(
+			"import { mergeProps } from '@base-ui/react/merge-props';\nexport function Icon({ f }: { f(): void }) {\n\tconst mergeProps = (_: object, b: object) => b;\n\treturn <Select.Icon render={<b onClick={f} />} />;\n}\nexport const merged = mergeProps({}, {});\n",
+		);
+		expect(shadowed.code).toContain(
+			"import { mergeProps as OctaneMergeProps } from '@octanejs/base-ui/merge-props';",
+		);
+		expect(shadowed.code).toContain(
+			'render={(props) => <b {...OctaneMergeProps(props, { onClick: f })} />}',
+		);
+		// A text field's rest still passes the `onChange` taken out of it, as `onInput`.
+		const rest = migrate(
+			'export function F({ ...rest }: React.ComponentProps<\'input\'>) {\n\treturn <Field.Control render={<input {...rest} className="c" />} />;\n}\n',
+		);
+		expect(rest.code).toContain('export function F({ onChange, ...rest }');
+		expect(rest.code).toContain(
+			'render={(props) => <input {...mergeProps(props, { onInput: onChange, ...rest, className: "c" })} />}',
+		);
+		expect(compileErrors(rest.code, 'rest.tsrx')).toEqual([]);
+	});
+
+	it('reports a Base UI `render` value the codemod cannot rewrite as a function', () => {
+		const migrate = (/** @type {string} */ source) =>
+			transformModule(`import { Menu } from '@base-ui/react/menu';\n${source}`, 'menu.tsx');
+		const header =
+			'export function M({ el, ref, render }: { el: React.ReactElement; ref: React.Ref<HTMLAnchorElement>; render: (props: object) => React.ReactElement }) {\n\treturn <div>';
+		const site = (/** @type {string} */ value) =>
+			migrate(`${header}<Menu.Item render={${value}} /></div>;\n}\n`);
+		// A ref array in the function would be new on every render.
+		const ref = site('<a ref={ref} href="/" />');
+		expect(ref.code).toContain('<Menu.Item render={<a ref={ref} href="/" />} />');
+		expect(ref.notes).toEqual([
+			expect.objectContaining({
+				rule: 'base-ui-render',
+				severity: 'error',
+				message: expect.stringContaining('`useMergedRefs`'),
+			}),
+		]);
+		// Every element of the value stays, so the site is rewritten as one.
+		expect(site('el ? <b /> : <a ref={ref} />').code).toContain(
+			'render={el ? <b /> : <a ref={ref} />}',
+		);
+		// An HTML character reference has no JavaScript string spelling.
+		const entity = site('<b title="a &amp; b" className="c" />');
+		expect(entity.code).toContain('render={<b title="a &amp; b" className="c" />}');
+		expect(entity.notes).toEqual([expect.objectContaining({ severity: 'error' })]);
+		// A value that can hold an element is reported; a function is not.
+		expect(site('el').notes).toEqual([
+			expect.objectContaining({ rule: 'base-ui-render', severity: 'warning', line: 3 }),
+		]);
+		for (const value of ['render', '(props) => <a {...props} />', 'undefined'])
+			expect(site(value)).toEqual(
+				expect.objectContaining({ notes: [], code: expect.stringContaining(`render={${value}}`) }),
+			);
+	});
+
+	it("passes an element in Base UI's `useRender` options as a function", () => {
+		const { code, notes, rules } = transformModule(
+			[
+				"import { useRender } from '@base-ui/react/use-render';",
+				"import * as BaseUI from '@base-ui/react';",
+				'export function Text({ active, props }: { active: boolean; props: object }) {',
+				'\tconst link = useRender({ render: <a className="link" href="/" />, props });',
+				'\treturn BaseUI.useRender({ render: active ? <b>{link}</b> : <i />, state: { active } });',
+				'}',
+				'',
+			].join('\n'),
+			'text.tsx',
+		);
+		expect(notes).toEqual([]);
+		expect(rules['base-ui-render']).toBe(3);
+		expect(code).toContain(
+			'useRender({ render: (props) => <a {...mergeProps(props, { className: "link", href: "/" })} />, props });',
+		);
+		expect(code).toContain("import { mergeProps } from '@octanejs/base-ui/merge-props';");
+		expect(code).toContain(
+			'BaseUI.useRender({ render: active ? ((props) => <b {...props}>{link}</b>) : ((props) => <i {...props} />), state: { active } });',
+		);
+		expect(compileErrors(code, 'text.tsrx')).toEqual([]);
+		const site = (/** @type {string} */ module, /** @type {string} */ options) =>
+			transformModule(
+				`import { useRender } from '${module}';\nexport function T({ render, fn }: { render: React.ReactElement | ((props: object) => React.ReactElement); fn: (props: object) => React.ReactElement }) {\n\treturn useRender(${options});\n}\n`,
+				't.tsx',
+			);
+		// A forwarded value that can hold an element is reported; a function is not.
+		expect(site('@base-ui/react/use-render', '{ render }').notes).toEqual([
+			expect.objectContaining({ rule: 'base-ui-render', severity: 'warning', line: 3 }),
+		]);
+		expect(site('@base-ui/react/use-render', '{ render: fn }').notes).toEqual([]);
+		// Through a type wrapper, and under a quoted key.
+		for (const [options, rewritten] of [
+			['{ "render": <b /> } as const', '{ "render": (props) => <b {...props} /> } as const'],
+			[
+				"({ ['render']: <b /> }) satisfies object",
+				"({ ['render']: (props) => <b {...props} /> }) satisfies object",
+			],
+		])
+			expect(site('@base-ui/react/use-render', options)).toEqual(
+				expect.objectContaining({
+					notes: [],
+					code: expect.stringContaining(`useRender(${rewritten})`),
+				}),
+			);
+		// A computed `[render]` names whatever key the variable holds.
+		const computed = transformModule(
+			"import { useRender } from '@base-ui/react/use-render';\nconst render = 'title';\nexport const T = () => useRender({ [render]: <b /> });\n",
+			't.tsx',
+		);
+		expect([computed.code, computed.notes]).toEqual([
+			expect.stringContaining('useRender({ [render]: <b /> })'),
+			[],
+		]);
+		// Only Base UI's `useRender` takes a render function.
+		const other = site('./use-render', '{ render: <b /> }');
+		expect([other.code, other.notes]).toEqual([
+			expect.stringContaining('useRender({ render: <b /> })'),
+			[],
+		]);
+	});
+
 	it('reads `target` as `currentTarget` on a handler typed for any form control', () => {
 		const source =
 			'export function F({ set }: { set(v: string): void }) {\n\tconst on = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => set(e.target.value);\n\treturn <textarea onInput={on} />;\n}\n';
@@ -2286,6 +2538,30 @@ export const bound = (undefined: () => void) => sync(undefined);`;
 });
 
 describe('strengthen', () => {
+	it('keeps the inner numeric child through Strong repair', async () => {
+		const source = `export function Banner({n, m}: {n:number; m:number}) {
+    return <section>{n && <p>{m && <b>Hi</b>}</p>}</section>;
+  }`;
+		const { code } = transformModule(source, 'b.tsx', { strong: true, strictNullChecks: true });
+		const result = strengthen(await loadCompiler(import.meta.dirname), code, 'b.tsrx');
+		const { Banner } = loadCompiledFixtureSource(result.code, { id: 'b.tsrx', mode: 'server' });
+		expect(renderToStaticMarkup(Banner, { n: 2, m: 0 }).html).toBe('<section><p>0</p></section>');
+		expect(renderToStaticMarkup(Banner, { n: 2, m: NaN }).html).toBe(
+			'<section><p>NaN</p></section>',
+		);
+		expect(result.strong).toBe(true);
+	});
+
+	it('does not erase a numeric child when the compiler offers a lossy repair', async () => {
+		const code =
+			'"use strong";\nexport function Banner({ n }: { n: number }) @{ <section>{n && <span />}</section> }';
+		const result = strengthen(await loadCompiler(import.meta.dirname), code, 'b.tsrx');
+		expect(result.strong).toBe(false);
+		expect(result.blockers.map((d) => d.code)).toContain('OCTANE_STRONG_LOGICAL_JSX');
+		const { Banner } = loadCompiledFixtureSource(result.code, { id: 'b.tsrx', mode: 'server' });
+		expect(renderToStaticMarkup(Banner, { n: 0 }).html).toBe('<section>0</section>');
+	});
+
 	it('applies the compiler-guided fixes that make a module Strong', async () => {
 		const compiler = await loadCompiler(import.meta.dirname);
 		const source = fs.readFileSync(path.join(FIXTURES, 'strong.input.tsx'), 'utf8');

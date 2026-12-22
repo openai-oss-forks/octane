@@ -10,11 +10,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { createServer, resolveConfig } from 'vite';
-import type { RenderBuiltAssetUrl, UserConfig } from 'vite';
+import type { InlineConfig, RenderBuiltAssetUrl, UserConfig } from 'vite';
 import { octane, isViteOwnedUrl, resolveOctaneConfig, RenderRoute } from '../src/index.js';
 import { RESOLVED_ADAPTER_BROWSER_STUB_ID } from '../src/project-codegen.js';
 import { createClientAssetMap } from '../src/client-assets.js';
-import type { Component } from '@octanejs/vite-plugin';
+import type { Component, OctanePluginOptions } from '@octanejs/vite-plugin';
 
 function url(u: string): URL {
 	return new URL(u, 'http://localhost');
@@ -383,6 +383,110 @@ export function Pair(props) @{ 'use dom bindings'; <section>
 		).toThrow('`strong` must be a boolean when provided.');
 	});
 
+	it.each([true, false])(
+		'forwards crossOriginIsolation=%s to the dev and preview servers',
+		async (crossOriginIsolation) => {
+			// Typed by the published declaration, which app config files see.
+			const options: OctanePluginOptions = { hmr: false, crossOriginIsolation };
+			const config = await resolveConfig(
+				{ root: '/repo', configFile: false, logLevel: 'silent', plugins: octane(options) },
+				'serve',
+			);
+			const headers = crossOriginIsolation
+				? {
+						'Cross-Origin-Opener-Policy': 'same-origin',
+						'Cross-Origin-Embedder-Policy': 'require-corp',
+					}
+				: {};
+			expect(config.server.headers ?? {}).toEqual(headers);
+			expect(config.preview.headers ?? {}).toEqual(headers);
+		},
+	);
+
+	it('rejects a non-boolean inline crossOriginIsolation setting', () => {
+		expect(() =>
+			octane({
+				// @ts-expect-error JavaScript configuration still receives runtime validation.
+				crossOriginIsolation: 'true',
+			}),
+		).toThrow('`crossOriginIsolation` must be a boolean when provided.');
+	});
+
+	it('sends server.headers and the isolation headers with route responses in dev', async () => {
+		const root = await mkdtemp(join(tmpdir(), 'octane-vite-route-headers-'));
+		await mkdir(join(root, 'node_modules'));
+		await symlink(join(REPO_ROOT, 'packages/octane'), join(root, 'node_modules/octane'), 'dir');
+		await writeFile(
+			join(root, 'octane.config.ts'),
+			`export default {
+	router: {
+		routes: [
+			{
+				type: 'server',
+				path: '/hello',
+				methods: ['GET'],
+				before: [],
+				after: [],
+				handler: () => new Response('hello', { headers: { 'X-Custom': 'from-route' } }),
+			},
+			{
+				type: 'render',
+				path: '/boom',
+				entry: '/src/Unreachable.tsrx',
+				hydrate: 'full',
+				before: [
+					() => {
+						throw new Error('boom');
+					},
+				],
+			},
+		],
+	},
+};
+`,
+		);
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const server = await createServer({
+			root,
+			configFile: false,
+			logLevel: 'silent',
+			plugins: [octane({ hmr: false, crossOriginIsolation: true })],
+			server: {
+				host: '127.0.0.1',
+				port: 0,
+				hmr: false,
+				ws: false,
+				// A configured Content-Length describes no body written here, so it stays off.
+				headers: { 'X-Custom': 'from-config', 'X-Config': 'yes', 'Content-Length': '2' },
+			},
+		});
+
+		try {
+			await server.listen();
+			const address = server.httpServer?.address();
+			if (!address || typeof address !== 'object') throw new Error('dev server has no address');
+			const response = await fetch(`http://127.0.0.1:${address.port}/hello`);
+			expect(await response.text()).toBe('hello');
+			expect(response.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+			expect(response.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+			expect(response.headers.get('X-Config')).toBe('yes');
+			// The route's own header replaces the configured one.
+			expect(response.headers.get('X-Custom')).toBe('from-route');
+
+			// A route that throws gets the dev error page, with the same headers.
+			const failed = await fetch(`http://127.0.0.1:${address.port}/boom`);
+			expect(failed.status).toBe(500);
+			expect(await failed.text()).toContain('boom');
+			expect(failed.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+			expect(failed.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+			expect(failed.headers.get('X-Config')).toBe('yes');
+		} finally {
+			logged.mockRestore();
+			await server.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it('reads Strong mode from app config, honors inline overrides, and restarts for changes', async () => {
 		const root = await mkdtemp(join(tmpdir(), 'octane-vite-strong-mode-'));
 		const configPath = join(root, 'octane.config.ts');
@@ -696,6 +800,25 @@ export default { compiler: { renderers } };
 		expect(
 			(await config({}, { command: 'serve', mode: 'production', isPreview: true })).appType,
 		).toBe(undefined);
+	});
+
+	it('configures SSR dependencies only when the Vite build has an SSR environment', async () => {
+		const config: InlineConfig = {
+			root: PKG_ROOT,
+			configFile: false,
+			logLevel: 'silent',
+			plugins: octane(),
+		};
+		const workerBuild = await resolveConfig(
+			{ ...config, environments: { worker: { consumer: 'server' } }, builder: {} },
+			'build',
+		);
+		expect(Object.keys(workerBuild.environments).sort()).toEqual(['client', 'worker']);
+
+		const ssrBuild = await resolveConfig({ ...config, build: { ssr: 'entry.ts' } }, 'build');
+		expect(ssrBuild.environments.ssr.resolve.noExternal).toEqual(
+			expect.arrayContaining(['octane', 'octane/compiler']),
+		);
 	});
 
 	it('keeps routed production chunk URLs independent of the document base', async () => {

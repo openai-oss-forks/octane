@@ -2,7 +2,6 @@
 import * as React from 'octane';
 import { error } from '@octanejs/base-ui-utils/error';
 import type { InteractionType } from '@octanejs/base-ui-utils/useEnhancedClickHandler';
-import { useIsoLayoutEffect } from '@octanejs/base-ui-utils/useIsoLayoutEffect';
 import { useStableCallback } from '@octanejs/base-ui-utils/useStableCallback';
 import { EMPTY_OBJECT } from '@octanejs/base-ui-utils/empty';
 import { FloatingFocusManager } from '../../floating-ui-react';
@@ -158,8 +157,18 @@ export const DrawerPopup = function DrawerPopup(
 	const swiping = swipe?.swiping ?? false;
 	const swipeStrength = swipe?.swipeStrength ?? null;
 
-	const [popupHeight, setPopupHeight] = React.useState(0);
+	// OCTANE DIVERGENCE[strong-components][ordinary:base-ui-strong-drawer]: the measured height
+	// resets through linked state when the popup unmounts, instead of from the measuring effect.
+	const [popupHeight, setPopupHeight] = React.useLinkedState(
+		mounted,
+		(isMounted, previous: { value: number } | undefined): number =>
+			isMounted ? (previous?.value ?? 0) : 0,
+	);
 	const popupHeightRef = React.useRef(0);
+	// OCTANE DIVERGENCE[strong-components][ordinary:base-ui-strong-drawer]: the effects below read
+	// the store's popup ref through an Effect Event, so the ref's current element is read when they
+	// run rather than tracked as an input.
+	const getPopupElement = React.useEffectEvent(() => popupRef.current);
 
 	/* istanbul ignore else -- process.env.NODE_ENV is a build-time constant. */
 	if (process.env.NODE_ENV !== 'production') {
@@ -175,7 +184,7 @@ export const DrawerPopup = function DrawerPopup(
 				'viewport disables drawer swipe handling and touch scroll locking. Wrap ' +
 				'<Drawer.Popup> in <Drawer.Viewport>.';
 			error(`${message}${ownerStackMessage}`);
-		}, [swipe]);
+		});
 	}
 
 	const measureHeight = useStableCallback(() => {
@@ -213,15 +222,23 @@ export const DrawerPopup = function DrawerPopup(
 		onPopupHeightChange(nextHeight);
 	});
 
-	useIsoLayoutEffect(() => {
+	// OCTANE DIVERGENCE[nested-drawer-resize][ordinary:base-ui-nested-drawer-resize]:
+	// while a nested drawer is present and a height is stored, measureHeight keeps that height, so
+	// the popup is not observed. Its size then follows the nested drawer's height, which Octane
+	// commits during that drawer's resize delivery, and the browser reports a resize of this
+	// shallower popup there as an undelivered notification. The effect measures and observes again
+	// once the nested drawer has gone.
+	const keepsStoredHeightWhileNested = hasNestedDrawer && popupHeight > 0;
+
+	React.useLayoutEffect(() => {
+		void nestedDrawerOpen;
 		if (!mounted) {
 			popupHeightRef.current = 0;
-			setPopupHeight(0);
 			onPopupHeightChange(0);
 			return undefined;
 		}
 
-		const popupElement = popupRef.current;
+		const popupElement = getPopupElement();
 		if (!popupElement) {
 			return undefined;
 		}
@@ -233,17 +250,31 @@ export const DrawerPopup = function DrawerPopup(
 			return undefined;
 		}
 
-		const resizeObserver = React.createResizeObserver(measureHeight);
+		if (keepsStoredHeightWhileNested) {
+			return undefined;
+		}
+
+		const resizeObserver = new ResizeObserver(measureHeight);
 
 		resizeObserver.observe(popupElement);
 		return () => {
 			resizeObserver.disconnect();
 		};
-	}, [measureHeight, mounted, nestedDrawerOpen, onPopupHeightChange, popupRef]);
+	});
 
-	useIsoLayoutEffect(() => {
+	// OCTANE DIVERGENCE[nested-drawer-resize][ordinary:base-ui-nested-drawer-resize]:
+	// a popup with no stored height usually takes its first height from the nested drawer. Store it
+	// in the commit that applies that height, so the observer above is dropped before the browser
+	// would report the popup's resize as undelivered.
+	React.useLayoutEffect(() => {
+		if (hasNestedDrawer && frontmostHeight > 0 && popupHeightRef.current === 0) {
+			measureHeight();
+		}
+	});
+
+	React.useLayoutEffect(() => {
 		const syncNestedSwipeProgress = () => {
-			const popupElement = popupRef.current;
+			const popupElement = getPopupElement();
 			if (!popupElement) {
 				return;
 			}
@@ -258,7 +289,7 @@ export const DrawerPopup = function DrawerPopup(
 
 		syncNestedSwipeProgress();
 		const unsubscribe = nestedSwipeProgressStore.subscribe(syncNestedSwipeProgress);
-		const popupElement = popupRef.current;
+		const popupElement = getPopupElement();
 
 		return () => {
 			unsubscribe();
@@ -266,9 +297,9 @@ export const DrawerPopup = function DrawerPopup(
 				popupElement.style.setProperty(DrawerBackdropCssVars.swipeProgress, '0');
 			}
 		};
-	}, [nestedSwipeProgressStore, popupRef]);
+	});
 
-	useIsoLayoutEffect(() => {
+	React.useLayoutEffect(() => {
 		if (!open) {
 			return undefined;
 		}
@@ -278,9 +309,9 @@ export const DrawerPopup = function DrawerPopup(
 		return () => {
 			notifyParentFrontmostHeight?.(0);
 		};
-	}, [frontmostHeight, open, notifyParentFrontmostHeight]);
+	});
 
-	useIsoLayoutEffect(() => {
+	React.useLayoutEffect(() => {
 		if (!notifyParentHasNestedDrawer) {
 			return undefined;
 		}
@@ -291,7 +322,7 @@ export const DrawerPopup = function DrawerPopup(
 		return () => {
 			notifyParentHasNestedDrawer(false);
 		};
-	}, [notifyParentHasNestedDrawer, open, transitionStatus]);
+	});
 
 	useOpenChangeComplete({
 		open,

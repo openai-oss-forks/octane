@@ -5,6 +5,7 @@
 
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './signal-owners.js';
+import { opaqueRefs } from '../opaque-refs.js';
 import { __profileCount, ProfileCounter } from '../profiling.js';
 import { formatClientError } from '../error-codes.client.generated.js';
 import type {
@@ -18,21 +19,21 @@ import type {
 } from './types.js';
 import {
 	activityRefState,
-	NATIVE_READ_DRIVER,
+	NATIVE_READ_PUBLICATIONS,
 	REF_ATTACH_DRIVER,
 	FRAGMENT_REF_TRAMPOLINE,
 	installFragmentRefTrampoline,
 	ABORTED_UNMOUNT_ROOT,
 	queueRefAttach,
-	noop,
 	installCommitWork,
 	installCapture,
-	markNonRootCapture,
 	ROOT_RENDER_ROLLBACK,
 	TRANSITION_JOURNAL,
 	RENDERER_REGION_OWNER_COUNT,
 } from './drivers.js';
+import { markNonRootCapture, FRAGMENT_REFS, enableFragmentRefs } from '../capability-flags.js';
 import {
+	DOM_ROOT_DISPOSERS,
 	journalRootProperty,
 	refAttachQueue,
 	attachLiveFragmentRef,
@@ -58,7 +59,7 @@ declare const process: { env: { NODE_ENV?: string } };
 
 declare const __OCTANE_PROFILE_ENABLED__: boolean;
 
-export let drainRefDetaches: typeof drainQueuedRefDetaches = noop;
+export let drainRefDetaches: typeof drainQueuedRefDetaches | null = null;
 
 // Pending store-syncs to reconcile at the next commit (drained in commitEffects
 // after runLayoutEffects). Populated at RENDER time, so — like effects — pushes
@@ -86,6 +87,7 @@ export function placeCommitRefs(from: number, split: number): void {
 function createRawOffscreenCapture(): OffscreenCapture {
 	return {
 		rootTransaction: false,
+		sliceable: false,
 		renderRoot: null,
 		renderedBlocks: null,
 		effects: [[], [], []],
@@ -102,6 +104,7 @@ function createRawOffscreenCapture(): OffscreenCapture {
 export function createRootOffscreenCapture(): OffscreenCapture {
 	const capture = createRawOffscreenCapture();
 	capture.rootTransaction = true;
+	capture.sliceable = true;
 	return capture;
 }
 
@@ -138,7 +141,7 @@ export const refDetachQueue: any[] = [];
  * callback ref shared across elements releases ITS element's React-19 cleanup.
  */
 export function queueRefDetach(ref: any, el: Element | FragmentInstance | null): void {
-	if (drainRefDetaches === noop) {
+	if (drainRefDetaches === null) {
 		installCommitWork();
 		drainRefDetaches = drainQueuedRefDetaches;
 	}
@@ -149,8 +152,8 @@ export function queueRefDetach(ref: any, el: Element | FragmentInstance | null):
 		isRefDetachSuppressed(el)
 	)
 		return;
-	if (el !== null && NATIVE_READ_DRIVER && NATIVE_READ_DRIVER.unpublishedRef(el, ref)) {
-		NATIVE_READ_DRIVER.forgetUnpublishedRef(el);
+	if (el !== null && NATIVE_READ_PUBLICATIONS && NATIVE_READ_PUBLICATIONS.unpublishedRef(el, ref)) {
+		NATIVE_READ_PUBLICATIONS.forgetUnpublishedRef(el);
 		return;
 	}
 	const activity = el === null || !activityRefState ? undefined : activityRefState.get(el);
@@ -280,6 +283,7 @@ const refCleanups = new WeakMap<(el: any) => unknown, WeakMap<object, () => void
 const refLastCleanupTarget = new WeakMap<(el: any) => unknown, object>();
 
 interface ArrayRefAttachment {
+	host?: boolean;
 	cleanups: (() => void)[];
 	detached: boolean;
 }
@@ -308,6 +312,7 @@ const attachArrayRefLeaf = function attachArrayRefLeaf(
 	}
 	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 		__profileCount(ProfileCounter.REF_ATTACH);
+	if (opaqueRefs && attachment.host) ref = opaqueRefs.get(ref) ?? ref;
 	let cleanup: unknown;
 	const detach = () => {
 		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
@@ -364,8 +369,31 @@ export function attachRef(
 	prevTarget?: Element | FragmentInstance | null,
 	block?: Block | null,
 ): void {
+	commitRef(ref, el, prevTarget, block, false);
+}
+
+export function commitRef(
+	ref: any,
+	el: Element | FragmentInstance | null,
+	prevTarget?: Element | FragmentInstance | null,
+	block?: Block | null,
+	owned = true,
+): void {
 	if (ref == null) return;
 	const target = el ?? prevTarget;
+	// Scope-less helpers and Fragments cannot activate an opaque DOM ref.
+	const host =
+		!!opaqueRefs &&
+		owned &&
+		(target as Element | null)?.nodeType === 1 &&
+		(el === null || DOM_ROOT_DISPOSERS.has(block?.idState?.renderOwner?.current!));
+	if (opaqueRefs && !host && Array.isArray(ref)) {
+		// A reentrant raw call must not replace a live receipt, even before
+		// iteration reaches a token. Inspecting the array early would run getters.
+		const state = arrayRefStates?.get(ref);
+		const receipt = target == null ? state?.last : state?.targets.get(target);
+		if (receipt?.host && !receipt.detached) return;
+	}
 	const activity = target == null || !activityRefState ? undefined : activityRefState.get(target);
 	if (activity !== undefined) {
 		if (el !== null) {
@@ -376,7 +404,7 @@ export function attachRef(
 			if (activity.connected === ref) activity.connected = null;
 		}
 	}
-	applyRefValue(ref, el, prevTarget, block);
+	applyRefValue(ref, el, prevTarget, block, host);
 }
 
 // A named function expression, as signalRetrySlot is: its array recursion alone
@@ -386,8 +414,10 @@ export const applyRefValue = function applyRefValue(
 	el: object | null,
 	prevTarget?: object | null,
 	block?: Block | null,
+	host = false,
 ): void {
 	if (ref == null) return;
+	if (opaqueRefs && host) ref = opaqueRefs.get(ref) ?? ref;
 	if (
 		typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' &&
 		__OCTANE_PROFILE_ENABLED__ &&
@@ -426,7 +456,8 @@ export const applyRefValue = function applyRefValue(
 				state = { targets: new WeakMap(), last: undefined };
 				(arrayRefStates ??= new WeakMap()).set(ref, state);
 			}
-			const attachment = { cleanups: [], detached: false };
+			const attachment: ArrayRefAttachment = { cleanups: [], detached: false };
+			if (opaqueRefs && host) attachment.host = true;
 			state.targets.set(el, attachment);
 			state.last = attachment;
 			// Only an array that begins while its host is active owns a prefix.
@@ -437,7 +468,11 @@ export const applyRefValue = function applyRefValue(
 			return;
 		}
 		const attachment = prevTarget == null ? state?.last : state?.targets.get(prevTarget);
-		if (attachment?.detached) return;
+		// A fresh outer array can reach a live receipt recursively. Even if
+		// the latest target has detached, an older one may still be live.
+		// Never replay a known array on a raw detach without its own receipt.
+		if (attachment?.detached || (opaqueRefs && !host && state && (!attachment || attachment.host)))
+			return;
 		if (attachment) attachment.detached = true;
 		// Release every owner after a cleanup failure, keeping update-depth errors fatal.
 		let error: unknown;
@@ -447,7 +482,7 @@ export const applyRefValue = function applyRefValue(
 			for (let i = 0; i < (cleanups?.length ?? ref.length); i++) {
 				try {
 					if (cleanups) cleanups[i]();
-					else applyRefValue(ref[i], el, prevTarget);
+					else applyRefValue(ref[i], el, prevTarget, block, host);
 				} catch (caught) {
 					if (caught instanceof MaximumUpdateDepthError) throw caught;
 					if (!failed) {
@@ -486,11 +521,6 @@ export const applyRefValue = function applyRefValue(
 // the symbol identity now keeps the door open for component-prop-name
 // resolution later.
 // ─────────────────────────────────────────────────────────────────────────────
-
-// A portal's range can belong to a Fragment ref only once an instance exists,
-// so portals register Fragment owners only after the first one, and bundles
-// without Fragment refs omit that registration.
-export let FRAGMENT_REFS = false;
 
 /** Fragment ref forms (fragment-refs parity): callback, object, or arrays. */
 export type FragmentRefValue =
@@ -560,7 +590,7 @@ export class FragmentInstance {
 			this._children.add(child);
 			this._attachChild(child);
 		}
-		FRAGMENT_REFS = true;
+		if (!FRAGMENT_REFS) enableFragmentRefs();
 		activeFragments.add(this);
 	}
 

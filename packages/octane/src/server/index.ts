@@ -3,7 +3,6 @@ export type {
 	LayoutSnapshotOptions,
 	LayoutSnapshotOptionsWithInitial,
 } from '../layout-snapshot-types.js';
-export { createResizeObserver } from '../resize-observer.js';
 /**
  * `octane/server` — server-rendering entry.
  *
@@ -106,6 +105,7 @@ export {
 	useEffect,
 	useLayoutEffect,
 	useLayoutSnapshot,
+	useTrackedLayoutSnapshot,
 	useInsertionEffect,
 	useImperativeHandle,
 	useMemo,
@@ -116,6 +116,7 @@ export {
 	useId,
 	useEffectEvent,
 	useTransition,
+	useDebouncedValue,
 	useDeferredValue,
 	useSyncExternalStore,
 	useActionState,
@@ -125,6 +126,8 @@ export {
 	useDebugValue,
 	memo,
 	lazy,
+	cache,
+	cacheSignal,
 	startTransition,
 	flushSync,
 	RenderingPhase,
@@ -170,5 +173,7 @@ export {
 	type Context,
 	type FormStatus,
 	descriptorChildren,
+	propSlot,
 	createElement,
+	tag,
 } from '../runtime.server.js';

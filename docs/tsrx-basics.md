@@ -295,6 +295,13 @@ Octane compares snapshots with `Object.is` by default. For measurements that
 return a new object, supply `equal` to compare their contents and avoid
 repeated updates.
 
+Measurements in the same root must also converge together. For example,
+showing a scrollbar can narrow a list enough to hide its previews. If the
+shorter list then hides the scrollbar, the previews return and the cycle
+repeats. Reserve space for the scrollbar in both layouts to break the cycle.
+With commit timing, Octane counts corrective batches toward the root's
+nested-update limit even when different components take turns changing.
+
 Keep the measurement synchronous and free of writes and resource setup. A
 DOM write there makes every later measurement lay out again, and Strong mode
 rejects it. For
@@ -303,6 +310,36 @@ observer or event callback update state to request another commit and
 measurement. Use this hook in the DOM renderer, or in a universal renderer that
 declares the `layout-snapshot` capability; see
 [the universal renderer architecture](universal-renderer-architecture.md#layout-snapshots-and-layout-phases).
+
+To measure only when particular values change, use
+`useTrackedLayoutSnapshot(measure, options, inputs?)`. It measures in the same
+pass as `useLayoutSnapshot`, but only after a commit where one of its inputs
+changed; otherwise the measurement does not run. Omit `inputs` and the compiler
+infers them from the values the measurement reads, as it does for an effect. An
+explicit array is compared entry by entry with `Object.is`, and `null` measures
+after every commit. A ref object is not an input, so a measurement that reads
+only refs runs after mount and again when a hidden `Activity` is revealed:
+
+```tsx
+import { useRef, useTrackedLayoutSnapshot } from 'octane';
+
+export function Tabs({ tabs, selected }: { tabs: string[]; selected: string }) @{
+	const list = useRef<HTMLDivElement | null>(null);
+	// Measures again only when `selected` changes.
+	const left = useTrackedLayoutSnapshot(
+		() => list.current?.querySelector<HTMLElement>(`[data-value="${selected}"]`)?.offsetLeft ?? 0,
+		{ initial: 0 },
+	);
+
+	<div ref={list} style={{ '--indicator-left': left + 'px' }}>
+		@for (const tab of tabs; key tab) {
+			<button data-value={tab}>{tab}</button>
+		}
+	</div>
+}
+```
+
+This hook is for the DOM renderer.
 
 By default a snapshot measures at the end of each commit, so its value has
 rendered when `flushSync` returns. Call `setLayoutSnapshotTiming('frame')` once,

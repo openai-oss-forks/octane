@@ -5,6 +5,7 @@ import {
 	createObjectDriver,
 	createUniversalRoot,
 	defineUniversalComponent,
+	flushUniversalSync,
 	memo,
 	startTransition,
 	universalActivity,
@@ -58,6 +59,26 @@ async function drainMicrotasks(turns = 12): Promise<void> {
 	for (let turn = 0; turn < turns; turn++) await Promise.resolve();
 }
 
+function hostTask(): Promise<void> {
+	return new Promise((resolve) => {
+		const channel = new MessageChannel();
+		channel.port1.onmessage = () => {
+			channel.port1.close();
+			resolve();
+		};
+		channel.port2.postMessage(null);
+	});
+}
+
+/** Drains microtasks and the host tasks transition renders wait for. */
+async function settle(): Promise<void> {
+	for (let round = 0; round < 3; round++) {
+		await drainMicrotasks();
+		await hostTask();
+	}
+	await drainMicrotasks();
+}
+
 function objectRoot() {
 	const container = createObjectContainer();
 	const root = createUniversalRoot(container, createObjectDriver());
@@ -67,24 +88,35 @@ function objectRoot() {
 function controlledObjectRoot() {
 	const container = createObjectContainer();
 	const scheduled: Array<() => void> = [];
+	const tasks: Array<() => void> = [];
 	const root = createUniversalRoot(container, createObjectDriver(), {
 		scheduleMicrotask(callback) {
 			scheduled.push(callback);
+		},
+		scheduleTask(callback) {
+			tasks.push(callback);
 		},
 	});
 	return {
 		container,
 		root,
 		scheduled,
+		tasks,
 		flushNext() {
 			const callback = scheduled.shift();
 			if (callback === undefined) throw new Error('Expected scheduled universal work.');
 			callback();
 		},
+		flushTask() {
+			const callback = tasks.shift();
+			if (callback === undefined) throw new Error('Expected a universal host task.');
+			callback();
+		},
+		// Like a host: every microtask, then the next task.
 		flushAll() {
-			for (let count = 0; scheduled.length > 0; count++) {
+			for (let count = 0; scheduled.length > 0 || tasks.length > 0; count++) {
 				if (count === 50) throw new Error('Controlled universal scheduler did not stabilize.');
-				scheduled.shift()!();
+				(scheduled.length > 0 ? scheduled : tasks).shift()!();
 			}
 		},
 	};
@@ -103,6 +135,7 @@ function controlledTransportObjectRoot(rootOptions: RootErrorCallbackOptions = {
 		capabilities: { ...objectDriver.capabilities, localHostCallbacks: false },
 	};
 	const scheduled: Array<() => void> = [];
+	const tasks: Array<() => void> = [];
 	let nextFailure: 'pre-ack' | 'post-ack' | null = null;
 	let preAckObservation: Readonly<Record<string, unknown>> | null = null;
 	let postAckObservation: Readonly<Record<string, unknown>> | null = null;
@@ -139,12 +172,20 @@ function controlledTransportObjectRoot(rootOptions: RootErrorCallbackOptions = {
 		scheduleMicrotask(callback) {
 			scheduled.push(callback);
 		},
+		scheduleTask(callback) {
+			tasks.push(callback);
+		},
 		...rootOptions,
 	});
 	return {
 		container,
 		root,
 		scheduled,
+		flushTask() {
+			const callback = tasks.shift();
+			if (callback === undefined) throw new Error('Expected a universal host task.');
+			callback();
+		},
 		failNext(kind: 'pre-ack' | 'post-ack') {
 			nextFailure = kind;
 		},
@@ -203,11 +244,229 @@ describe('universal transition scheduling', () => {
 		begin();
 		await drainMicrotasks();
 		expect(values(container)).toEqual({ pending: true, content: 'first' });
+		await settle();
+		expect(values(container)).toEqual({ pending: true, content: 'first' });
 
 		second.resolve('second');
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ pending: false, content: 'second' });
 		root.unmount();
+	});
+
+	it('renders transition work in a later host task, after the urgent commit', async () => {
+		let begin!: () => void;
+		const Scene = defineUniversalComponent('object', () => {
+			const [count, setCount] = useState(0, 'count');
+			const [pending, start] = useTransition('transition');
+			begin = () => start(() => setCount(1));
+			return [node('pending', pending), node('count', count)];
+		});
+		const { container, root } = objectRoot();
+
+		root.render(Scene, undefined);
+		begin();
+		await drainMicrotasks();
+		// The pending commit lands on the microtask; the transition waits for a task.
+		expect(values(container)).toEqual({ pending: true, count: 0 });
+		await hostTask();
+		await drainMicrotasks();
+		expect(values(container)).toEqual({ pending: false, count: 1 });
+		root.unmount();
+	});
+
+	describe('while transition work waits for its host task', () => {
+		function transitionScene() {
+			const scene = {
+				begin(_value: number) {},
+				bump() {},
+				Scene: defineUniversalComponent('object', (props: { label?: string }) => {
+					const [count, setCount] = useState(0, 'count');
+					const [urgent, setUrgent] = useState(0, 'urgent');
+					scene.begin = (value) => startTransition(() => setCount(value));
+					scene.bump = () => setUrgent((value) => value + 1);
+					return [node('label', props.label), node('urgent', urgent), node('count', count)];
+				}),
+			};
+			return scene;
+		}
+
+		it('still renders it in its task after urgent work commits on the microtask flush', () => {
+			const scene = transitionScene();
+			const { container, root, flushNext, flushTask } = controlledObjectRoot();
+			root.render(scene.Scene, { label: 'A' });
+			scene.begin(1);
+			flushNext(); // Promote the transition; its render waits for a host task.
+			scene.bump();
+			flushNext();
+			expect(values(container)).toEqual({ label: 'A', urgent: 1, count: 0 });
+
+			flushTask();
+			expect(values(container)).toEqual({ label: 'A', urgent: 1, count: 1 });
+			root.unmount();
+		});
+
+		it('commits only urgent work at the end of a discrete event', () => {
+			const scene = transitionScene();
+			const { container, root, flushNext, flushTask } = controlledObjectRoot();
+			root.render(scene.Scene, { label: 'A' });
+			scene.begin(1);
+			flushNext(); // Promote the transition; its render waits for a host task.
+
+			root.eventScope('discrete', () => {});
+			expect(values(container)).toEqual({ label: 'A', urgent: 0, count: 0 });
+			root.eventScope('discrete', () => scene.bump());
+			expect(values(container)).toEqual({ label: 'A', urgent: 1, count: 0 });
+
+			flushTask();
+			expect(values(container)).toEqual({ label: 'A', urgent: 1, count: 1 });
+			root.unmount();
+		});
+
+		it('keeps it off a microtask flush whose urgent work an explicit render took', () => {
+			const scene = transitionScene();
+			const { container, root, flushNext, flushTask } = controlledObjectRoot();
+			root.render(scene.Scene, { label: 'A' });
+			scene.begin(1);
+			flushNext(); // Promote the transition; its render waits for a host task.
+			scene.bump(); // Queues the urgent microtask flush.
+			root.render(scene.Scene, { label: 'B' });
+			expect(values(container)).toEqual({ label: 'B', urgent: 1, count: 0 });
+
+			flushNext(); // That flush now finds only the waiting transition.
+			expect(values(container)).toEqual({ label: 'B', urgent: 1, count: 0 });
+			flushTask();
+			expect(values(container)).toEqual({ label: 'B', urgent: 1, count: 1 });
+			root.unmount();
+		});
+
+		it('renders it on a synchronous drain, and later work waits for a task of its own', () => {
+			const scene = transitionScene();
+			const { container, root, flushNext, flushTask } = controlledObjectRoot();
+			root.render(scene.Scene, {});
+			scene.begin(1);
+			flushNext();
+			flushUniversalSync(() => {});
+			expect(values(container)).toMatchObject({ count: 1 });
+
+			scene.begin(2);
+			flushNext();
+			flushTask(); // Posted before the drain: it renders nothing.
+			expect(values(container)).toMatchObject({ count: 1 });
+			flushTask();
+			expect(values(container)).toMatchObject({ count: 2 });
+			root.unmount();
+		});
+	});
+
+	describe("when a suspended transition's data arrives", () => {
+		async function settledTransition() {
+			const first = fulfilled('first');
+			const second = deferred<string>();
+			let begin!: () => void;
+			let bump!: () => void;
+			const Scene = defineUniversalComponent('object', () => {
+				const [resource, setResource] = useState<Promise<string>>(first, 'resource');
+				const [urgent, setUrgent] = useState(0, 'urgent');
+				const [pending, start] = useTransition('transition');
+				begin = () => start(() => setResource(second.promise));
+				bump = () => setUrgent((value) => value + 1);
+				return [
+					node('pending', pending),
+					node('urgent', urgent),
+					universalTry(
+						() => node('content', use(resource)),
+						() => node('fallback', 'loading'),
+					),
+				];
+			});
+			const { container, root } = objectRoot();
+			root.render(Scene, undefined);
+			begin();
+			await settle(); // The transition render suspends, keeping the accepted content.
+			second.resolve('second');
+			await drainMicrotasks();
+			// Its retry waits for a host task, as a transition render does.
+			expect(values(container)).toEqual({ pending: true, urgent: 0, content: 'first' });
+			return { container, root, bump };
+		}
+
+		it('renders the retry in a later host task', async () => {
+			const { container, root } = await settledTransition();
+			await hostTask();
+			await drainMicrotasks();
+			expect(values(container)).toEqual({ pending: false, urgent: 0, content: 'second' });
+			root.unmount();
+		});
+
+		it('renders a waiting retry on a synchronous drain', async () => {
+			const { container, root } = await settledTransition();
+			flushUniversalSync(() => {});
+			expect(values(container)).toEqual({ pending: false, urgent: 0, content: 'second' });
+			root.unmount();
+		});
+
+		it('commits urgent work before the waiting retry', async () => {
+			const { container, root, bump } = await settledTransition();
+			bump();
+			await drainMicrotasks();
+			expect(values(container)).toEqual({ pending: true, urgent: 1, content: 'first' });
+			await settle();
+			expect(values(container)).toEqual({ pending: false, urgent: 1, content: 'second' });
+			root.unmount();
+		});
+
+		it('keeps an urgent Suspense reveal on the microtask checkpoint', async () => {
+			const resource = deferred<string>();
+			const Scene = defineUniversalComponent('object', () =>
+				universalTry(
+					() => node('content', use(resource.promise)),
+					() => node('fallback', 'loading'),
+				),
+			);
+			const { container, root } = objectRoot();
+			root.render(Scene, undefined);
+			expect(values(container)).toEqual({ fallback: 'loading' });
+			resource.resolve('ready');
+			await drainMicrotasks();
+			expect(values(container)).toEqual({ content: 'ready' });
+			root.unmount();
+		});
+
+		it('keeps the microtask for a retry that took over a committed fallback', async () => {
+			const first = fulfilled('first');
+			const second = deferred<string>();
+			let begin!: () => void;
+			let swap!: () => void;
+			const Scene = defineUniversalComponent('object', () => {
+				const [resource, setResource] = useState<Promise<string>>(first, 'resource');
+				const [, start] = useTransition('transition');
+				begin = () => start(() => setResource(second.promise));
+				swap = () => setResource(second.promise);
+				return universalTry(
+					() => node('content', use(resource)),
+					() => node('fallback', 'loading'),
+				);
+			});
+			const { container, root } = objectRoot();
+			root.render(Scene, undefined);
+			begin();
+			await settle(); // The transition suspends, keeping the accepted content.
+			swap();
+			// The urgent render commits its fallback, and the requeued transition
+			// suspends again, taking over the fallback's reveal.
+			await settle();
+			const shown = () =>
+				Object.fromEntries(
+					container.children
+						.filter((host) => host.visible)
+						.map((host) => [host.props.id, host.props.value]),
+				);
+			expect(shown()).toEqual({ fallback: 'loading' });
+			second.resolve('second');
+			await drainMicrotasks();
+			expect(shown()).toEqual({ content: 'second' });
+			root.unmount();
+		});
 	});
 
 	it('lets an urgent update supersede suspended transition work and ignores its stale retry', async () => {
@@ -233,16 +492,16 @@ describe('universal transition scheduling', () => {
 
 		root.render(Scene, undefined);
 		begin();
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ pending: true, content: 'first' });
 
 		supersede();
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ pending: false, content: 'third' });
 		const acceptedCommits = container.commits.length;
 
 		second.resolve('second');
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ pending: false, content: 'third' });
 		expect(container.commits).toHaveLength(acceptedCommits);
 		root.unmount();
@@ -307,21 +566,23 @@ describe('universal transition scheduling', () => {
 				),
 			];
 		});
-		const { container, root, scheduled, flushNext, flushAll } = controlledObjectRoot();
+		const { container, root, scheduled, tasks, flushNext, flushAll } = controlledObjectRoot();
 
 		root.render(Scene, undefined);
 		const acceptedContent = container.children[2];
 		begin();
 		flushNext(); // Publish the urgent pending signal.
-		flushNext(); // Promote the staged transition and queue its render.
+		flushNext(); // Promote the staged transition; its render waits for a host task.
+		expect(scheduled).toHaveLength(0);
+		expect(tasks).toHaveLength(1);
 		updateUrgent();
-		flushNext(); // The already-queued render must remain urgent-only.
+		flushNext(); // Urgent work still takes the microtask, and renders urgent-only.
 
 		expect(values(container)).toEqual({ pending: true, urgent: 1, content: 'first' });
 		expect(container.children).toHaveLength(3);
 		expect(container.children[2]).toBe(acceptedContent);
 		expect(acceptedContent.visible).toBe(true);
-		expect(scheduled.length).toBeGreaterThan(0);
+		expect(tasks.length).toBeGreaterThan(0);
 
 		flushAll(); // The transition retry suspends without publishing a fallback.
 		expect(values(container)).toEqual({ pending: true, urgent: 1, content: 'first' });
@@ -353,7 +614,7 @@ describe('universal transition scheduling', () => {
 				),
 			];
 		});
-		const { container, root, scheduled, flushNext } = controlledObjectRoot();
+		const { container, root, tasks, flushNext } = controlledObjectRoot();
 
 		root.render(Scene, { label: 'A' });
 		begin();
@@ -363,7 +624,7 @@ describe('universal transition scheduling', () => {
 
 		expect(attempt.status).toBe('committed');
 		expect(values(container)).toEqual({ pending: true, label: 'B', content: 'first' });
-		expect(scheduled.length).toBeGreaterThan(0);
+		expect(tasks.length).toBeGreaterThan(0);
 		root.unmount();
 	});
 
@@ -728,7 +989,7 @@ describe('universal transition scheduling', () => {
 			begin = () => start(() => setCount(1));
 			return [node('pending', pending), node('count', count)];
 		});
-		const { container, root, failNext, failureObservations, flushNext } =
+		const { container, root, failNext, failureObservations, flushNext, flushTask } =
 			controlledTransportObjectRoot();
 
 		await root.renderAsync(Scene, undefined);
@@ -739,13 +1000,79 @@ describe('universal transition scheduling', () => {
 
 		flushNext(); // Promote the transition.
 		failNext('pre-ack');
-		flushNext();
+		flushTask();
 		await expect(root.flushTransport()).rejects.toThrow(
 			'transition rejected before acknowledgement',
 		);
 		expect(failureObservations().preAck).toEqual({ pending: true, count: 0 });
 		expect(values(container)).toEqual({ pending: false, count: 1 });
 		await root.unmountAsync();
+	});
+
+	describe('after an async transport rejects before acknowledgement', () => {
+		async function settledTransportTransition() {
+			const first = fulfilled('first');
+			const second = deferred<string>();
+			let begin!: () => void;
+			const Scene = defineUniversalComponent('object', () => {
+				const [resource, setResource] = useState<Promise<string>>(first, 'resource');
+				const [pending, start] = useTransition('transition');
+				begin = () => start(() => setResource(second.promise));
+				return [
+					node('pending', pending),
+					universalTry(
+						() => node('content', use(resource)),
+						() => node('fallback', 'loading'),
+					),
+				];
+			});
+			const harness = controlledTransportObjectRoot();
+			await harness.root.renderAsync(Scene, undefined);
+			begin();
+			harness.flushNext();
+			await harness.root.flushTransport();
+			harness.flushNext(); // Promote the transition.
+			harness.flushTask(); // Its render suspends.
+			await harness.root.flushTransport();
+			second.resolve('second');
+			await drainMicrotasks();
+			return harness;
+		}
+
+		it('keeps a settled transition retry in its host task after a rejected teardown', async () => {
+			const { container, root, scheduled, failNext, flushNext, flushTask } =
+				await settledTransportTransition();
+			failNext('pre-ack');
+			await expect(root.unmountAsync()).rejects.toThrow(
+				'transition rejected before acknowledgement',
+			);
+
+			while (scheduled.length > 0) flushNext();
+			await drainMicrotasks();
+			expect(values(container)).toEqual({ pending: true, content: 'first' });
+			flushTask();
+			await root.flushTransport();
+			expect(values(container)).toEqual({ pending: false, content: 'second' });
+			await root.unmountAsync();
+		});
+
+		it('keeps a transition retry in its host task after its commit is rejected', async () => {
+			const { container, root, scheduled, failNext, flushNext, flushTask } =
+				await settledTransportTransition();
+			failNext('pre-ack');
+			flushTask(); // The retry renders; its commit is rejected.
+			await drainMicrotasks();
+
+			while (scheduled.length > 0) flushNext();
+			await drainMicrotasks();
+			expect(values(container)).toEqual({ pending: true, content: 'first' });
+			flushTask();
+			await expect(root.flushTransport()).rejects.toThrow(
+				'transition rejected before acknowledgement',
+			);
+			expect(values(container)).toEqual({ pending: false, content: 'second' });
+			await root.unmountAsync();
+		});
 	});
 
 	it('keeps an acknowledged transition committed when its transport later faults', async () => {
@@ -756,7 +1083,7 @@ describe('universal transition scheduling', () => {
 			begin = () => start(() => setCount(1));
 			return [node('pending', pending), node('count', count)];
 		});
-		const { container, root, failNext, failureObservations, flushNext } =
+		const { container, root, failNext, failureObservations, flushNext, flushTask } =
 			controlledTransportObjectRoot();
 
 		await root.renderAsync(Scene, undefined);
@@ -765,7 +1092,7 @@ describe('universal transition scheduling', () => {
 		await root.flushTransport();
 		flushNext();
 		failNext('post-ack');
-		flushNext();
+		flushTask();
 		await expect(root.flushTransport()).rejects.toThrow('transition fault after acknowledgement');
 		expect(failureObservations().postAck).toEqual({ pending: true, count: 1 });
 		expect(values(container)).toEqual({ pending: false, count: 1 });
@@ -896,7 +1223,7 @@ describe('universal transition scheduling', () => {
 		expect(latest()).toBe(1);
 
 		gate.resolve();
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ pending: false, count: 2 });
 		expect(latest()).toBe(2);
 		root.unmount();
@@ -911,11 +1238,14 @@ describe('universal transition scheduling', () => {
 		root.render(Scene, { value: 'A' });
 		expect(values(container)).toEqual({ value: 'preview' });
 		await drainMicrotasks();
+		// The deferred render waits for a host task of its own.
+		expect(values(container)).toEqual({ value: 'preview' });
+		await settle();
 		expect(values(container)).toEqual({ value: 'A' });
 
 		root.render(Scene, { value: 'B' });
 		expect(values(container)).toEqual({ value: 'A' });
-		await drainMicrotasks();
+		await settle();
 		expect(values(container)).toEqual({ value: 'B' });
 		root.unmount();
 	});

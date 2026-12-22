@@ -15,6 +15,11 @@ vi.mock('octane/compiler/bundler', () => ({
 	createDataProgram: () => null,
 	DATA_MANIFEST_MODULE: 'octane/data/manifest',
 	formatDataDiagnostic: () => '',
+	// No `?server` imports; tests/rspack.test.ts writes their declaration for real.
+	createServerImportTypes: () => ({ invalidate: () => false, write: () => [] }),
+	// The worker hosts' paths, which src/worker-host.js reads as it loads.
+	SHARED_WORKER_HOST_PATH: '/_octane/shared-worker.js',
+	WORKER_HOST_PATH: '/_octane/worker.js',
 }));
 
 import { OctaneRspackPlugin, octaneRspack } from '../src/index.js';
@@ -43,6 +48,7 @@ function createCompiler(target: unknown = 'node') {
 		},
 		hooks: {
 			afterResolvers: hook(),
+			finishMake: { tapPromise: vi.fn() },
 			invalid: hook(),
 			watchRun: hook(),
 			thisCompilation: hook(),

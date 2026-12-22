@@ -77,27 +77,25 @@ export function useRenderDialogRoot<Payload>(
 	useImplicitActiveTrigger(store);
 	const { forceUnmount } = useOpenStateTransitions(open, store);
 
-	React.useImperativeHandle(
-		actionsRef,
-		() => ({
-			unmount: forceUnmount,
-			close: () => store.setOpen(false, createChangeEventDetails(REASONS.imperativeAction)),
-		}),
-		[forceUnmount, store],
-	);
+	React.useImperativeHandle(actionsRef, () => ({
+		unmount: forceUnmount,
+		close: () => store.setOpen(false, createChangeEventDetails(REASONS.imperativeAction)),
+	}));
 
 	const shouldRenderInteractions = open || mounted;
 
 	return (
 		<DialogRootContext value={store as DialogStore<unknown>}>
-			{handle && <PopupHandleAttachment handle={handle} store={store} />}
-			{shouldRenderInteractions && (
+			@if (handle) {
+				<PopupHandleAttachment handle={handle} store={store} />
+			}
+			@if (shouldRenderInteractions) {
 				<DialogInteractions
 					store={store}
 					parentContext={parentStore?.context}
 					isDrawer={isDrawer}
 				/>
-			)}
+			}
 			{typeof children === 'function' && !React.isChildrenBlock(children)
 				? children({ payload })
 				: children}

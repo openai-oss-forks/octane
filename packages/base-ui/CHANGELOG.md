@@ -1,5 +1,453 @@
 # @octanejs/base-ui
 
+## 0.3.9
+
+### Patch Changes
+
+- Updated dependencies [ad55d8e]
+- Updated dependencies [48f531c]
+- Updated dependencies [48f531c]
+- Updated dependencies [acde69c]
+- Updated dependencies [371792a]
+- Updated dependencies [f8a9caa]
+  - octane@0.44.0
+  - @octanejs/base-ui-utils@0.2.14
+  - @octanejs/floating-ui@0.1.97
+
+## 0.3.8
+
+### Patch Changes
+
+- Updated dependencies [6ef0ecb]
+- Updated dependencies [85f6f9b]
+- Updated dependencies [25a0d89]
+- Updated dependencies [34226f3]
+- Updated dependencies [a134f8b]
+- Updated dependencies [a50d23d]
+- Updated dependencies [62ef851]
+- Updated dependencies [b3f05d0]
+- Updated dependencies [58eff66]
+- Updated dependencies [40d25b0]
+- Updated dependencies [db71629]
+- Updated dependencies [f8684fe]
+- Updated dependencies [d2982b3]
+- Updated dependencies [2dc1820]
+- Updated dependencies [71a948d]
+- Updated dependencies [f315423]
+- Updated dependencies [f40566a]
+- Updated dependencies [aa605aa]
+- Updated dependencies [979ac90]
+- Updated dependencies [708510c]
+- Updated dependencies [0b1e21f]
+- Updated dependencies [3f8fea3]
+- Updated dependencies [05a193b]
+- Updated dependencies [5bcb1ba]
+- Updated dependencies [7fae475]
+- Updated dependencies [8deaffb]
+- Updated dependencies [8ff32dd]
+- Updated dependencies [2c54336]
+- Updated dependencies [281a4cd]
+- Updated dependencies [fe2d72d]
+- Updated dependencies [cc11d98]
+- Updated dependencies [4e78f20]
+- Updated dependencies [0203161]
+- Updated dependencies [5c588c9]
+- Updated dependencies [de1e767]
+- Updated dependencies [8ebd0e7]
+  - octane@0.43.0
+  - @octanejs/base-ui-utils@0.2.13
+  - @octanejs/floating-ui@0.1.96
+
+## 0.3.7
+
+### Patch Changes
+
+- Updated dependencies [9df5be0]
+- Updated dependencies [757b984]
+- Updated dependencies [66977ba]
+- Updated dependencies [6c9097a]
+- Updated dependencies [6e4ca3f]
+- Updated dependencies [f74c078]
+- Updated dependencies [7ccdaf2]
+- Updated dependencies [713c9c3]
+- Updated dependencies [4dea5fe]
+- Updated dependencies [e6d2b81]
+- Updated dependencies [ce3c0e0]
+- Updated dependencies [40fef25]
+  - octane@0.42.0
+  - @octanejs/base-ui-utils@0.2.12
+  - @octanejs/floating-ui@0.1.95
+
+## 0.3.6
+
+### Patch Changes
+
+- Updated dependencies [d759cc8]
+- Updated dependencies [044319f]
+- Updated dependencies [a388990]
+- Updated dependencies [816a1c3]
+  - octane@0.41.0
+  - @octanejs/base-ui-utils@0.2.11
+  - @octanejs/floating-ui@0.1.94
+
+## 0.3.5
+
+### Patch Changes
+
+- Updated dependencies [d73df87]
+- Updated dependencies [63185c3]
+- Updated dependencies [b04e337]
+- Updated dependencies [4267728]
+- Updated dependencies [a5d07b2]
+- Updated dependencies [cfc1798]
+- Updated dependencies [cfc1798]
+- Updated dependencies [f782515]
+- Updated dependencies [2d23087]
+- Updated dependencies [878e5dc]
+- Updated dependencies [8e860a4]
+- Updated dependencies [9e8d1eb]
+- Updated dependencies [7694844]
+- Updated dependencies [5ee98cb]
+- Updated dependencies [906f9c2]
+- Updated dependencies [df0d905]
+- Updated dependencies [4257523]
+- Updated dependencies [121c104]
+- Updated dependencies [76227f7]
+  - octane@0.40.0
+  - @octanejs/base-ui-utils@0.2.10
+  - @octanejs/floating-ui@0.1.93
+
+## 0.3.4
+
+### Patch Changes
+
+- Updated dependencies [a4acb39]
+- Updated dependencies [9b0d3ec]
+- Updated dependencies [6adb54d]
+- Updated dependencies [0ff87ab]
+- Updated dependencies [4351449]
+- Updated dependencies [df436ff]
+- Updated dependencies [0bfba22]
+- Updated dependencies [932bea7]
+- Updated dependencies [7fead42]
+  - octane@0.39.0
+  - @octanejs/base-ui-utils@0.2.9
+  - @octanejs/floating-ui@0.1.92
+
+## 0.3.3
+
+### Patch Changes
+
+- Updated dependencies [fd3fa62]
+- Updated dependencies [3caf92b]
+- Updated dependencies [3bd668f]
+- Updated dependencies [ed88723]
+- Updated dependencies [159e971]
+- Updated dependencies [aebeeca]
+- Updated dependencies [7180895]
+- Updated dependencies [ffc7908]
+- Updated dependencies [6bef6fc]
+- Updated dependencies [716eee7]
+- Updated dependencies [e7aa04c]
+- Updated dependencies [207894a]
+- Updated dependencies [5755def]
+- Updated dependencies [61ae6e5]
+- Updated dependencies [7137c25]
+- Updated dependencies [124a766]
+- Updated dependencies [98ae3a9]
+- Updated dependencies [417968d]
+- Updated dependencies [2ecc291]
+- Updated dependencies [4da7395]
+- Updated dependencies [efdfd67]
+- Updated dependencies [9f344bd]
+- Updated dependencies [6dbf684]
+- Updated dependencies [61b0546]
+- Updated dependencies [148ec52]
+- Updated dependencies [67a77ee]
+- Updated dependencies [1829f39]
+- Updated dependencies [270436b]
+- Updated dependencies [3e3d1c1]
+- Updated dependencies [66e6d2d]
+- Updated dependencies [d32a9ed]
+- Updated dependencies [74efb61]
+- Updated dependencies [cb0e025]
+- Updated dependencies [95b0ab3]
+- Updated dependencies [6b4cda6]
+- Updated dependencies [249ce44]
+  - octane@0.38.0
+  - @octanejs/base-ui-utils@0.2.8
+  - @octanejs/floating-ui@0.1.91
+
+## 0.3.2
+
+### Patch Changes
+
+- Updated dependencies [4392cee]
+- Updated dependencies [00ccdc2]
+- Updated dependencies [9fcbff2]
+- Updated dependencies [117a556]
+- Updated dependencies [111e0d7]
+- Updated dependencies [752d0b3]
+- Updated dependencies [739e7de]
+- Updated dependencies [56e3b21]
+- Updated dependencies [91bddbb]
+- Updated dependencies [a72c279]
+- Updated dependencies [a72c279]
+  - octane@0.37.0
+  - @octanejs/base-ui-utils@0.2.7
+  - @octanejs/floating-ui@0.1.90
+
+## 0.3.1
+
+### Patch Changes
+
+- Updated dependencies [9063ed8]
+- Updated dependencies [ba68452]
+- Updated dependencies [26160c0]
+- Updated dependencies [5cd936e]
+- Updated dependencies [a9da31a]
+- Updated dependencies [3df6d8f]
+- Updated dependencies [949d53b]
+  - octane@0.36.0
+  - @octanejs/base-ui-utils@0.2.6
+  - @octanejs/floating-ui@0.1.89
+
+## 0.3.0
+
+### Minor Changes
+
+- 3ba813e: Base UI declares its built-in default hosts explicitly for Strong mode. `useRender` now accepts only these names in `defaultTagName`. For another host, pass a render callback such as `render: props => <article {...props} />`.
+
+### Patch Changes
+
+- 4ab6641: Stop nested drawers from raising `ResizeObserver loop completed with undelivered notifications`. When a nested drawer's content resized while it was open, the parent drawer took the new height in the same resize delivery, and the browser reported an error for the parent popup, and for a viewport sized by it, because both were observed at a shallower depth. A drawer popup now stops observing its size while a nested drawer is present and its height is stored, and measures and observes again once the nested drawer has gone. A popup with no stored height takes its first height from the nested drawer in the same commit. The viewport is observed only when the drawer has snap points, the only reader of its height. The parent still follows the nested drawer, and publishes its own height after the nested drawer closes, before the browser paints.
+- Updated dependencies [c4c53dc]
+- Updated dependencies [9590c4a]
+- Updated dependencies [46a4337]
+- Updated dependencies [5f10ee9]
+- Updated dependencies [830c318]
+- Updated dependencies [d0d41e8]
+- Updated dependencies [e328fe3]
+- Updated dependencies [66b2874]
+- Updated dependencies [6af3221]
+- Updated dependencies [779223a]
+- Updated dependencies [fe81886]
+  - octane@0.35.0
+  - @octanejs/base-ui-utils@0.2.5
+  - @octanejs/floating-ui@0.1.88
+
+## 0.2.4
+
+### Patch Changes
+
+- 4162a6a: Remove `createResizeObserver` from `octane` and `octane/server`. Base UI and Floating UI now handle resizes during native delivery, before paint.
+
+  Replace `createResizeObserver(callback)` with `new ResizeObserver(callback)` and `createResizeObserver(callback, Ctor)` with `new Ctor(callback)`. Callbacks no longer coalesce entries across deliveries or wait for a separate task. Avoid changing the size of the observed target from its callback to prevent resize feedback loops.
+- Updated dependencies [ce94c74]
+- Updated dependencies [a24fb47]
+- Updated dependencies [d1bd885]
+- Updated dependencies [e213ea1]
+- Updated dependencies [4162a6a]
+- Updated dependencies [8605165]
+- Updated dependencies [4a4c324]
+- Updated dependencies [d5de206]
+- Updated dependencies [7c5825b]
+- Updated dependencies [91bcccb]
+- Updated dependencies [3df594c]
+- Updated dependencies [c805bf8]
+- Updated dependencies [2a43be9]
+- Updated dependencies [5e161ce]
+- Updated dependencies [49b59fc]
+  - octane@0.34.0
+  - @octanejs/floating-ui@0.1.87
+  - @octanejs/base-ui-utils@0.2.4
+
+## 0.2.3
+
+### Patch Changes
+
+- Updated dependencies [e8c4792]
+- Updated dependencies [548d34c]
+- Updated dependencies [b4794b9]
+- Updated dependencies [d8c26f6]
+- Updated dependencies [badb7a8]
+- Updated dependencies [6d310f9]
+- Updated dependencies [17e226b]
+- Updated dependencies [edf67f8]
+- Updated dependencies [40e8d1f]
+- Updated dependencies [43682da]
+- Updated dependencies [a90a705]
+- Updated dependencies [4611a4d]
+- Updated dependencies [325c09e]
+- Updated dependencies [622c28f]
+- Updated dependencies [a2f963c]
+- Updated dependencies [cc4e238]
+- Updated dependencies [35a00c8]
+- Updated dependencies [5eeb01a]
+- Updated dependencies [6821d2d]
+- Updated dependencies [43682da]
+- Updated dependencies [d46ad90]
+- Updated dependencies [77c4f90]
+- Updated dependencies [aa96ae1]
+- Updated dependencies [f77b289]
+- Updated dependencies [0d2386b]
+- Updated dependencies [9ec0f43]
+- Updated dependencies [3b6ecc2]
+- Updated dependencies [8fb6721]
+- Updated dependencies [da01f02]
+- Updated dependencies [76bc3b5]
+  - octane@0.33.0
+  - @octanejs/base-ui-utils@0.2.3
+  - @octanejs/floating-ui@0.1.86
+
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [2445b2b]
+- Updated dependencies [b5e19ba]
+- Updated dependencies [ad75044]
+- Updated dependencies [26e5fad]
+- Updated dependencies [e704632]
+- Updated dependencies [91629fb]
+- Updated dependencies [984ab78]
+- Updated dependencies [970cb1f]
+- Updated dependencies [ee8f45d]
+- Updated dependencies [6a7b473]
+- Updated dependencies [dabd2c6]
+- Updated dependencies [83c4db3]
+- Updated dependencies [3aa600c]
+- Updated dependencies [f7d38e8]
+- Updated dependencies [22c366f]
+- Updated dependencies [07647a9]
+- Updated dependencies [30abd69]
+- Updated dependencies [daf54b9]
+- Updated dependencies [26a845f]
+- Updated dependencies [a0d93d4]
+- Updated dependencies [b4319d8]
+- Updated dependencies [ffa6a27]
+- Updated dependencies [4657400]
+- Updated dependencies [26d3237]
+- Updated dependencies [2e9079e]
+- Updated dependencies [a53d6d7]
+- Updated dependencies [3684a90]
+- Updated dependencies [bf2218d]
+- Updated dependencies [f86e827]
+- Updated dependencies [49415c6]
+- Updated dependencies [d0c8de0]
+- Updated dependencies [0b66ca0]
+- Updated dependencies [0a7cdc4]
+- Updated dependencies [644caba]
+- Updated dependencies [a866184]
+- Updated dependencies [0bea5ea]
+- Updated dependencies [b398689]
+  - octane@0.32.0
+  - @octanejs/base-ui-utils@0.2.2
+  - @octanejs/floating-ui@0.1.85
+
+## 0.2.1
+
+### Patch Changes
+
+- a3f9314: Make Collapsible and the Accordion panel Strong-ready and declare them Strong, which completes the package's Strong declaration. The panel's layout effect still measures between temporary style writes, and a `useTrackedLayoutSnapshot` now publishes its animation type, idle override, and last measured size to render, after every commit that can run that effect. The motion-suppression flags for a panel's first open and for an `Activity` reveal are linked state on `open`. The Strong declaration grows from 790 to 798 modules.
+- Updated dependencies [2da5028]
+- Updated dependencies [26ab695]
+- Updated dependencies [35599c1]
+- Updated dependencies [95456af]
+- Updated dependencies [1100da2]
+- Updated dependencies [a3a30cd]
+- Updated dependencies [d1cf1c5]
+- Updated dependencies [5e0e039]
+- Updated dependencies [a893f98]
+  - octane@0.31.0
+  - @octanejs/base-ui-utils@0.2.1
+  - @octanejs/floating-ui@0.1.84
+
+## 0.2.0
+
+### Minor Changes
+
+- ec59977: **Breaking:** `render` takes only a function. Passing an element, as in `render={<a href="/x" />}`, now throws an error that names the function form, and the `render` prop types no longer accept elements. Cloning an element needs `isValidElement` and `cloneElement`, which Strong mode rejects, and every component renders through the hook that did it.
+
+  To migrate, rewrite `render={<Button variant="outline" />}` as `render={(props) => <Button {...props} variant="outline" />}`. When the element sets event handlers, `className`, or `style`, merge them with `mergeProps(props, { ... })` from `@octanejs/base-ui/merge-props`, which is how the element form merged them. Pass an element's own `ref` to the Base UI component's `ref`, or merge it inside the rendered component with `useMergedRefs`. `MIGRATION.md` has examples.
+
+  The default element now renders through JSX, and the merged ref is built on the server too. The shared render hook and the components of every family that is now Strong-clean join the Strong declaration, which grows from 200 to 378 modules.
+- 4f04a0e: Make Toast Strong-ready and declare it Strong. The viewport renders its high-priority announcements as a keyed list and reads the store through `store.select`, and a retained toast root resets its swipe state through linked state when a new lifecycle starts. The Strong declaration grows from 779 to 790 modules.
+
+  **Behavior change:** Toast's Title, Description, and Action now render when their resolved content is renderable: their `children`, or else the toast's `title`, `description`, or `actionProps.children`. A `render` function that supplies its own children no longer makes an otherwise empty part render, because inspecting the element it returns needs `isValidElement`, which Strong mode rejects. Pass that content as `children` or on the toast instead.
+
+### Patch Changes
+
+- 29289ae: Make anchor positioning Strong-ready and declare the Popover, Preview Card, Toast, and Tooltip positioners Strong. A Combobox's lazily flipped side is read from the committed position with `useLayoutSnapshot` instead of copied into state from a layout effect, and it still resets when the popup unmounts.
+- 9698e37: Declare `useAnimationsFinished` and `useOpenChangeComplete` as Strong. Strong now accepts the `flushSync` calls that commit finished callbacks, because they run in animation promise callbacks and microtasks rather than during render or an effect (octanejs/octane#3277). Neither module's source changes.
+- cd255ac: Make Combobox and Autocomplete Strong-ready and declare them Strong. A multiple Combobox renders its hidden form inputs as a keyed list without suppressing hydration warnings, its highlighted chip clears through linked state, and its effects read store values through `store.select` or Effect Events. Autocomplete seeds its uncontrolled value with a lazy initializer and clears its inline value through linked state. The Strong declaration grows from 749 to 764 modules.
+- fe50f16: Make Drawer Strong-ready and declare it Strong. Drawer keeps its stores with `useInitialValue`, resets its popup height and its swipe state through linked state, writes the swipe reset function from a layout effect instead of during render, and reads its store refs through Effect Events. The Strong declaration grows from 770 to 779 modules.
+- 9343b25: Make the floating portal and the floating delay group Strong-ready, and declare the popup roots and triggers that were waiting on them. `FloatingPortal` reads its container and portal node with `useLayoutSnapshot` and takes the portal id from the mounted node, instead of copying them into state from effects and reading the rendered element. The delay group keeps which tooltips are in the instant phase in a store each tooltip reads, instead of one tooltip setting another's state from a layout effect. The Strong declaration grows from 667 to 710 modules.
+- 9343b25: Make `useFloating` and the floating focus manager Strong-ready, and declare `useFloating` Strong. The floating tree keeps each node's floating context by id, so `useFloating` writes it only when the context changes instead of after every commit. The focus manager's initial-focus and return-focus effects run their bodies as Effect Events.
+- 3f88a84: Make the first batch of form controls Strong-ready: Avatar, Field, Form, Fieldset, Checkbox, CheckboxGroup, Radio, RadioGroup, Switch, and Toggle.
+
+  - Their hooks and contexts join the Strong declaration.
+  - The native inputs of Checkbox, Radio, and Switch no longer set `suppressHydrationWarning`. In Octane it hid nothing: a browser-restored `checked` is not reported.
+  - Form errors and the avatar fallback follow their props through linked state.
+  - The avatar image's loading status comes from a loader store, which keeps the cached-image fast path.
+  - `Field.Error` renders its message list with a keyed `@for`.
+- cbb4e42: Make Menu Strong-ready and declare Menu and Context Menu Strong. The patient-click flag, which keeps a hover-opened menu open when its trigger is pressed right away, is now held in the menu store and armed when a hover opens the menu, as Popover's store does, instead of being set from each trigger's layout effect. The menu's effects infer their inputs instead of listing them. The Strong declaration grows from 727 to 739 modules.
+- ab8d223: Make Navigation Menu Strong-ready and declare it Strong. The viewport's inert flag, the trigger's pointer type, and the latch that keeps `keepMounted` content in the portal follow their sources through linked state, and the trigger's content observer and size sync read their refs through Effect Events. The Strong declaration grows from 764 to 770 modules.
+- 3f88a84: Make NumberField's root and input Strong-ready. Whether typing owns the input text is now state read through its getter, and the text is linked to the formatted value instead of being re-synced by a layout effect after every commit. The iOS input mode comes from an external store with a server snapshot, the paste caret restore runs when the text changes, and the hidden form input drops its no-op `suppressHydrationWarning`. `NumberField.ScrubArea` stays outside the declaration for now. NumberField's contexts, data attributes, and utilities join the Strong declaration.
+- febb707: Make the popup roots and shared popup utilities Strong-ready: Popover, Tooltip, Preview Card, Dialog, Context Menu, Menubar, NumberField's scrub area, and the popup store, client-point, focus, and typeahead hooks. Listeners that read refs or store state at event time are now Effect Events, effects keep their trigger-only inputs as explicit reads, and forwarded trigger state is memoized on its values. Every module with no Strong errors whose imports are all Strong now joins the Strong declaration, which grows from 378 to 661 modules.
+- febb707: Make the hover, dismiss, and list-navigation hooks Strong-ready and declare them Strong. The hover and list-navigation effects run their bodies as Effect Events and re-run on the same inputs as upstream's dependency arrays, so their listeners attach and re-attach on the same changes as before.
+- ba84165: Make the popup viewport Strong-ready and declare the Popover, Preview Card, Tooltip, and Menu viewports and the Popover, Preview Card, and Tooltip entry points Strong. The viewport now follows the store's trigger and payload changes from a store subscription, which copies the outgoing content when the trigger changes, instead of copying the content DOM after every commit and starting the transition from layout effects. The Strong declaration grows from 716 to 727 modules.
+- 9b17370: Make Select Strong-ready and declare it Strong. A multiple Select renders its hidden form inputs as a keyed list, the hidden input no longer suppresses hydration warnings, the positioner follows `alignItemWithTrigger` with linked state while the popup is unmounted, and the popup and item effects read store values through `store.select`. The Strong declaration grows from 739 to 749 modules.
+- b9012ac: Declare 108 of Base UI's shared-layer modules (`direction-provider`, `floating-ui-react`, `internals`, and `utils`) as Strong. They call Octane's `useLayoutEffect` directly instead of the `useIsoLayoutEffect` alias.
+
+  - `useTransitionStatus`, the lazily flipped side in anchor positioning, and similar prop-following state use linked state. They update in the render that sees the change, instead of through render-phase setters or effects.
+  - DOM measurements and platform checks render from layout snapshots or external stores.
+  - Composite lists flush once per registration change.
+
+  Modules that reach `useRenderElement` or the popup store utilities stay outside the declaration for now.
+- 3f88a84: Make Slider Strong-ready and fix `PrehydrationScript` (D6). The script is marked with `trustHTML()` and no longer sets `suppressHydrationWarning`, because hydration keeps the server's script without comparing it. The slider thumb's native input drops its no-op suppression as well. The thumb re-measures its inset position on each value change through an explicit effect input. `PrehydrationScript` and Slider's context and utilities join the Strong declaration.
+- c3402d6: Make Tabs, ScrollArea, and `useMediaQuery` Strong-ready. The Tabs activation direction is state linked to the selected value and the registered tabs instead of a snapshot copied by a layout effect, and the automatic selection fallback runs when the tab list reports new registrations instead of in a layout effect. ScrollArea's effects read the inputs they re-run for, and `useMediaQuery` looks up `matchMedia` from its store instead of reading `window` during render. Their contexts, data attributes, utilities, and the media query hook join the Strong declaration.
+- 6ab7498: Make `@octanejs/base-ui-utils` a Strong package. It declares its modules in `"octane": { "strong": [...] }`, and its helpers now use Octane hooks the Strong compiler checks. `useIsoLayoutEffect` is Octane's `useLayoutEffect`. `useStableCallback` publishes the latest callback from an insertion effect, `useValueAsRef` updates from a layout effect, and `usePreviousValue` uses linked state. `ReactStore` publishes context callbacks at commit and infers the dependencies of its synced-value effects. Each `store.useState` subscribes on its own.
+
+  Breaking: `fastComponent`, `fastComponentRef`, and the `./fastHooks` entry are removed, because they set a module-level instance during render. Render components directly. Base UI's Dialog, Menu, Popover, PreviewCard, and Tooltip roots and triggers now do.
+- Updated dependencies [e3441b3]
+- Updated dependencies [7d565a7]
+- Updated dependencies [6ab7498]
+- Updated dependencies [ef3d4bd]
+- Updated dependencies [ef3d5b2]
+- Updated dependencies [6d770a9]
+- Updated dependencies [474ab8f]
+- Updated dependencies [2e9817f]
+- Updated dependencies [fc6cb19]
+- Updated dependencies [b804675]
+- Updated dependencies [07734ca]
+- Updated dependencies [ac471ad]
+- Updated dependencies [9427d0f]
+- Updated dependencies [40cfb0e]
+- Updated dependencies [ed339ed]
+- Updated dependencies [5dddd8b]
+- Updated dependencies [8e2c523]
+- Updated dependencies [485a1b8]
+- Updated dependencies [87f554f]
+- Updated dependencies [7610158]
+- Updated dependencies [f364aef]
+- Updated dependencies [2d573e4]
+- Updated dependencies [417c50d]
+- Updated dependencies [dd75681]
+- Updated dependencies [266ef48]
+- Updated dependencies [11cbcc0]
+- Updated dependencies [3a9b924]
+- Updated dependencies [7838acb]
+- Updated dependencies [b4a5a99]
+- Updated dependencies [8c9bcf3]
+- Updated dependencies [aa579bc]
+- Updated dependencies [7d026c4]
+- Updated dependencies [5aae7f4]
+- Updated dependencies [bc5996e]
+  - octane@0.30.0
+  - @octanejs/base-ui-utils@0.2.0
+  - @octanejs/floating-ui@0.1.83
+
 ## 0.1.83
 
 ### Patch Changes
